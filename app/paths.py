@@ -102,6 +102,8 @@ PREDICTION_ACCURACY = SUBIA_SELF_DIR / "prediction-accuracy.md"
 NARRATIVE_AUDIT = SUBIA_SELF_DIR / "self-narrative-audit.md"
 CONSCIOUSNESS_STATE = SUBIA_SELF_DIR / "consciousness-state.md"
 HOT_MD = SUBIA_WORKSPACE_DIR / "hot.md"
+SUBIA_EPISODES_FULL = SUBIA_SELF_DIR / "episodes-full.jsonl"
+SUBIA_EPISODES_CURATED = SUBIA_SELF_DIR / "episodes-curated.jsonl"
 SUBIA_INTEGRITY_MANIFEST = WORKSPACE_ROOT / ".subia_integrity.json"
 
 # ── Affect Layer paths ──────────────────────────────────────────────────

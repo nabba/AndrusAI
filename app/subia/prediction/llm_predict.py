@@ -41,6 +41,15 @@ from app.subia.kernel import (
 
 logger = logging.getLogger(__name__)
 
+# Marks a placeholder made because the LLM gave no usable answer.
+_FALLBACK_SUMMARY = "(fallback — no LLM response)"
+
+
+def is_fallback_prediction(prediction: Prediction) -> bool:
+    """True for a placeholder; it predicts nothing, so never score it."""
+    outcome = getattr(prediction, "predicted_outcome", None) or {}
+    return outcome.get("summary") == _FALLBACK_SUMMARY
+
 
 # ── Public factory ────────────────────────────────────────────────
 
@@ -91,6 +100,13 @@ def build_llm_predict_fn(
             )
             return _fallback_prediction(ctx, reason=f"llm-error: {exc}")
 
+        if not parsed:
+            # Size only: the reply can quote the user's task.
+            logger.warning(
+                "subia.prediction.llm_predict: no JSON in the %d-character "
+                "reply; no prediction made for this task",
+                len(response_text or ""),
+            )
         return _parsed_to_prediction(parsed, ctx)
 
     return _predict
@@ -323,7 +339,7 @@ def _fallback_prediction(ctx: dict, *, reason: str = "") -> Prediction:
     return Prediction(
         id=f"pred-{uuid.uuid4()}",
         operation=f"{agent_role}:{description}",
-        predicted_outcome={"summary": "(fallback — no LLM response)"},
+        predicted_outcome={"summary": _FALLBACK_SUMMARY},
         predicted_self_change={"confidence_change": 0.0},
         predicted_homeostatic_effect={},
         confidence=0.3,

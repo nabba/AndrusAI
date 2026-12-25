@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import sys
 import types
+import uuid
 from unittest.mock import MagicMock
 
 import pytest
@@ -140,6 +141,31 @@ def _confine_v2_settings_shim(request):
         # (test_budget_default_limit.py).
         _v2_shim.uninstall_settings_shim()
         yield
+
+
+# ── live-self leak guard ──────────────────────────────────────────
+# SubIA loops save the kernel after every cycle. Run inside the gateway
+# container, the suite used to write its fixtures ("Ship investor memo",
+# prediction p1) into the live self, where the agents then read them as
+# their own commitments. Every test now saves to a private directory.
+
+@pytest.fixture(autouse=True)
+def _keep_tests_out_of_the_live_self(monkeypatch, tmp_path_factory):
+    try:
+        from app import paths
+        from app.subia import persistence
+    except Exception:  # a host without SubIA's dependencies cannot save it
+        yield
+        return
+    # Unique per test, and created only by a test that really saves.
+    self_dir = tmp_path_factory.getbasetemp() / f"subia-self-{uuid.uuid4().hex}"
+    monkeypatch.setattr(persistence, "KERNEL_STATE", self_dir / "kernel-state.md")
+    monkeypatch.setattr(persistence, "HOT_MD", self_dir / "hot.md")
+    monkeypatch.setattr(
+        paths, "SUBIA_EPISODES_FULL", self_dir / "episodes-full.jsonl")
+    monkeypatch.setattr(
+        paths, "SUBIA_EPISODES_CURATED", self_dir / "episodes-curated.jsonl")
+    yield
 
 
 # ── collection-time leak guard (2026-06-17) ──────────────────────

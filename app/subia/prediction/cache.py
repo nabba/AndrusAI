@@ -31,6 +31,7 @@ from typing import Iterable, Optional
 
 from app.subia.config import SUBIA_CONFIG
 from app.subia.kernel import Prediction
+from app.subia.prediction.llm_predict import is_fallback_prediction
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,18 @@ class PredictionCache:
                 getattr(prediction, "confidence", 0.5), 0.5,
             ),
         )
+
+    def record_outcome(self, signature: str, succeeded: bool) -> None:
+        """Score the entry against what happened.
+
+        Uses the template's own confidence. The served copy is already
+        damped by past accuracy; scoring that one would damp it again on
+        every success until the entry was worthless.
+        """
+        entry = self._entries.get(signature)
+        if entry is not None:
+            error = abs(float(succeeded) - float(entry.template.confidence))
+            self.update_accuracy(signature, 1.0 - error)
 
     def update_accuracy(self, signature: str, observed_accuracy: float) -> None:
         """Feed back an observed accuracy (1 - error) for the entry.
@@ -276,9 +289,25 @@ def cached_predict_fn(
       3. on miss, calls the live predict_fn and stores the result
       4. on hit, returns the cached copy (0 LLM tokens)
 
+    A placeholder is never stored: serving it again would stop the real
+    predictor from being asked. `record_outcome(prediction_id, succeeded)`
+    on the returned function scores the entry a prediction came from.
+
     This lets SubIALoop stay cache-agnostic; callers opt in by wrapping.
     """
-    cache = cache or PredictionCache()
+    cache = cache if cache is not None else PredictionCache()
+    served: dict[str, str] = {}   # prediction id -> signature, oldest first
+
+    def _remember(prediction: Prediction, sig: str) -> Prediction:
+        served[prediction.id] = sig
+        while len(served) > 512:   # tasks that never report back
+            served.pop(next(iter(served)))
+        return prediction
+
+    def _record_outcome(prediction_id: str, succeeded: bool) -> None:
+        sig = served.pop(prediction_id, None)
+        if sig is not None:
+            cache.record_outcome(sig, succeeded)
 
     def _predict(ctx: dict):
         agent_role = str(ctx.get("agent_role", "agent"))
@@ -289,13 +318,16 @@ def cached_predict_fn(
 
         hit = cache.get(sig)
         if hit is not None:
-            return hit
+            return _remember(hit, sig)
 
         fresh = live_predict_fn(ctx)
+        if is_fallback_prediction(fresh):
+            return fresh
         cache.store(sig, fresh)
-        return fresh
+        return _remember(fresh, sig)
 
     _predict.cache = cache  # expose for stats and tests
+    _predict.record_outcome = _record_outcome
     return _predict
 
 

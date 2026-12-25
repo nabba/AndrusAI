@@ -509,7 +509,7 @@ def _fetch_action_log(kernel: SubjectivityKernel, days: int) -> list:
     for entry in log[-200:]:
         out.append({
             "variable_addressed": (entry.get("summary", "")[:20] or "unknown"),
-            "success": bool(entry.get("success", True)),
+            "success": entry.get("success"),   # None = outcome unknown
         })
     return out
 

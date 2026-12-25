@@ -105,19 +105,10 @@ def compute_episode_significance(
     except Exception:
         pass
 
-    # 2) prediction error — last resolved prediction's error magnitude
-    try:
-        resolved = [
-            p for p in (getattr(kernel, "predictions", []) or [])
-            if getattr(p, "resolved", False)
-            and getattr(p, "prediction_error", None) is not None
-        ]
-        if resolved:
-            s += w["prediction_error"] * abs(
-                float(resolved[-1].prediction_error)
-            )
-    except Exception:
-        pass
+    # 2) prediction error — magnitude of this task's prediction error
+    error = _episode_prediction_error(kernel, task_result)
+    if error is not None:
+        s += w["prediction_error"] * abs(error)
 
     # 3) homeostatic impact — mean absolute deviation
     try:
@@ -169,7 +160,8 @@ def build_lightweight_record(
             for i in (getattr(kernel, "scene", []) or [])[:3]
         ],
         "homeostatic_snapshot": _homeostatic_digest(kernel),
-        "prediction_error": _last_prediction_error(kernel),
+        "prediction_error": _episode_prediction_error(kernel, task_result),
+        "success": task_result.get("success"),
         "result_summary": str(task_result.get("summary", ""))[:150],
         "promoted_to_curated": significance > SUBIA_CONFIG[
             "CONSOLIDATION_EPISODE_THRESHOLD"
@@ -226,9 +218,10 @@ def build_enriched_episode(
                      or datetime.now(timezone.utc).isoformat(),
         "scene_snapshot": scene_snapshot,
         "homeostatic_state": _homeostatic_full(kernel),
-        "prediction": _prediction_digest(kernel),
+        "prediction": _prediction_digest(kernel, task_result),
         "self_state_snapshot": _self_state_digest(kernel),
         "social_model_snapshot": _social_model_digest(kernel),
+        "success": task_result.get("success"),
         "result_summary": str(task_result.get("summary", ""))[:300],
         "wiki_pages_affected": list(task_result.get("wiki_pages_affected", []))[:20],
     }
@@ -252,13 +245,8 @@ def extract_relations(kernel, task_result: dict) -> list[dict]:
 
     # Causation: large prediction errors record what caused the surprise
     try:
-        resolved = [
-            p for p in (getattr(kernel, "predictions", []) or [])
-            if getattr(p, "resolved", False)
-            and getattr(p, "prediction_error", None) is not None
-        ]
-        if resolved:
-            last = resolved[-1]
+        last = _scored_prediction(kernel, task_result)
+        if last is not None:
             pe = abs(float(last.prediction_error))
             if pe > 0.5:
                 relations.append({
@@ -408,23 +396,41 @@ def _homeostatic_full(kernel) -> dict:
         return {}
 
 
-def _last_prediction_error(kernel) -> float | None:
+def _episode_predictions(kernel: Any, task_result: dict | None) -> list:
+    """Predictions this episode is about: the one named by the loop in
+    `task_result['prediction_id']`, or all of them when the caller does not
+    track predictions.
+    """
+    preds = list(getattr(kernel, "predictions", []) or [])
+    if task_result and "prediction_id" in task_result:
+        wanted = task_result["prediction_id"]
+        return [p for p in preds if getattr(p, "id", None) == wanted]
+    return preds
+
+
+def _scored_prediction(kernel: Any, task_result: dict | None) -> Any:
+    """The latest prediction of this episode that has an error, or None."""
+    scored = [
+        p for p in _episode_predictions(kernel, task_result)
+        if getattr(p, "resolved", False)
+        and getattr(p, "prediction_error", None) is not None
+    ]
+    return scored[-1] if scored else None
+
+
+def _episode_prediction_error(
+    kernel: Any, task_result: dict | None,
+) -> float | None:
     try:
-        resolved = [
-            p for p in (getattr(kernel, "predictions", []) or [])
-            if getattr(p, "resolved", False)
-            and getattr(p, "prediction_error", None) is not None
-        ]
-        if resolved:
-            return float(resolved[-1].prediction_error)
+        scored = _scored_prediction(kernel, task_result)
+        return None if scored is None else float(scored.prediction_error)
     except Exception:
-        pass
-    return None
+        return None
 
 
-def _prediction_digest(kernel) -> dict:
+def _prediction_digest(kernel: Any, task_result: dict | None) -> dict:
     try:
-        preds = list(getattr(kernel, "predictions", []) or [])
+        preds = _episode_predictions(kernel, task_result)
         if not preds:
             return {}
         last = preds[-1]
@@ -494,7 +500,7 @@ def _safe_add(client: Any, record: dict) -> str | None:
         except Exception:
             return None
     except Exception:
-        logger.debug("consolidator: client.add raised", exc_info=True)
+        logger.warning("consolidator: episode was not stored", exc_info=True)
         return None
     if isinstance(out, str):
         return out

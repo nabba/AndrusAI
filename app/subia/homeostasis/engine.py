@@ -225,8 +225,11 @@ def _update_from_outcome(
     task_result: dict,
     summary: dict,
 ) -> None:
-    success = bool(task_result.get("success", True))
-    if success:
+    # Tri-state: an unknown outcome is evidence of neither progress nor loss.
+    success = task_result.get("success")
+    if success is None:
+        pass
+    elif success:
         _clamped_add(h.variables, "progress", _DELTA_PROGRESS_ON_SUCCESS)
         _clamped_add(h.variables, "coherence", _DELTA_COHERENCE_ON_SUCCESS)
     else:

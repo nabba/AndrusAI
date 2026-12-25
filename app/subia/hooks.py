@@ -40,7 +40,9 @@ Infrastructure-level. Not agent-modifiable.
 from __future__ import annotations
 
 import logging
+import re
 import threading
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from app.subia.config import SUBIA_CONFIG
@@ -55,6 +57,71 @@ _HOOK_NAME_POST = "subia_post_task"
 
 # Low priority so safety and budget hooks still run first.
 _HOOK_PRIORITY = 20
+
+
+# ── Task outcomes ─────────────────────────────────────────────────
+
+# Openings of the apologies app/main.py and the Commander send when a request
+# failed. main.py reports every reply that did not raise as a success, so the
+# text is the only evidence of these failures. Lower case, "-" for any dash.
+# tests/test_subia_wiring_repair.py fails when a sender rewords one.
+SYSTEM_FAILURE_REPLIES: tuple[str, ...] = (
+    "sorry - your request ran for 10+ minutes",
+    "sorry - your request ran for 20+ minutes",
+    "sorry - the task stopped after hitting the",
+    "sorry - the task stopped producing partial results",
+    "sorry - your request stalled",
+    "sorry - your request hit the absolute 45-minute ceiling",
+    "sorry - i wasn't able to put together an answer",
+    "sorry, an error occurred processing your request",
+    "sorry, an internal error occurred",
+    "sorry, i had trouble understanding that request",
+    "sorry, i couldn't produce a response",
+    "something went wrong processing your request",
+)
+_ERROR_OUTPUT_RE = re.compile(r"(error|exception|traceback)\s*[:(]", re.IGNORECASE)
+_REFUSAL_RE = re.compile(
+    r"i (cannot|can't|could not|couldn't|am unable to|was unable to)\b",
+    re.IGNORECASE,
+)
+_PLAIN_PUNCTUATION = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2019": "'"})
+
+
+@dataclass(frozen=True)
+class TaskOutcome:
+    """What is known about a finished task. ``success=None`` means unknown."""
+    success: bool | None
+    reason: str
+
+
+def resolve_outcome(
+    reported: object, text: str | None = None, error: str = "",
+) -> TaskOutcome:
+    """Decide how a task ended from evidence; never assume success.
+
+    Args:
+        reported: the caller's own verdict; anything but True/False is unknown.
+        text:     the reply, or None when the caller supplied none.
+        error:    the error the caller attached, if any.
+
+    A refusal counts as unknown rather than failure, so that declining
+    honestly is not punished.
+    """
+    if error or reported is False:
+        return TaskOutcome(False, "reported failure")
+    if text is not None:
+        opening = text.strip().translate(_PLAIN_PUNCTUATION)
+        if not opening:
+            return TaskOutcome(False, "empty reply")
+        if opening.lower().startswith(SYSTEM_FAILURE_REPLIES):
+            return TaskOutcome(False, "system failure reply")
+        if _REFUSAL_RE.match(opening):
+            return TaskOutcome(None, "declined")
+        if reported is not True and _ERROR_OUTPUT_RE.match(opening):
+            return TaskOutcome(False, "error output")
+    if reported is True:
+        return TaskOutcome(True, "reported success")
+    return TaskOutcome(None, "no result reported")
 
 
 class SubIALifecycleHooks:
@@ -125,17 +192,30 @@ class SubIALifecycleHooks:
         # Normalize task_result into a dict the loop expects.
         result_dict: dict
         if isinstance(task_result, dict):
-            result_dict = task_result
+            result_dict = dict(task_result)
         else:
-            result_dict = {
-                "summary": str(task_result)[:200],
-                "success": True,
-            }
+            result_dict = {"result": str(task_result)}
+        reply = result_dict.get("result")
+        if reply is None:
+            # Only a status was given: a blank summary is not a blank reply.
+            actual_content = str(task_result)[:500]
+            text = str(result_dict.get("summary") or "") or None
+        else:
+            text = str(reply)
+            actual_content = text[:500]
+            result_dict.setdefault("summary", text[:200])
 
-        actual_content = str(task_result)[:500]
+        outcome = resolve_outcome(
+            result_dict.get("success"), text,
+            str(result_dict.get("error") or ""),
+        )
+        result_dict["success"] = outcome.success
+        result_dict["outcome_reason"] = outcome.reason
 
         task_id = str(getattr(task, "id", None) or id(task))
         with self._lock:
+            pre = self._last_pre.get(task_id)
+            predicted = pre.step("5_predict") if pre is not None else None
             try:
                 self.loop.post_task(
                     agent_role=agent_role,
@@ -143,6 +223,10 @@ class SubIALifecycleHooks:
                     operation_type=operation_type,
                     task_result=result_dict,
                     actual_content=actual_content,
+                    prediction_id=str(
+                        predicted.details.get("prediction_id", "")
+                        if predicted is not None else ""
+                    ),
                 )
             finally:
                 # Clean up pre_task cache to bound memory.

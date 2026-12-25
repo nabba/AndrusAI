@@ -276,7 +276,8 @@ class TestSaveLoad:
         save_kernel_state(_rich_kernel())
         # No .tmp leftover after a successful save.
         leftovers = [p_.name for p_ in tmp_path.iterdir()
-                     if p_.name not in ("kernel.md", "hot.md")]
+                     if p_.name not in ("kernel.md", "hot.md",
+                                        "continuity-chain.jsonl")]
         assert leftovers == [], f"unexpected: {leftovers}"
 
 

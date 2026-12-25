@@ -320,8 +320,13 @@ class SubIALoop:
         task_result: dict | None = None,
         actual_content: str = "",
         actual_embedding: list[float] | None = None,
+        prediction_id: str | None = None,
     ) -> CILResult:
-        """Run the post-task half of the CIL."""
+        """Run the post-task half of the CIL.
+
+        `prediction_id` names the prediction made for this task: "" when
+        none was made, None when the caller does not track predictions.
+        """
         loop_type = classify_operation(operation_type)
         budget_ms = float(
             SUBIA_CONFIG["FULL_LOOP_LATENCY_BUDGET_MS"]
@@ -332,17 +337,21 @@ class SubIALoop:
             loop_type=loop_type, phase="post_task", budget_ms=budget_ms,
         )
         t_start = self._now()
-        task_result = task_result or {}
+        task_result = dict(task_result or {})
 
-        # Step 8: COMPARE (prediction error, may route via PP-1)
+        # Step 8: COMPARE (prediction error, may route via PP-1), then close
+        # the prediction made for this task against its real outcome.
         self._run(result, "8_compare",
-                  lambda: self._step_compare(
-                      agent_role=agent_role,
-                      task_description=task_description,
-                      operation_type=operation_type,
-                      actual_content=actual_content,
-                      actual_embedding=actual_embedding,
-                  ))
+                  lambda: {
+                      **self._step_compare(
+                          agent_role=agent_role,
+                          task_description=task_description,
+                          operation_type=operation_type,
+                          actual_content=actual_content,
+                          actual_embedding=actual_embedding,
+                      ),
+                      **self._resolve_prediction(prediction_id, task_result),
+                  })
 
         # Step 9: UPDATE (deterministic kernel state updates)
         self._run(result, "9_update",
@@ -864,6 +873,49 @@ class SubIALoop:
             "routed_to_workspace": getattr(error, "routed_to_workspace", False),
         }
 
+    def _resolve_prediction(
+        self, prediction_id: str | None, task_result: dict,
+    ) -> dict:
+        """Close this task's own prediction and score it.
+
+        The error is the distance between the stated confidence and what
+        happened (1 for success, 0 for failure). An unknown outcome, or a
+        placeholder made because the predictor gave no answer, is closed
+        without a score. The id is also put in `task_result`, so the stored
+        episode describes this task's prediction and not another task's.
+        """
+        if prediction_id is None:
+            return {}
+        task_result["prediction_id"] = prediction_id
+        prediction = next(
+            (p for p in reversed(self.kernel.predictions)
+             if prediction_id and getattr(p, "id", "") == prediction_id
+             and not getattr(p, "resolved", False)),
+            None,
+        )
+        if prediction is None:
+            return {"prediction_resolved": False}
+
+        from app.subia.prediction.llm_predict import is_fallback_prediction
+
+        success = task_result.get("success")
+        prediction.actual_outcome = {
+            "success": success,
+            "summary": str(task_result.get("summary", ""))[:200],
+        }
+        prediction.resolved = True
+        if isinstance(success, bool) and not is_fallback_prediction(prediction):
+            prediction.prediction_error = abs(
+                float(success) - float(prediction.confidence)
+            )
+            record_outcome = getattr(self._predict_fn, "record_outcome", None)
+            if callable(record_outcome):
+                record_outcome(prediction_id, success)
+        return {
+            "prediction_resolved": True,
+            "outcome_error": prediction.prediction_error,
+        }
+
     def _step_update(self, task_result: dict) -> dict:
         """Step 9: deterministic kernel updates from the task outcome.
 
@@ -875,7 +927,7 @@ class SubIALoop:
              declared in task_result['phronesis_events'] and auto-detect
              resource_overreach from the post-update overload variable.
         """
-        success = bool(task_result.get("success", True))
+        success = task_result.get("success")   # None = outcome unknown
         summary = str(task_result.get("summary", ""))[:120]
         # Record agency
         from datetime import datetime, timezone
@@ -1169,7 +1221,8 @@ class SubIALoop:
             from app.subia.persistence import save_kernel_state
             save_kernel_state(self.kernel)
         except Exception:
-            logger.debug("subia.loop: save_kernel_state failed", exc_info=True)
+            logger.warning("subia.loop: save_kernel_state failed",
+                           exc_info=True)
 
     def _run(self, result: CILResult, name: str, fn: Callable[[], dict]) -> None:
         """Execute one step; errors never propagate to the agent."""
