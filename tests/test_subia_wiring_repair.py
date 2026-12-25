@@ -25,6 +25,8 @@ for _mod in ("psycopg2", "psycopg2.pool", "psycopg2.extras",
 
 import pytest
 
+from app import subjective_request
+from app.crews.outcome import NoAnswer
 from app.lifecycle_hooks import HookContext, HookPoint, HookRegistry
 from app.subia import live_integration, persistence
 from app.subia.kernel import (
@@ -33,7 +35,11 @@ from app.subia.kernel import (
     get_active_kernel,
     set_active_kernel,
 )
-from app.subjective_request import SubjectiveRequestEnvelope
+from app.subjective_request import (
+    SubjectiveRequestEnvelope,
+    open_request,
+    report_reply,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 CRASH_REPLY = (
@@ -146,11 +152,22 @@ def test_real_successes_still_raise_progress(live) -> None:
         (True, "Sorry \u2014 your request stalled (no LLM activity).", "", False),
         (None, "ERROR: tool crashed, no answer produced", "", False),
         (None, "Traceback (most recent call last):\n  File", "", False),
+        (True, NoAnswer("creative", "it hit its budget").user_message(), "", False),
+        (True, "\u26a0\ufe0f Router LLM is currently unavailable \u2014 every "
+               "candidate model in the cascade failed.", "", False),
+        (True, "\u26a0\ufe0f Today's OpenRouter budget is exhausted \u2014 the "
+               "router can't run.", "", False),
+        (True, "[ARTIFACT VERIFICATION FAILED]\nThis task was", "", False),
         (True, "I cannot complete this request as given.", "", None),
+        (True, "I\u2019m withholding the draft because adversarial review found an "
+               "unresolved critical quality issue: no source.", "", None),
+        (True, "I'm pausing on this recommendation: the source is weak.", "", None),
         (None, "Some text with no reported outcome.", "", None),
         ("yes", "Some text with a non-boolean flag.", "", None),
         (True, "Sorry for the delay. The totals are below.", "", True),
         (True, "Errors in Q3 fell by 12%.", "", True),
+        (True, "\u26a0\ufe0f Today's storm warning covers Harjumaa.", "", True),
+        (True, "The first step didn't produce much, the second did.", "", True),
     ],
 )
 def test_outcome_needs_evidence(reported, text, error, expected) -> None:
@@ -170,12 +187,50 @@ def test_failure_replies_match_what_the_system_really_sends() -> None:
     missing = [reply for reply in SYSTEM_FAILURE_REPLIES if reply not in sources]
     assert missing == []
 
+    # The ones matched by pattern, with the sample wording used above.
+    assert "today's {provider_name} budget is exhausted " in sources
+    assert "i\u2019m withholding the draft because " in (
+        REPO / "app/crews/critic_crew.py").read_text(encoding="utf-8").lower()
+    assert "i'm pausing on this recommendation: " in (
+        REPO / "app/epistemic/orchestrator_hook.py"
+    ).read_text(encoding="utf-8").lower()
+
 
 def test_error_reply_reported_as_success_is_recorded_as_failure(live) -> None:
     # main.py finalizes every non-raising path with success=True.
     _request(1, "Sorry, I had trouble understanding that request. "
                 "Please try again.", success=True)
     assert live.kernel.self_state.agency_log[-1]["success"] is False
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [("Here is the table.", True), ("", False), (None, False),
+     (NoAnswer("creative", "it hit its budget").user_message(), False),
+     ("I can't open that file.", None)],
+)
+def test_reworded_reply_keeps_the_commanders_outcome(
+    live, reply: str | None, expected: bool | None,
+) -> None:
+    # main.py may let a model reword the reply before it finalizes it.
+    envelope = SubjectiveRequestEnvelope("task", request_id="request:reworded")
+    envelope.begin()
+    open_request("request:reworded")
+    report_reply("request:reworded", reply)
+    envelope.finalize("A friendlier way to put it.", success=True)
+
+    assert live.kernel.self_state.agency_log[-1]["success"] is expected
+
+
+def test_reply_sent_before_the_commander_finished_is_a_failure(live) -> None:
+    envelope = SubjectiveRequestEnvelope("task", request_id="request:slow")
+    envelope.begin()
+    open_request("request:slow")
+    envelope.finalize("This one took too long, please try again.", success=True)
+    report_reply("request:slow", "The late answer nobody saw.")
+
+    assert [e["success"] for e in live.kernel.self_state.agency_log] == [False]
+    assert "request:slow" not in subjective_request._reports
 
 
 def test_unknown_outcome_moves_nothing(live) -> None:
@@ -612,8 +667,10 @@ def test_every_test_is_kept_away_from_the_live_self() -> None:
 
     from app.subia.connections import training_signal
     from app.subia.safety import narrative_audit
+    from app.subia.inquiry import scheduler
     from app.subia.wiki_surface import consciousness_state
 
+    assert scheduler._enabled() is False   # its job writes to the live wiki
     for path in (persistence.KERNEL_STATE, persistence.HOT_MD,
                  paths.SUBIA_EPISODES_FULL, paths.SUBIA_EPISODES_CURATED,
                  consciousness_state.CONSCIOUSNESS_STATE,

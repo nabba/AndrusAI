@@ -61,9 +61,9 @@ _HOOK_PRIORITY = 20
 
 # ── Task outcomes ─────────────────────────────────────────────────
 
-# Openings of the apologies app/main.py and the Commander send when a request
-# failed. main.py reports every reply that did not raise as a success, so the
-# text is the only evidence of these failures. Lower case, "-" for any dash.
+# Openings of the replies app/main.py and the Commander send when a request
+# failed. They return them like any answer, so the text is the only evidence
+# of these failures. Lower case, "-" for any dash, no leading symbols.
 # tests/test_subia_wiring_repair.py fails when a sender rewords one.
 SYSTEM_FAILURE_REPLIES: tuple[str, ...] = (
     "sorry - your request ran for 10+ minutes",
@@ -78,10 +78,22 @@ SYSTEM_FAILURE_REPLIES: tuple[str, ...] = (
     "sorry, i had trouble understanding that request",
     "sorry, i couldn't produce a response",
     "something went wrong processing your request",
+    "vabandust, mu vastus ei \u00f5nnestunud",
+    "router llm is currently unavailable",
+    "artifact verification failed]",
+    "ingestion error:",
+    "no attachments could be processed",
+)
+# The same, for replies that name a crew or a provider.
+_NAMED_FAILURE_RE = re.compile(
+    r"the [^.\n]{1,60} step didn't produce an answer:"
+    r"|today's [^.\n]{1,60} budget is exhausted",
+    re.IGNORECASE,
 )
 _ERROR_OUTPUT_RE = re.compile(r"(error|exception|traceback)\s*[:(]", re.IGNORECASE)
 _REFUSAL_RE = re.compile(
-    r"i (cannot|can't|could not|couldn't|am unable to|was unable to)\b",
+    r"i (cannot|can't|could not|couldn't|am unable to|was unable to)\b"
+    r"|i'm (withholding the draft|pausing on this recommendation)\b",
     re.IGNORECASE,
 )
 _PLAIN_PUNCTUATION = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2019": "'"})
@@ -113,7 +125,9 @@ def resolve_outcome(
         opening = text.strip().translate(_PLAIN_PUNCTUATION)
         if not opening:
             return TaskOutcome(False, "empty reply")
-        if opening.lower().startswith(SYSTEM_FAILURE_REPLIES):
+        opening = opening.lstrip("\u26a0\ufe0f [")
+        if (opening.lower().startswith(SYSTEM_FAILURE_REPLIES)
+                or _NAMED_FAILURE_RE.match(opening)):
             return TaskOutcome(False, "system failure reply")
         if _REFUSAL_RE.match(opening):
             return TaskOutcome(None, "declined")

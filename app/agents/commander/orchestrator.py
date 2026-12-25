@@ -1373,6 +1373,9 @@ class Commander:
 
         t0 = _time.monotonic()
         _ctx_t0 = t0  # Stage 6 — ctx_load phase starts with t0
+        # An earlier attempt's signal stays pending; only a new one is ours.
+        from app.crews.outcome import pending_no_answer
+        _earlier_no_answer = pending_no_answer()
         # A crew invocation, not a sender or task title, is the correlation
         # unit for lifecycle state.  The UUID suffix prevents two parallel
         # crews (or two messages from the same sender) from sharing SubIA's
@@ -1800,7 +1803,9 @@ class Commander:
         except Exception:
             logger.debug("Sentience PRE_TASK hooks failed", exc_info=True)
 
-        def _finish_subjective(output: object, ok: bool, elapsed_s: float) -> None:
+        def _finish_subjective(
+            output: object, ok: bool | None, elapsed_s: float,
+        ) -> None:
             """Close the lifecycle pair on every post-PRE_TASK return path."""
             try:
                 from app.lifecycle_hooks import (
@@ -2001,8 +2006,9 @@ class Commander:
                         difficulty=difficulty,
                     )
                 if dispatched is None:
+                    # No such crew, so nothing ran: neither a success nor a failure.
                     _finish_subjective(
-                        crew_task, True, _time.monotonic() - t0,
+                        crew_task, None, _time.monotonic() - t0,
                     )
                     return crew_task
                 result = dispatched
@@ -2061,9 +2067,6 @@ class Commander:
                 self._needs_format_retry = False
         except Exception:
             logger.debug("Sentience POST_LLM_CALL hooks failed", exc_info=True)
-
-        # ── Sentience: ON_COMPLETE hooks (health metrics + SubIA closure) ──
-        _finish_subjective(result, success, duration_s)
 
         # S2+R1+R3: Post-crew async hook — heuristic self-awareness telemetry.
         # Generates real confidence/completeness signals from observable data
@@ -2437,6 +2440,14 @@ class Commander:
         except Exception:
             logger.debug("artifact verification raised", exc_info=True)
 
+        # ── Sentience: ON_COMPLETE hooks (health metrics + SubIA closure) ──
+        # Last, so a crew that gave up, or whose output the checks above
+        # rejected, is not recorded as a success.
+        _finish_subjective(
+            result,
+            success and pending_no_answer() is _earlier_no_answer,
+            duration_s,
+        )
         return result
 
     def _run_with_reflexion(
@@ -3025,6 +3036,7 @@ class Commander:
     ) -> str:
         """Decompose input, dispatch to the right crew(s), return the answer."""
         from app.project_context import agent_scope, sender_scope
+        from app.subjective_request import open_request, report_reply
         # Signal owns the canonical outer envelope because it performs final
         # grounding/persona rewriting after Commander returns. Other callers
         # (scheduler, dashboard, QoS, skills) get an equivalent fallback here.
@@ -3038,6 +3050,8 @@ class Commander:
                 logger.debug(
                     "Commander subjective request begin failed", exc_info=True,
                 )
+        else:
+            open_request(subjective_request_id)
         # ── Request-boundary cleanup (2026-07-25) ────────────────────────
         # ``handle()`` is the top of the request stack and runs on a
         # long-lived pooled thread (``main._commander_pool``). Request-scoped
@@ -3066,6 +3080,8 @@ class Commander:
                 raise
             if envelope is not None:
                 envelope.finalize(result, success=True)
+            if subjective_request_id:
+                report_reply(subjective_request_id, result)
             return result
         finally:
             try:

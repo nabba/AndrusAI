@@ -29,12 +29,20 @@ Centralizing here means:
 """
 from __future__ import annotations
 
+import os
 import sys
 import types
 import uuid
 from unittest.mock import MagicMock
 
 import pytest
+
+
+# ── Background inquiry job ────────────────────────────────────────
+# Loading app.subia starts a job that calls the production model and writes
+# essays into the live wiki. Off before anything can load it; the guard below
+# loads it for every test. Tests of the job itself turn it back on.
+os.environ["INQUIRY_PASS_ENABLED"] = "false"
 
 
 # ── psycopg2 stub ─────────────────────────────────────────────────

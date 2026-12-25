@@ -23,6 +23,12 @@ _GOOD_BODY = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _inquiry_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tests/conftest.py turns the job off for the whole suite."""
+    monkeypatch.setenv("INQUIRY_PASS_ENABLED", "true")
+
+
 @pytest.fixture
 def staged(tmp_path: Path):
     """Stage a questions file + empty inquiries dir under tmp_path."""

@@ -15,6 +15,41 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
+# How the Commander ended each open request: True answered, None declined,
+# False failed or still working. main.py finalizes every reply it sends as a
+# success, and may have reworded it first, so it cannot tell these apart.
+_reports: dict[str, bool | None] = {}
+_reports_lock = threading.Lock()
+_MAX_REPORTS = 512
+
+
+def open_request(request_id: str) -> None:
+    """Note that the Commander started on a request.
+
+    Until `report_reply` is called the request counts as failed: whatever is
+    sent meanwhile, such as a time-out apology, is not the Commander's answer.
+    """
+    with _reports_lock:
+        _reports[request_id] = False
+        while len(_reports) > _MAX_REPORTS:
+            _reports.pop(next(iter(_reports)))
+
+
+def report_reply(request_id: str, reply: object) -> None:
+    """Judge the Commander's own reply, before anything rewords it. Ignored
+    when the request is already finalized. Never raises.
+    """
+    try:
+        from app.subia.hooks import resolve_outcome
+        answered = resolve_outcome(
+            True, "" if reply is None else str(reply)).success
+    except Exception:
+        logger.debug("judging the Commander's reply failed", exc_info=True)
+        answered = True
+    with _reports_lock:
+        if request_id in _reports:
+            _reports[request_id] = answered
+
 
 @dataclass
 class SubjectiveRequestEnvelope:
@@ -66,11 +101,16 @@ class SubjectiveRequestEnvelope:
                 return ""
 
     def finalize(self, result: object, *, success: bool = True) -> None:
-        """Emit ON_COMPLETE once with the exact final response text."""
+        """Emit ON_COMPLETE once with the exact final response text.
+
+        `success` only holds if the Commander did not report otherwise.
+        """
         with self._lock:
             if self._finished:
                 return
             self._finished = True
+        with _reports_lock:
+            answered = _reports.pop(self.request_id, True)
         # Keep pairing deterministic even when a caller forgot begin().
         if not self._started:
             self.begin()
@@ -81,7 +121,10 @@ class SubjectiveRequestEnvelope:
                 hook_point=HookPoint.ON_COMPLETE,
                 agent_id=self.agent_id,
                 task_description=self.user_message,
-                data={"result": str(result), "success": bool(success)},
+                data={
+                    "result": str(result),
+                    "success": answered if success else False,
+                },
                 metadata={
                     "task_id": self.request_id,
                     "request_id": self.request_id,

@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from unittest.mock import MagicMock
+
+import pytest
+
+from app import subjective_request
+from app.agents.commander import orchestrator
 from app.agents.commander.orchestrator import _consume_pre_task_context
 from app.agents.commander.orchestrator import Commander
-from app.lifecycle_hooks import HookContext
+from app.crews.outcome import clear_no_answer, record_no_answer
+from app.lifecycle_hooks import HookContext, HookPoint, HookRegistry
 
 
 def test_subia_context_is_prepended_to_specialist_assignment() -> None:
@@ -81,3 +89,68 @@ def test_signal_owned_request_id_avoids_duplicate_outer_envelope(monkeypatch) ->
     assert commander.handle(
         "question", sender="signal", subjective_request_id="request:t1",
     ) == "final answer"
+
+
+@pytest.mark.parametrize(
+    ("reply", "answered"),
+    [("final answer", True),
+     ("The creative step didn't produce an answer: it hit its budget", False),
+     ("I can't open that file.", None)],
+)
+def test_signal_owned_request_reports_how_it_ended(
+    monkeypatch: pytest.MonkeyPatch, reply: str, answered: bool | None,
+) -> None:
+    during = []
+
+    def handle_locked(*_args: object, **_kwargs: object) -> str:
+        during.append(subjective_request._reports["request:42"])
+        return reply
+
+    monkeypatch.setattr(subjective_request, "_reports", {})
+    commander = Commander.__new__(Commander)
+    monkeypatch.setattr(commander, "_handle_locked", handle_locked)
+    commander.handle("question", "sender", [], "request:42", "context")
+
+    assert during == [False]   # not answered until it is
+    assert subjective_request._reports == {"request:42": answered}
+
+
+def _gives_up() -> str:
+    record_no_answer("creative", "it hit its budget")
+    return "Creative run hit its budget before producing any output at all."
+
+
+@pytest.mark.parametrize(
+    ("run_crew", "success"),
+    [(lambda: "Here is the finished comparison of the three offers.", True),
+     (_gives_up, False),
+     (lambda: "Traceback (most recent call last):\n  File \"x.py\", line 1", False),
+     (lambda: None, None)],
+)
+def test_crew_that_gave_up_is_not_recorded_as_a_success(
+    monkeypatch: pytest.MonkeyPatch,
+    run_crew: Callable[[], str | None], success: bool | None,
+) -> None:
+    recorded = []
+    registry = HookRegistry()
+    registry.register(
+        "capture", HookPoint.ON_COMPLETE,
+        lambda ctx: recorded.append(ctx.data["success"]) or ctx,
+    )
+    monkeypatch.setattr("app.lifecycle_hooks.get_registry", lambda: registry)
+    monkeypatch.setattr("app.result_cache.lookup", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "app.crews.registry.dispatch", lambda *_a, **_k: run_crew())
+    monkeypatch.setattr(orchestrator, "_ctx_pool", MagicMock())
+    commander = Commander.__new__(Commander)
+
+    # A signal left by an earlier attempt must not count against this one.
+    record_no_answer("creative", "an earlier attempt")
+    try:
+        commander._run_crew_inner(
+            "creative", "compare the offers", difficulty=1,
+            preloaded_context="context",
+        )
+    finally:
+        clear_no_answer()
+    assert recorded == [success]

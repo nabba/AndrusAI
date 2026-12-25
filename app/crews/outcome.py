@@ -84,6 +84,11 @@ def record_no_answer(crew: str, cause: str) -> None:
         logger.debug("record_no_answer failed", exc_info=True)
 
 
+def pending_no_answer() -> NoAnswer | None:
+    """Return the pending no-answer signal without clearing it."""
+    return _no_answer.get()
+
+
 def consume_no_answer() -> NoAnswer | None:
     """Return and clear any pending no-answer signal.
 
