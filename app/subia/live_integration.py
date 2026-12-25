@@ -547,6 +547,7 @@ def _bind_crew_lifecycle_stubs(hooks: Any) -> None:
         exc: BaseException | None,
         task_id: str,
         task_title: str,
+        reply: str | None = None,
     ) -> None:
         try:
             result = {
@@ -554,6 +555,8 @@ def _bind_crew_lifecycle_stubs(hooks: Any) -> None:
                 "summary": status or "",
                 "error": repr(exc) if exc else "",
             }
+            if reply is not None:
+                result["result"] = reply
             hooks.post_task(_AgentShim(role=str(crew_name or "crew")),
                             _CrewTaskShim(description=str(task_title or "crew_kickoff"),
                                            id=str(task_id or ""),

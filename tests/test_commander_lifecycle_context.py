@@ -11,7 +11,12 @@ from app import subjective_request
 from app.agents.commander import orchestrator
 from app.agents.commander.orchestrator import _consume_pre_task_context
 from app.agents.commander.orchestrator import Commander
-from app.crews.outcome import clear_no_answer, record_no_answer
+from app.crews.outcome import (
+    clear_no_answer,
+    pending_no_answer,
+    record_no_answer,
+    track_crews,
+)
 from app.lifecycle_hooks import HookContext, HookPoint, HookRegistry
 
 
@@ -100,19 +105,20 @@ def test_signal_owned_request_id_avoids_duplicate_outer_envelope(monkeypatch) ->
 def test_signal_owned_request_reports_how_it_ended(
     monkeypatch: pytest.MonkeyPatch, reply: str, answered: bool | None,
 ) -> None:
+    envelope = subjective_request.begin_subjective_request(
+        "question", request_id="request:42")
     during = []
 
     def handle_locked(*_args: object, **_kwargs: object) -> str:
-        during.append(subjective_request._reports["request:42"])
+        during.append(envelope._answered)
         return reply
 
-    monkeypatch.setattr(subjective_request, "_reports", {})
     commander = Commander.__new__(Commander)
     monkeypatch.setattr(commander, "_handle_locked", handle_locked)
     commander.handle("question", "sender", [], "request:42", "context")
 
     assert during == [False]   # not answered until it is
-    assert subjective_request._reports == {"request:42": answered}
+    assert envelope._answered is answered
 
 
 def _gives_up() -> str:
@@ -154,3 +160,116 @@ def test_crew_that_gave_up_is_not_recorded_as_a_success(
     finally:
         clear_no_answer()
     assert recorded == [success]
+
+
+CRASH = "Crew pim failed: name 'x' is not defined"
+ANSWER = "Here is the finished comparison of the three offers."
+# What the review step may turn a crash into.
+POLITE = "Your calendar is not reachable right now. Have a look at it yourself."
+
+
+def _commander(
+    monkeypatch: pytest.MonkeyPatch, replies: dict[str, list[str]],
+) -> Commander:
+    """A Commander whose crews reply with the given texts, in turn."""
+    commander = Commander.__new__(Commander)
+    monkeypatch.setattr(
+        commander, "_run_crew_inner",
+        lambda crew, *_a, **_k: replies[crew].pop(0),
+    )
+    return commander
+
+
+@pytest.mark.parametrize(
+    ("replies", "answered"),
+    [([CRASH], False), ([CRASH, CRASH], False), ([CRASH, ANSWER], True),
+     (["I can't open that file."], True), ([], True)],
+)
+def test_reworded_crash_is_still_a_failure(
+    monkeypatch: pytest.MonkeyPatch, replies: list[str], answered: bool,
+) -> None:
+    commander = _commander(monkeypatch, {"pim": replies * 2})
+
+    def handle_locked(*_args: object, **_kwargs: object) -> str:
+        for _ in replies:
+            commander._run_crew("pim", "what is on today?")
+        return POLITE
+
+    monkeypatch.setattr(commander, "_handle_locked", handle_locked)
+    finished = []
+    monkeypatch.setattr(
+        subjective_request.SubjectiveRequestEnvelope, "finalize",
+        lambda _self, _result, *, success=True: finished.append(success),
+    )
+    envelope = subjective_request.begin_subjective_request(
+        "question", request_id="request:43")
+
+    commander.handle("question", "sender", [], "request:43", "context")
+    commander.handle("question", "scheduler")   # opens its own envelope
+
+    assert envelope._answered is answered
+    assert finished == [answered]
+
+
+def test_crew_that_raises_counts_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commander = _commander(monkeypatch, {"pim": []})
+    with track_crews() as crews, pytest.raises(IndexError):
+        commander._run_crew("pim", "what is on today?")
+    assert crews == [False]
+
+
+def test_parallel_crew_reports_its_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(reply: str) -> str:
+        return _commander(monkeypatch, {"pim": [reply]})._run_parallel_crew(
+            "pim", "task", difficulty=5, conversation_history="")
+
+    record_no_answer("creative", "left behind by an earlier request")
+    assert run(ANSWER) == ANSWER
+    assert run("I can't open that file.") == "I can't open that file."
+    with pytest.raises(RuntimeError, match="name 'x' is not defined"):
+        run(CRASH)
+    with pytest.raises(RuntimeError, match="empty reply"):
+        run("")
+
+    commander = Commander.__new__(Commander)
+    monkeypatch.setattr(commander, "_run_crew_inner", lambda *_a, **_k: _gives_up())
+    with pytest.raises(RuntimeError, match="^it hit its budget$"):
+        commander._run_parallel_crew(
+            "creative", "task", difficulty=5, conversation_history="")
+    assert pending_no_answer() is None   # nothing left for the next request
+
+
+@pytest.mark.parametrize(
+    ("replies", "answered", "merged"),
+    [({"pim": CRASH, "research": CRASH}, False, "wasn't able to put together"),
+     ({"pim": CRASH, "research": ANSWER}, True, "1 of 2 specialist step(s)"),
+     ({"pim": ANSWER, "research": ANSWER}, True, ANSWER)],
+)
+def test_request_with_several_crews_is_judged_by_its_crews(
+    monkeypatch: pytest.MonkeyPatch,
+    replies: dict[str, str], answered: bool, merged: str,
+) -> None:
+    commander = _commander(monkeypatch, {k: [v] for k, v in replies.items()})
+    commander.memory_tools = []
+    commander.last_crew_used = ""
+    monkeypatch.setattr(commander, "_route", lambda *_a, **_k: [
+        {"crew": crew, "task": "compare the offers", "difficulty": 5}
+        for crew in replies
+    ])
+    drafts = []
+    monkeypatch.setattr(
+        orchestrator, "vet_response",
+        lambda _request, draft, *_a, **_k: drafts.append(draft) or POLITE)
+    monkeypatch.setattr(orchestrator, "_run_proactive_scan", lambda *_a: "")
+    envelope = subjective_request.begin_subjective_request(
+        "compare the three offers", request_id="request:44")
+
+    reply = commander.handle(
+        "compare the three offers", "sender", [], "request:44", "context")
+
+    assert merged in "".join(drafts) + reply
+    assert envelope._answered is answered

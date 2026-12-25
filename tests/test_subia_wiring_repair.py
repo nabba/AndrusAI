@@ -9,10 +9,13 @@ hand-built loops, so the same gaps cannot reopen unnoticed.
 
 from __future__ import annotations
 
+import fcntl
+import gc
 import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +29,8 @@ for _mod in ("psycopg2", "psycopg2.pool", "psycopg2.extras",
 import pytest
 
 from app import subjective_request
-from app.crews.outcome import NoAnswer
+from app.crews import lifecycle
+from app.crews.outcome import NoAnswer, clear_no_answer, record_no_answer
 from app.lifecycle_hooks import HookContext, HookPoint, HookRegistry
 from app.subia import live_integration, persistence
 from app.subia.kernel import (
@@ -37,11 +41,12 @@ from app.subia.kernel import (
 )
 from app.subjective_request import (
     SubjectiveRequestEnvelope,
-    open_request,
+    begin_subjective_request,
     report_reply,
 )
 
 REPO = Path(__file__).resolve().parents[1]
+bind_crews = live_integration._bind_crew_lifecycle_stubs   # `live` replaces it
 CRASH_REPLY = (
     "Something went wrong processing your request. The self-healing system is "
     "analyzing the error and will attempt a fix. Please try again shortly."
@@ -158,6 +163,11 @@ def test_real_successes_still_raise_progress(live) -> None:
         (True, "\u26a0\ufe0f Today's OpenRouter budget is exhausted \u2014 the "
                "router can't run.", "", False),
         (True, "[ARTIFACT VERIFICATION FAILED]\nThis task was", "", False),
+        (True, "Crew pim failed: name 'x' is not defined", "", False),
+        (True, "Budget exceeded for research in 2026-12", "", False),
+        (True, "Budget exceeded", "", False),
+        (True, "Constitutional violation: 'deceive' detected in action", "", False),
+        (True, "Research failed: no sub-agents returned results.", "", False),
         (True, "I cannot complete this request as given.", "", None),
         (True, "I\u2019m withholding the draft because adversarial review found an "
                "unresolved critical quality issue: no source.", "", None),
@@ -166,6 +176,9 @@ def test_real_successes_still_raise_progress(live) -> None:
         ("yes", "Some text with a non-boolean flag.", "", None),
         (True, "Sorry for the delay. The totals are below.", "", True),
         (True, "Errors in Q3 fell by 12%.", "", True),
+        (True, "Budget exceeded for marketing in Q3: 12 000 EUR over.", "", True),
+        (True, "Constitutional violation: the court found one in 2019.", "", True),
+        (True, "The crew failed: that is how the film ends.", "", True),
         (True, "\u26a0\ufe0f Today's storm warning covers Harjumaa.", "", True),
         (True, "The first step didn't produce much, the second did.", "", True),
     ],
@@ -182,13 +195,21 @@ def test_failure_replies_match_what_the_system_really_sends() -> None:
 
     sources = "".join(
         (REPO / name).read_text(encoding="utf-8")
-        for name in ("app/main.py", "app/agents/commander/orchestrator.py")
+        for name in (
+            "app/main.py", "app/agents/commander/orchestrator.py",
+            "app/lifecycle_hooks.py", "app/control_plane/budgets.py",
+            "app/crews/research_crew.py", "app/crews/dossier_crew.py",
+            "app/crews/tech_radar_crew.py", "app/crews/retrospective_crew.py",
+        )
     ).lower().replace("\u2014", "-")
     missing = [reply for reply in SYSTEM_FAILURE_REPLIES if reply not in sources]
     assert missing == []
 
     # The ones matched by pattern, with the sample wording used above.
     assert "today's {provider_name} budget is exhausted " in sources
+    assert "crew {crew_name} failed: " in sources
+    assert "budget exceeded for {agent_role} in {period}" in sources
+    assert "constitutional violation: '{violation}' detected in action" in sources
     assert "i\u2019m withholding the draft because " in (
         REPO / "app/crews/critic_crew.py").read_text(encoding="utf-8").lower()
     assert "i'm pausing on this recommendation: " in (
@@ -213,9 +234,7 @@ def test_reworded_reply_keeps_the_commanders_outcome(
     live, reply: str | None, expected: bool | None,
 ) -> None:
     # main.py may let a model reword the reply before it finalizes it.
-    envelope = SubjectiveRequestEnvelope("task", request_id="request:reworded")
-    envelope.begin()
-    open_request("request:reworded")
+    envelope = begin_subjective_request("task", request_id="request:reworded")
     report_reply("request:reworded", reply)
     envelope.finalize("A friendlier way to put it.", success=True)
 
@@ -223,14 +242,56 @@ def test_reworded_reply_keeps_the_commanders_outcome(
 
 
 def test_reply_sent_before_the_commander_finished_is_a_failure(live) -> None:
-    envelope = SubjectiveRequestEnvelope("task", request_id="request:slow")
-    envelope.begin()
-    open_request("request:slow")
+    # It may not even have started: every worker can be busy.
+    envelope = begin_subjective_request("task", request_id="request:slow")
     envelope.finalize("This one took too long, please try again.", success=True)
     report_reply("request:slow", "The late answer nobody saw.")
 
     assert [e["success"] for e in live.kernel.self_state.agency_log] == [False]
-    assert "request:slow" not in subjective_request._reports
+    assert "request:slow" not in subjective_request._awaiting
+
+
+def test_abandoned_request_is_not_kept() -> None:
+    begin_subjective_request("task", request_id="request:abandoned")
+    gc.collect()
+    assert "request:abandoned" not in subjective_request._awaiting
+
+
+def test_missing_reply_is_a_failure(live) -> None:
+    begin_subjective_request("task").finalize(None, success=True)
+    assert live.kernel.self_state.agency_log[-1]["success"] is False
+
+
+def _gives_up() -> str:
+    record_no_answer("deep_research", "the gate did not clear the draft")
+    return "I completed the research passes, but the gate did not clear it."
+
+
+@pytest.mark.parametrize(
+    ("work", "expected"),
+    [(lambda: "Here is the finished comparison.", True),
+     (_gives_up, False),
+     (lambda: "", False),
+     (lambda: "I can't open that file.", None)],
+)
+def test_crew_started_without_the_commander_is_judged_too(
+    live, monkeypatch: pytest.MonkeyPatch,
+    work: Callable[[], str], expected: bool | None,
+) -> None:
+    for event in ("started", "completed", "failed"):
+        monkeypatch.setattr(
+            lifecycle.crew_events, f"fire_crew_{event}", lambda _ctx: None)
+    for name in ("subia_pre_task", "subia_post_task"):   # undone afterwards
+        monkeypatch.setattr(lifecycle, name, getattr(lifecycle, name))
+    bind_crews(live.state.hooks)
+
+    record_no_answer("creative", "an earlier crew")   # must not count here
+    try:
+        with lifecycle.crew_lifecycle("research", "researcher", "t") as ctx:
+            ctx.set_outcome(work())
+    finally:
+        clear_no_answer()
+    assert live.kernel.self_state.agency_log[-1]["success"] is expected
 
 
 def test_unknown_outcome_moves_nothing(live) -> None:
@@ -317,6 +378,18 @@ def test_missing_prediction_is_closed_but_never_scored_or_cached() -> None:
     assert all(p.resolved for p in kernel.predictions)
     assert all(p.prediction_error is None for p in kernel.predictions)
     assert cache.stats()["entries"] == 0
+
+
+def test_closed_prediction_is_not_shown_as_open() -> None:
+    from app.subia.introspection.topics.predictions import format_section
+
+    shown = format_section({"recent_predictions": [
+        {"operation": "a", "resolved": True, "prediction_error": None},
+        {"operation": "b", "resolved": False, "prediction_error": None},
+        {"operation": "c", "resolved": True, "prediction_error": 0.0},
+    ]}).splitlines()[-3:]
+    assert [line.split("conf=None ")[1] for line in shown] == [
+        "(closed, not scored)", "(unresolved)", "error=0.0"]
 
 
 def test_real_errors_reach_the_prediction_cache() -> None:
@@ -766,6 +839,32 @@ def test_two_cleanups_at_once_keep_the_uncleaned_backup(
         first = clean(apply=True)
         assert second[0].result().removed == []
     assert first.backup is not None and first.backup.read_bytes() == before
+
+
+def test_stuck_program_does_not_block_the_saved_self(
+    self_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.remove_subia_test_fixtures import clean
+
+    persistence.save_kernel_state(SubjectivityKernel(loop_count=7))
+    monkeypatch.setattr(persistence, "_LOCK_WAIT_S", 0.1)
+    before = {path.name: path.read_bytes() for path in self_dir.iterdir()}
+
+    with persistence._chain_path().open("rb") as other_program:
+        fcntl.flock(other_program, fcntl.LOCK_EX)
+        for attempt in (
+            lambda: clean(apply=False),
+            lambda: clean(apply=True),
+            lambda: persistence.save_kernel_state(SubjectivityKernel()),
+        ):
+            with pytest.raises(persistence.StateLockedError, match="in use"):
+                attempt()
+        # Starting with an empty self would be worse than an unlocked read.
+        assert persistence.load_kernel_state().loop_count == 7
+    assert {p.name: p.read_bytes() for p in self_dir.iterdir()} == before
+
+    persistence.save_kernel_state(SubjectivityKernel(loop_count=8))
+    assert persistence.verify_kernel_state().status == "verified"
 
 
 def test_cleanup_refuses_a_damaged_self(self_dir: Path) -> None:

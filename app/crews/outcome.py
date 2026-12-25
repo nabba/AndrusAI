@@ -33,14 +33,16 @@ directly.
 Scope note: this is a :class:`~contextvars.ContextVar`, so it is visible
 to the thread that ran the crew.  On the single-crew dispatch path — where
 both observed failures occurred — the crew and the gate decision share a
-thread, so the signal is seen.  Multi-crew dispatch already distinguishes
-failures structurally via ``ParallelResult.success``.
+thread, so the signal is seen.  Multi-crew dispatch turns the signal into
+``ParallelResult.success=False`` (``Commander._run_parallel_crew``).
 """
 
 from __future__ import annotations
 
 import contextvars
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,49 @@ def consume_no_answer() -> NoAnswer | None:
     except Exception:  # pragma: no cover — defensive
         logger.debug("consume_no_answer failed", exc_info=True)
         return None
+
+
+_crew_results: contextvars.ContextVar[list[bool] | None] = (
+    contextvars.ContextVar("crew_results", default=None)
+)
+
+
+@contextmanager
+def track_crews() -> Iterator[list[bool]]:
+    """Collect whether each crew run inside the block gave an answer.
+
+    When none of them did, the reply is not an answer however it reads: the
+    review step may turn "Crew pim failed: ..." into polite prose.
+    """
+    results: list[bool] = []
+    token = _crew_results.set(results)
+    try:
+        yield results
+    finally:
+        _crew_results.reset(token)
+
+
+def record_crew(answered: bool) -> None:
+    """Note how a crew ended, for the enclosing ``track_crews`` if any."""
+    results = _crew_results.get()
+    if results is not None:
+        results.append(answered)
+
+
+def gave_answer(reply: object, earlier: NoAnswer | None) -> bool:
+    """Whether the crew that just returned ``reply`` answered.
+
+    ``earlier`` is the signal that was pending before it ran.  Declining
+    counts as an answer here.  Never raises.
+    """
+    if pending_no_answer() is not earlier:
+        return False
+    try:
+        from app.subia.hooks import resolve_outcome
+        return resolve_outcome(True, str(reply or "")).success is not False
+    except Exception:
+        logger.debug("judging a crew's reply failed", exc_info=True)
+        return True
 
 
 def clear_no_answer() -> None:

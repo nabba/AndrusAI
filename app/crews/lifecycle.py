@@ -61,6 +61,7 @@ from typing import Iterator, Optional
 
 from app.crews import events as crew_events
 from app.crews.events import CrewEventContext
+from app.crews.outcome import pending_no_answer
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +84,13 @@ def subia_post_task(
     exc: BaseException | None,
     task_id: str,
     task_title: str,
+    reply: str | None = None,
 ) -> None:
-    """Observe a crew boundary after execution (live-bound when enabled)."""
+    """Observe a crew boundary after execution (live-bound when enabled).
+
+    status is "success", "no_answer" (the crew gave up) or "failed" (it
+    raised). reply is None when the crew never set an outcome.
+    """
 
 
 @contextmanager
@@ -118,13 +124,14 @@ class CrewContext:
     """
     _event_ctx: CrewEventContext
     _cost_explicit: bool = field(default=False, init=False)
+    _reply: str | None = field(default=None, init=False)
 
     @property
     def task_id(self) -> str:
         return self._event_ctx.task_id
 
     def set_outcome(self, result: str) -> None:
-        self._event_ctx.outcome = result or ""
+        self._reply = self._event_ctx.outcome = result or ""
 
     def set_tool_call_count(self, n: int) -> None:
         self._event_ctx.tool_call_count = n
@@ -191,6 +198,8 @@ def crew_lifecycle(
     # rather than allowing task-title collisions across concurrent crews.
     _subjective_task_id = event_ctx.task_id or f"crew:{uuid.uuid4().hex}"
     _emit_subjective_boundary = not _subjective_boundary_suppressed.get()
+    # An earlier crew's signal may still be pending; only a new one is ours.
+    _earlier_no_answer = pending_no_answer()
     if _emit_subjective_boundary:
         try:
             subia_pre_task(crew_name, task_title, _subjective_task_id)
@@ -262,9 +271,10 @@ def crew_lifecycle(
     finally:
         if _emit_subjective_boundary:
             try:
+                gave_up = pending_no_answer() is not _earlier_no_answer
                 subia_post_task(
-                    crew_name, "success", None,
-                    _subjective_task_id, task_title,
+                    crew_name, "no_answer" if gave_up else "success", None,
+                    _subjective_task_id, task_title, ctx._reply,
                 )
             except Exception:
                 logger.debug(

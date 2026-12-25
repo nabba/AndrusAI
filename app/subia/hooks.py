@@ -61,9 +61,9 @@ _HOOK_PRIORITY = 20
 
 # ── Task outcomes ─────────────────────────────────────────────────
 
-# Openings of the replies app/main.py and the Commander send when a request
-# failed. They return them like any answer, so the text is the only evidence
-# of these failures. Lower case, "-" for any dash, no leading symbols.
+# Openings of the replies app/main.py, the Commander and the crews send when
+# something failed. They return them like any answer, so the text is the only
+# evidence of these failures. Lower case, "-" for any dash, no leading symbols.
 # tests/test_subia_wiring_repair.py fails when a sender rewords one.
 SYSTEM_FAILURE_REPLIES: tuple[str, ...] = (
     "sorry - your request ran for 10+ minutes",
@@ -83,11 +83,20 @@ SYSTEM_FAILURE_REPLIES: tuple[str, ...] = (
     "artifact verification failed]",
     "ingestion error:",
     "no attachments could be processed",
+    "blocked by safety/budget hook",
+    "dangerous operation blocked: '",
+    "research failed: no sub-agents returned results",
+    "dossier build failed: ",
+    "tech radar failed: ",
+    "retrospective analysis failed: ",
 )
 # The same, for replies that name a crew or a provider.
 _NAMED_FAILURE_RE = re.compile(
     r"the [^.\n]{1,60} step didn't produce an answer:"
-    r"|today's [^.\n]{1,60} budget is exhausted",
+    r"|today's [^.\n]{1,60} budget is exhausted"
+    r"|crew [\w-]{1,40} failed:"
+    r"|budget exceeded( for \S{1,60} in \d{4}-\d\d)?\s*$"
+    r"|constitutional violation: '[^'\n]{1,80}' detected in action",
     re.IGNORECASE,
 )
 _ERROR_OUTPUT_RE = re.compile(r"(error|exception|traceback)\s*[:(]", re.IGNORECASE)

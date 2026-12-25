@@ -41,6 +41,7 @@ import json
 import logging
 import re
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -77,6 +78,9 @@ _FRONTMATTER_RE = re.compile(
 def save_kernel_state(kernel: SubjectivityKernel) -> None:
     """Persist the kernel to paths.KERNEL_STATE and paths.HOT_MD, and link
     this save to the previous one through the continuity marker.
+
+    Raises StateLockedError, with nothing written, when another process is
+    stuck in a save; the next save includes this one.
     """
     with _state_lock(write=True):
         # Build the payload once: it stamps some times with "now", so a second
@@ -139,20 +143,33 @@ _STATE_LOCK = threading.RLock()
 _lock_depth = 0   # only touched while holding _STATE_LOCK
 _CHAIN_TAIL_BYTES = 4096
 _last_break_logged = ""
+# How long to wait for another process. A save takes milliseconds, and the
+# gateway saves on its main thread, so a stuck process may not hold it up.
+_LOCK_WAIT_S = 2.0
+
+
+class StateLockedError(RuntimeError):
+    """Another process kept the saved self locked for too long."""
 
 
 @contextmanager
-def _state_lock(*, write: bool = False) -> Iterator[None]:
+def _state_lock(
+    *, write: bool = False, required: bool = False,
+) -> Iterator[None]:
     """Keep the saved file and its chain entry in step.
 
     Holds off other threads and, through a lock on the chain file, other
     processes on this machine; two interleaved saves would otherwise look
     like tampering. It does not merge kernels: the last save still wins. A
     nested call relies on the outer one, so never write inside a read.
+
+    Raises StateLockedError when another process holds the lock too long. A
+    read goes ahead without it unless `required`: starting with an empty self
+    would be worse, and the file is always replaced whole.
     """
     global _lock_depth
     with _STATE_LOCK:
-        handle = None if _lock_depth else _lock_chain_file(write)
+        handle = None if _lock_depth else _lock_chain_file(write, required)
         _lock_depth += 1
         try:
             yield
@@ -162,7 +179,7 @@ def _state_lock(*, write: bool = False) -> Iterator[None]:
                 handle.close()   # also releases the lock
 
 
-def _lock_chain_file(write: bool) -> BinaryIO | None:
+def _lock_chain_file(write: bool, required: bool) -> BinaryIO | None:
     """Lock the chain file. Returns None when it cannot be opened: nothing
     was saved yet, or the save itself is about to report the problem.
     """
@@ -173,10 +190,26 @@ def _lock_chain_file(write: bool) -> BinaryIO | None:
         handle = path.open("ab" if write else "rb")
     except OSError:
         return None
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-    except OSError:
-        logger.warning("subia.persistence: %s cannot be locked", path.name)
+    mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+    deadline = time.monotonic() + _LOCK_WAIT_S
+    while True:
+        try:
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            return handle
+        except BlockingIOError:
+            if time.monotonic() < deadline:
+                time.sleep(0.02)
+                continue
+            problem = "is in use by another program"
+            refuse = write or required
+        except OSError:   # this file system has no locks
+            problem = "cannot be locked"
+            refuse = required
+        break
+    if refuse:
+        handle.close()
+        raise StateLockedError(f"{path.name} {problem}")
+    logger.warning("subia.persistence: %s %s", path.name, problem)
     return handle
 
 

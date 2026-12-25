@@ -1314,13 +1314,19 @@ class Commander:
                 _prog_exc, exc_info=False,
             )
 
+        from app.crews.outcome import gave_answer, pending_no_answer, record_crew
+        _earlier_no_answer = pending_no_answer()
+        _answered = False
         try:
-            return self._run_crew_inner(
+            reply = self._run_crew_inner(
                 crew_name, crew_task, parent_task_id=parent_task_id,
                 difficulty=difficulty, conversation_history=conversation_history,
                 preloaded_context=preloaded_context, _t_outer=_time.monotonic(),
             )
+            _answered = gave_answer(reply, _earlier_no_answer)
+            return reply
         finally:
+            record_crew(_answered)
             reset_active_difficulty(_diff_token)
             # Verified Plan §7 Gap A closure — release the local-tier
             # ContextVar so the next request sees the default again.
@@ -1333,6 +1339,30 @@ class Commander:
                         "_run_crew: reset_active_local_tier raised",
                         exc_info=True,
                     )
+
+    def _run_parallel_crew(
+        self, crew_name: str, crew_task: str, *,
+        difficulty: int, conversation_history: str,
+    ) -> str:
+        """Run one crew of a multi-crew request; raise if it gave no answer.
+
+        run_parallel takes any returned text for a result, so a text about a
+        failure would be merged into the reply as if it were an answer.
+        """
+        from app.crews.outcome import (
+            clear_no_answer, consume_no_answer, track_crews,
+        )
+        clear_no_answer()   # the pooled thread may hold an earlier request's
+        with track_crews() as answered:
+            reply = self._run_crew(
+                crew_name, crew_task, difficulty=difficulty,
+                conversation_history=conversation_history,
+            )
+        gave_up = consume_no_answer()
+        if answered and not any(answered):
+            raise RuntimeError(
+                gave_up.cause if gave_up else reply or "empty reply")
+        return reply
 
     def _run_crew_inner(self, crew_name: str, crew_task: str,
                   parent_task_id: str = None, difficulty: int = 5,
@@ -3035,8 +3065,9 @@ class Commander:
         subjective_context: str = "",
     ) -> str:
         """Decompose input, dispatch to the right crew(s), return the answer."""
+        from app.crews.outcome import track_crews
         from app.project_context import agent_scope, sender_scope
-        from app.subjective_request import open_request, report_reply
+        from app.subjective_request import report_reply
         # Signal owns the canonical outer envelope because it performs final
         # grounding/persona rewriting after Commander returns. Other callers
         # (scheduler, dashboard, QoS, skills) get an equivalent fallback here.
@@ -3050,8 +3081,6 @@ class Commander:
                 logger.debug(
                     "Commander subjective request begin failed", exc_info=True,
                 )
-        else:
-            open_request(subjective_request_id)
         # ── Request-boundary cleanup (2026-07-25) ────────────────────────
         # ``handle()`` is the top of the request stack and runs on a
         # long-lived pooled thread (``main._commander_pool``). Request-scoped
@@ -3069,7 +3098,8 @@ class Commander:
         # below is idempotent — a second call just returns None.
         try:
             try:
-                with agent_scope("commander"), sender_scope(sender or None):
+                with (agent_scope("commander"), sender_scope(sender or None),
+                      track_crews() as crews):
                     result = self._handle_locked(
                         user_input, sender, attachments,
                         request_subjective_context=subjective_context,
@@ -3078,10 +3108,11 @@ class Commander:
                 if envelope is not None:
                     envelope.finalize("Request failed before completion.", success=False)
                 raise
+            answered = any(crews) or not crews   # no crew: judged by its text
             if envelope is not None:
-                envelope.finalize(result, success=True)
+                envelope.finalize(result, success=answered)
             if subjective_request_id:
-                report_reply(subjective_request_id, result)
+                report_reply(subjective_request_id, result, success=answered)
             return result
         finally:
             try:
@@ -4141,6 +4172,10 @@ class Commander:
                     if rec.triggered:
                         if rec.success and rec.text:
                             final_result = rec.text
+                            # forge_queue only explains why nothing worked.
+                            if rec.strategies_tried[-1:] != ["forge_queue"]:
+                                from app.crews.outcome import record_crew
+                                record_crew(True)
                             if rec.route_changed and rec.note:
                                 # Append a single-line note so the user
                                 # knows the answer's source changed.
@@ -4247,7 +4282,7 @@ class Commander:
                     continue
                 difficulty_map[name] = diff
                 parallel_tasks.append(
-                    (name, lambda n=name, t=task_desc, di=diff: self._run_crew(
+                    (name, lambda n=name, t=task_desc, di=diff: self._run_parallel_crew(
                         n, t, difficulty=di, conversation_history=_crew_history,
                     ))
                 )
@@ -4303,6 +4338,9 @@ class Commander:
                 _dispatch_error = f"Parallel dispatch failed: {_par_exc}"
                 logger.error(_dispatch_error, exc_info=True)
                 results = []
+
+            from app.crews.outcome import record_crew
+            record_crew(any(r.success for r in results))
 
             # Aggregate raw results into one response (vet once at the
             # end, not per-crew). Extracted to _merge_crew_results() so
