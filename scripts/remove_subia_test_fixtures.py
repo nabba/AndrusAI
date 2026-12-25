@@ -6,8 +6,11 @@ carried its "investor memo" commitment as their own. This script removes
 exactly what that fixture and its one test task left behind, and nothing
 else:
 
-  commitment c1, prediction p1, scene items s1 and s2, and the oldest
-  "done" entry in the action log and in the pending episodes.
+  commitment c1, prediction p1, scene items s1 and s2, and the "done"
+  entry its test task left first in the action log and in the pending
+  episodes. That entry is only removed while the list has never been full:
+  the test started with empty lists, so until the oldest entries start to
+  drop off, the first one is the test's.
 
 It shows what it would remove; --apply backs the file up next to the
 original and saves the result with a continuity marker. Stop the gateway
@@ -31,6 +34,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.subia import persistence  # noqa: E402
 from app.subia.kernel import SubjectivityKernel  # noqa: E402
+
+# Where SubIALoop starts to drop the oldest entries.
+_ACTION_LOG_LIMIT = 200
+_PENDING_EPISODES_LIMIT = 100
 
 
 @dataclass
@@ -64,8 +71,10 @@ def _drop(items: list, label: str, is_test: Callable[[Any], bool]) -> list[str]:
     return dropped
 
 
-def _drop_first_done(entries: list, label: str, key: str) -> list[str]:
-    if entries and entries[0].get(key) == "done":
+def _drop_first_done(
+    entries: list, label: str, key: str, limit: int,
+) -> list[str]:
+    if entries and len(entries) < limit and entries[0].get(key) == "done":
         del entries[0]
         return [f'{label} "done"']
     return []
@@ -78,12 +87,12 @@ def _remove_fixtures(kernel: SubjectivityKernel) -> list[str]:
         *_drop(kernel.predictions, "prediction", _is_test_prediction),
         *_drop(kernel.scene, "scene item", _is_test_scene_item),
     ]
-    if removed:   # "done" alone proves nothing; next to the fixture it does
+    if removed:   # without the fixture, a first "done" is somebody's work
         removed += _drop_first_done(
-            self_state.agency_log, "action", "summary")
+            self_state.agency_log, "action", "summary", _ACTION_LOG_LIMIT)
         removed += _drop_first_done(
             kernel.consolidation_buffer.pending_episodes, "episode",
-            "result_summary")
+            "result_summary", _PENDING_EPISODES_LIMIT)
     return removed
 
 

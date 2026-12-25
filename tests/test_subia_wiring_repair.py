@@ -10,6 +10,8 @@ hand-built loops, so the same gaps cannot reopen unnoticed.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -268,7 +270,69 @@ def test_correct_predictions_do_not_wear_the_cache_out() -> None:
     assert cached(ctx).confidence == pytest.approx(0.64)
 
 
+def test_late_result_does_not_score_a_replacement_entry() -> None:
+    from app.subia.prediction.cache import PredictionCache, cached_predict_fn
+
+    made: list[Prediction] = []
+
+    def predict(_ctx: dict) -> Prediction:
+        made.append(Prediction(
+            id=f"p{len(made)}", operation="o",
+            predicted_outcome={"summary": "fine"}, predicted_self_change={},
+            predicted_homeostatic_effect={}, confidence=0.9, created_at="",
+        ))
+        return made[-1]
+
+    cached = cached_predict_fn(
+        predict, PredictionCache(max_entries=1, min_uses=1))
+    research = {"agent_role": "r", "task_description": "research it"}
+    first = cached(research)
+    cached({"agent_role": "r", "task_description": "write it"})   # evicts it
+    second = cached(research)                                     # a new entry
+    assert first.id != second.id
+
+    before = cached(research).confidence
+    cached.record_outcome(first.id, False)
+    assert cached(research).confidence == before
+    cached.record_outcome(second.id, False)
+    assert cached(research).confidence < before
+
+
 # ── Episode store ────────────────────────────────────────────────
+
+def test_new_episode_can_be_recalled_in_idle_time(
+    live, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.subia.idle import production_adapters
+
+    shared = [{"memory": "shared one"}, {"memory": "shared two"}]
+    monkeypatch.setattr(
+        production_adapters, "_search_shared_pool", lambda query, limit: shared)
+    _request(1, "Compared the ticket prices for the spring concerts.")
+
+    recall = production_adapters._reverie_adapters().mem0_full_search
+    found = recall("ticket prices", 2)
+    assert found[0]["result_summary"].startswith("Compared the ticket prices")
+    assert found[1:] == shared[:1]
+    assert recall("unrelated topic", 3) == shared
+
+
+def test_overlooked_episodes_can_be_listed_and_promoted(tmp_path: Path) -> None:
+    from app.subia.memory.dual_tier import DualTierMemoryAccess
+    from app.subia.memory.episode_store import EpisodeStore
+
+    full = EpisodeStore(tmp_path / "full.jsonl")
+    curated = EpisodeStore(tmp_path / "curated.jsonl")
+    weak = {"result_summary": "said hello", "significance": 0.1}
+    kept = {"result_summary": "compared ticket prices", "significance": 0.4}
+    full.add(weak)
+    record_id = full.add(kept)
+    access = DualTierMemoryAccess(mem0_curated=curated, mem0_full=full)
+
+    assert [r["id"] for r in access.find_overlooked()] == [record_id]
+    assert access.promote_to_curated(record_id, reason="matters now")
+    assert access.find_overlooked() == []
+    assert access.recall("ticket")[0]["promoted_reason"] == "matters now"
 
 def test_episode_store_survives_reopen_and_finds_records(tmp_path: Path) -> None:
     from app.subia.memory.episode_store import EpisodeStore
@@ -430,6 +494,37 @@ def test_failed_saves_are_not_mistaken_for_tampering(
     assert persistence.verify_kernel_state().status == "verified"
 
 
+def test_two_processes_saving_at_once_do_not_look_like_tampering(
+    self_dir: Path,
+) -> None:
+    script = (
+        "import sys; from pathlib import Path\n"
+        "from app.subia import persistence as p\n"
+        "from app.subia.kernel import SubjectivityKernel\n"
+        "p.KERNEL_STATE = Path(sys.argv[1]) / 'kernel-state.md'\n"
+        "p.HOT_MD = Path(sys.argv[1]) / 'hot.md'\n"
+        "for n in range(40):\n"
+        "    p.save_kernel_state(SubjectivityKernel(loop_count=n))\n"
+        "    status = p.verify_kernel_state()\n"
+        "    assert status.status == 'verified', status\n"
+    )
+    savers = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(self_dir)], cwd=REPO,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(2)
+    ]
+    errors = [saver.communicate(timeout=60)[1] for saver in savers]
+    assert [saver.returncode for saver in savers] == [0, 0], errors
+
+    chain = _rows(self_dir / "continuity-chain.jsonl")
+    assert len(chain) == 80
+    assert [row["previous"] for row in chain[1:]] == [
+        row["marker"] for row in chain[:-1]]
+
+
 def test_half_written_chain_line_does_not_break_the_next_save(
     self_dir: Path,
 ) -> None:
@@ -506,6 +601,26 @@ def test_cleanup_removes_only_the_leaked_fixtures(self_dir: Path) -> None:
     real.self_state.agency_log.append({"summary": "done", "success": True})
     persistence.save_kernel_state(real)
     assert clean(apply=True).removed == []
+
+
+def test_cleanup_leaves_lists_that_may_have_dropped_the_test_entry(
+    self_dir: Path,
+) -> None:
+    from scripts.remove_subia_test_fixtures import clean
+    from tests.test_phase7_memory import _rich_kernel
+
+    kernel = _rich_kernel()
+    kernel.self_state.agency_log += [{"summary": "done", "success": True}] * 200
+    kernel.consolidation_buffer.pending_episodes += [
+        {"result_summary": "done"}] * 100
+    persistence.save_kernel_state(kernel)
+
+    removed = clean(apply=True).removed
+    assert "commitment c1" in removed
+    assert not [label for label in removed if "done" in label]
+    cleaned = persistence.load_kernel_state()
+    assert len(cleaned.self_state.agency_log) == 200
+    assert len(cleaned.consolidation_buffer.pending_episodes) == 100
 
 
 def test_cleanup_refuses_a_damaged_self(self_dir: Path) -> None:

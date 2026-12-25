@@ -27,6 +27,10 @@ logger = logging.getLogger(__name__)
 
 _WORD_RE = re.compile(r"\w{3,}")
 
+# Words DualTierMemoryAccess uses to ask for episodes in general. Episodes do
+# not contain them, so treating them as a topic would find nothing.
+_GENERAL_WORDS = frozenset({"recent", "experiences", "around", "days"})
+
 
 def append_jsonl(path: Path, record: dict) -> None:
     """Append one record durably, starting on a fresh line even when an
@@ -74,9 +78,10 @@ class EpisodeStore:
 
     def search(self, query: str, limit: int = 10) -> list[dict]:
         """Return records sharing words with the query, best match first and
-        newer first among equals. An empty query returns the newest records.
+        newer first among equals. A query without a topic, such as
+        "recent experiences" or "", returns the newest records.
         """
-        wanted = _words(query)
+        wanted = _words(query) - _GENERAL_WORDS
         scored = [
             (len(wanted & _record_words(record)), index, record)
             for index, record in enumerate(self._load().values())

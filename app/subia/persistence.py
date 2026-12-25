@@ -35,15 +35,17 @@ Infrastructure-level. Not agent-modifiable. See PROGRAM.md Phase 4.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
 import re
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from app.paths import HOT_MD, KERNEL_STATE
 from app.safe_io import safe_write
@@ -76,7 +78,7 @@ def save_kernel_state(kernel: SubjectivityKernel) -> None:
     """Persist the kernel to paths.KERNEL_STATE and paths.HOT_MD, and link
     this save to the previous one through the continuity marker.
     """
-    with _STATE_LOCK:
+    with _state_lock(write=True):
         # Build the payload once: it stamps some times with "now", so a second
         # build could differ from the one the marker was computed over.
         payload = _kernel_payload(kernel)
@@ -111,7 +113,7 @@ def load_kernel_state(path: Path | str | None = None) -> SubjectivityKernel:
     target = Path(path) if path else KERNEL_STATE
     if target != KERNEL_STATE:
         return _read_kernel(target)
-    with _STATE_LOCK:
+    with _state_lock():
         continuity = verify_kernel_state()
         kernel = _read_kernel(target)
     if continuity.status == "broken":
@@ -134,8 +136,48 @@ def _read_kernel(target: Path) -> SubjectivityKernel:
 # ── Continuity marker ─────────────────────────────────────────────
 
 _STATE_LOCK = threading.RLock()
+_lock_depth = 0   # only touched while holding _STATE_LOCK
 _CHAIN_TAIL_BYTES = 4096
 _last_break_logged = ""
+
+
+@contextmanager
+def _state_lock(*, write: bool = False) -> Iterator[None]:
+    """Keep the saved file and its chain entry in step.
+
+    Holds off other threads and, through a lock on the chain file, other
+    processes on this machine; two interleaved saves would otherwise look
+    like tampering. It does not merge kernels: the last save still wins. A
+    nested call relies on the outer one, so never write inside a read.
+    """
+    global _lock_depth
+    with _STATE_LOCK:
+        handle = None if _lock_depth else _lock_chain_file(write)
+        _lock_depth += 1
+        try:
+            yield
+        finally:
+            _lock_depth -= 1
+            if handle is not None:
+                handle.close()   # also releases the lock
+
+
+def _lock_chain_file(write: bool) -> BinaryIO | None:
+    """Lock the chain file. Returns None when it cannot be opened: nothing
+    was saved yet, or the save itself is about to report the problem.
+    """
+    path = _chain_path()
+    try:
+        if write:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("ab" if write else "rb")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+    except OSError:
+        logger.warning("subia.persistence: %s cannot be locked", path.name)
+    return handle
 
 
 @dataclass(frozen=True)
@@ -155,7 +197,7 @@ class ContinuityStatus:
 
 def verify_kernel_state() -> ContinuityStatus:
     """Check paths.KERNEL_STATE against the continuity chain. Never raises."""
-    with _STATE_LOCK:
+    with _state_lock():
         chain = _chain_tail()
         try:
             content = KERNEL_STATE.read_text(encoding="utf-8")

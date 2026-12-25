@@ -24,6 +24,7 @@ a pure container; callers decide when to consult it and when to store.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import time
 from dataclasses import dataclass, field
@@ -43,6 +44,8 @@ class _Entry:
     recent_accuracy: float = 0.5
     last_used_at: float = field(default_factory=time.monotonic)
     serve_count: int = 0   # incremented on every HIT served
+    # Tells this entry from a later one stored under the same signature.
+    generation: int = field(default_factory=itertools.count(1).__next__)
 
 
 class PredictionCache:
@@ -142,15 +145,23 @@ class PredictionCache:
             ),
         )
 
-    def record_outcome(self, signature: str, succeeded: bool) -> None:
-        """Score the entry against what happened.
+    def generation(self, signature: str) -> int | None:
+        """Identify the entry now stored under a signature, if any."""
+        entry = self._entries.get(signature)
+        return entry.generation if entry is not None else None
+
+    def record_outcome(
+        self, signature: str, succeeded: bool, generation: int | None,
+    ) -> None:
+        """Score the entry a prediction came from against what happened.
+        Ignored when that entry has since been evicted or replaced.
 
         Uses the template's own confidence. The served copy is already
         damped by past accuracy; scoring that one would damp it again on
         every success until the entry was worthless.
         """
         entry = self._entries.get(signature)
-        if entry is not None:
+        if entry is not None and entry.generation == generation:
             error = abs(float(succeeded) - float(entry.template.confidence))
             self.update_accuracy(signature, 1.0 - error)
 
@@ -296,18 +307,20 @@ def cached_predict_fn(
     This lets SubIALoop stay cache-agnostic; callers opt in by wrapping.
     """
     cache = cache if cache is not None else PredictionCache()
-    served: dict[str, str] = {}   # prediction id -> signature, oldest first
+    # prediction id -> signature and generation of its entry, oldest first
+    served: dict[str, tuple[str, int | None]] = {}
 
     def _remember(prediction: Prediction, sig: str) -> Prediction:
-        served[prediction.id] = sig
+        served[prediction.id] = (sig, cache.generation(sig))
         while len(served) > 512:   # tasks that never report back
             served.pop(next(iter(served)))
         return prediction
 
     def _record_outcome(prediction_id: str, succeeded: bool) -> None:
-        sig = served.pop(prediction_id, None)
-        if sig is not None:
-            cache.record_outcome(sig, succeeded)
+        origin = served.pop(prediction_id, None)
+        if origin is not None:
+            sig, generation = origin
+            cache.record_outcome(sig, succeeded, generation)
 
     def _predict(ctx: dict):
         agent_role = str(ctx.get("agent_role", "agent"))
