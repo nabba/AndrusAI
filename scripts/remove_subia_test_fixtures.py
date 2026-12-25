@@ -99,9 +99,16 @@ def _remove_fixtures(kernel: SubjectivityKernel) -> list[str]:
 def clean(*, apply: bool) -> CleanupReport:
     """Remove the leaked fixtures from paths.KERNEL_STATE.
 
-    Raises RuntimeError, changing nothing, when the saved self is damaged or
-    would not survive being loaded and saved unchanged.
+    Raises RuntimeError, leaving the self as it was, when it is damaged or
+    would not survive being loaded and saved unchanged. Nothing else can
+    save the self meanwhile, so the backup is always the uncleaned one.
     """
+    save = apply and persistence.KERNEL_STATE.exists()
+    with persistence._state_lock(write=save):
+        return _clean(apply)
+
+
+def _clean(apply: bool) -> CleanupReport:
     path = persistence.KERNEL_STATE
     continuity = persistence.verify_kernel_state()
     if continuity.status in ("absent", "broken"):

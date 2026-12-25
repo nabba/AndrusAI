@@ -32,7 +32,10 @@ from typing import Iterable, Optional
 
 from app.subia.config import SUBIA_CONFIG
 from app.subia.kernel import Prediction
-from app.subia.prediction.llm_predict import is_fallback_prediction
+from app.subia.prediction.llm_predict import (
+    is_fallback_prediction,
+    outcome_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,7 @@ class _Entry:
     template: Prediction
     use_count: int = 0
     recent_accuracy: float = 0.5
+    outcome_count: int = 0   # results it has been scored against
     last_used_at: float = field(default_factory=time.monotonic)
     serve_count: int = 0   # incremented on every HIT served
     # Tells this entry from a later one stored under the same signature.
@@ -156,14 +160,15 @@ class PredictionCache:
         """Score the entry a prediction came from against what happened.
         Ignored when that entry has since been evicted or replaced.
 
-        Uses the template's own confidence. The served copy is already
-        damped by past accuracy; scoring that one would damp it again on
-        every success until the entry was worthless.
+        Scores the template. The served copy is already damped by past
+        accuracy; scoring that one would damp it again every time it was
+        right until the entry was worthless.
         """
         entry = self._entries.get(signature)
         if entry is not None and entry.generation == generation:
-            error = abs(float(succeeded) - float(entry.template.confidence))
-            self.update_accuracy(signature, 1.0 - error)
+            error = outcome_error(entry.template, succeeded)
+            if error is not None:
+                self.update_accuracy(signature, 1.0 - error)
 
     def update_accuracy(self, signature: str, observed_accuracy: float) -> None:
         """Feed back an observed accuracy (1 - error) for the entry.
@@ -180,20 +185,22 @@ class PredictionCache:
         alpha = 0.3
         new_accuracy = max(0.0, min(1.0, float(observed_accuracy)))
         entry.recent_accuracy = (1 - alpha) * entry.recent_accuracy + alpha * new_accuracy
+        entry.outcome_count += 1
 
         # Phase 6: accuracy-driven eviction. A cache entry that
         # keeps producing bad predictions must be refreshed from
         # live LLM. Only evict after the entry has been tested
-        # enough times to be statistically meaningful.
+        # enough times to be statistically meaningful. use_count would
+        # not do: it stops growing once the entry is being served.
         if (
-            entry.use_count >= self._eviction_min_uses
+            entry.outcome_count >= self._eviction_min_uses
             and entry.recent_accuracy < self._eviction_floor
         ):
             logger.info(
                 "prediction_cache: accuracy-eviction for signature=%s "
-                "(recent_accuracy=%.3f < floor=%.3f, use_count=%d)",
+                "(recent_accuracy=%.3f < floor=%.3f, outcome_count=%d)",
                 signature, entry.recent_accuracy,
-                self._eviction_floor, entry.use_count,
+                self._eviction_floor, entry.outcome_count,
             )
             self._entries.pop(signature, None)
             self.accuracy_evictions = getattr(

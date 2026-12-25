@@ -41,7 +41,7 @@ CRASH_REPLY = (
     "analyzing the error and will attempt a fix. Please try again shortly."
 )
 GOOD_PREDICTION = json.dumps(
-    {"world_changes": {"summary": "answer delivered"}, "confidence": 0.8},
+    {"world_changes": {"task_succeeds": True}, "confidence": 0.8},
 )
 
 
@@ -88,6 +88,12 @@ def _request(n: int, reply: object, *, success: bool = True) -> None:
     envelope.finalize(reply, success=success)
 
 
+def _predictor(reply: str):
+    """The production predictor, with the model's reply fixed."""
+    from app.subia.prediction.llm_predict import build_llm_predict_fn
+    return build_llm_predict_fn(llm=SimpleNamespace(call=lambda _prompt: reply))
+
+
 def _rows(path: Path) -> list[dict]:
     if not path.exists():
         return []
@@ -110,6 +116,12 @@ def test_thirty_crashes_are_thirty_failures_and_thirty_episodes(live) -> None:
     pending = live.kernel.consolidation_buffer.pending_episodes
     assert all(episode["wrote_full"] for episode in pending)
     assert [p.resolved for p in live.kernel.predictions] == [True] * 30
+
+    # The periodic reflection ran, and wrote next to the other test files.
+    from app.subia.safety import narrative_audit
+    from app.subia.wiki_surface import consciousness_state
+    assert consciousness_state.CONSCIOUSNESS_STATE.exists()
+    assert narrative_audit._AUDIT_LOG.exists()
 
 
 def test_real_successes_still_raise_progress(live) -> None:
@@ -209,6 +221,25 @@ def test_overlapping_tasks_close_their_own_prediction(live) -> None:
     assert [e["prediction_error"] for e in episodes] == pytest.approx([0.8, 0.2])
 
 
+@pytest.mark.parametrize(
+    ("expected", "happened", "error"),
+    [(True, True, 0.1), (True, False, 0.9), (False, False, 0.1),
+     (False, True, 0.9), (None, True, None), ("yes", True, None)],
+)
+def test_prediction_is_scored_against_what_it_said(
+    live, expected: object, happened: bool, error: float | None,
+) -> None:
+    reply = json.dumps(
+        {"world_changes": {"task_succeeds": expected}, "confidence": 0.9})
+    live.state.loop._predict_fn = _predictor(reply)
+    _request(1, "Here is the table.", success=happened)
+
+    prediction = live.kernel.predictions[-1]
+    assert prediction.resolved is True
+    assert prediction.prediction_error == (
+        None if error is None else pytest.approx(error))
+
+
 def test_missing_prediction_is_closed_but_never_scored_or_cached() -> None:
     from app.subia.hooks import SubIALifecycleHooks
     from app.subia.loop import SubIALoop
@@ -238,7 +269,7 @@ def test_real_errors_reach_the_prediction_cache() -> None:
 
     def predict(_ctx: dict) -> Prediction:
         return Prediction(
-            id="live", operation="o", predicted_outcome={"summary": "fine"},
+            id="live", operation="o", predicted_outcome={"task_succeeds": True},
             predicted_self_change={}, predicted_homeostatic_effect={},
             confidence=0.9, created_at="",
         )
@@ -257,7 +288,7 @@ def test_correct_predictions_do_not_wear_the_cache_out() -> None:
 
     def predict(_ctx: dict) -> Prediction:
         return Prediction(
-            id="live", operation="o", predicted_outcome={"summary": "fine"},
+            id="live", operation="o", predicted_outcome={"task_succeeds": True},
             predicted_self_change={}, predicted_homeostatic_effect={},
             confidence=0.8, created_at="",
         )
@@ -270,6 +301,30 @@ def test_correct_predictions_do_not_wear_the_cache_out() -> None:
     assert cached(ctx).confidence == pytest.approx(0.64)
 
 
+def test_entry_that_keeps_being_wrong_is_replaced() -> None:
+    from app.subia.prediction.cache import PredictionCache, cached_predict_fn
+
+    asked: list[Prediction] = []
+
+    def predict(_ctx: dict) -> Prediction:
+        asked.append(Prediction(
+            id=f"live{len(asked)}", operation="o",
+            predicted_outcome={"task_succeeds": not asked},
+            predicted_self_change={}, predicted_homeostatic_effect={},
+            confidence=0.9, created_at="",
+        ))
+        return asked[-1]
+
+    cache = PredictionCache()   # production settings
+    cached = cached_predict_fn(predict, cache)
+    ctx = {"agent_role": "researcher", "task_description": "task"}
+    # Every answer after the first is right, but the first one is served.
+    for _ in range(10):
+        cached.record_outcome(cached(ctx).id, False)
+    assert cache.stats()["accuracy_evictions"] == 1
+    assert cached(ctx).predicted_outcome == {"task_succeeds": False}
+
+
 def test_late_result_does_not_score_a_replacement_entry() -> None:
     from app.subia.prediction.cache import PredictionCache, cached_predict_fn
 
@@ -278,7 +333,7 @@ def test_late_result_does_not_score_a_replacement_entry() -> None:
     def predict(_ctx: dict) -> Prediction:
         made.append(Prediction(
             id=f"p{len(made)}", operation="o",
-            predicted_outcome={"summary": "fine"}, predicted_self_change={},
+            predicted_outcome={"task_succeeds": True}, predicted_self_change={},
             predicted_homeostatic_effect={}, confidence=0.9, created_at="",
         ))
         return made[-1]
@@ -555,8 +610,15 @@ def test_gateway_start_reports_memory_and_continuity(live) -> None:
 def test_every_test_is_kept_away_from_the_live_self() -> None:
     from app import paths
 
+    from app.subia.connections import training_signal
+    from app.subia.safety import narrative_audit
+    from app.subia.wiki_surface import consciousness_state
+
     for path in (persistence.KERNEL_STATE, persistence.HOT_MD,
-                 paths.SUBIA_EPISODES_FULL, paths.SUBIA_EPISODES_CURATED):
+                 paths.SUBIA_EPISODES_FULL, paths.SUBIA_EPISODES_CURATED,
+                 consciousness_state.CONSCIOUSNESS_STATE,
+                 narrative_audit._AUDIT_LOG,
+                 training_signal.get_emitter().queue_path):
         assert not path.is_relative_to(paths.WORKSPACE_ROOT), path
 
 
@@ -621,6 +683,32 @@ def test_cleanup_leaves_lists_that_may_have_dropped_the_test_entry(
     cleaned = persistence.load_kernel_state()
     assert len(cleaned.self_state.agency_log) == 200
     assert len(cleaned.consolidation_buffer.pending_episodes) == 100
+
+
+def test_two_cleanups_at_once_keep_the_uncleaned_backup(
+    self_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from scripts.remove_subia_test_fixtures import clean
+    from tests.test_phase7_memory import _rich_kernel
+
+    persistence.save_kernel_state(_rich_kernel())
+    before = persistence.KERNEL_STATE.read_bytes()
+    copy, second = shutil.copy2, []
+
+    def copy_while_another_runs(source: Path, target: Path) -> None:
+        if not second:
+            second.append(pool.submit(clean, apply=True))
+            wait(second, timeout=0.3)
+        copy(source, target)
+
+    monkeypatch.setattr(shutil, "copy2", copy_while_another_runs)
+    with ThreadPoolExecutor() as pool:
+        first = clean(apply=True)
+        assert second[0].result().removed == []
+    assert first.backup is not None and first.backup.read_bytes() == before
 
 
 def test_cleanup_refuses_a_damaged_self(self_dir: Path) -> None:

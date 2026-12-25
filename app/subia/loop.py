@@ -878,10 +878,9 @@ class SubIALoop:
     ) -> dict:
         """Close this task's own prediction and score it.
 
-        The error is the distance between the stated confidence and what
-        happened (1 for success, 0 for failure). An unknown outcome, or a
-        placeholder made because the predictor gave no answer, is closed
-        without a score. The id is also put in `task_result`, so the stored
+        See `outcome_error` for the score. An unknown outcome, or a
+        prediction that did not say how the task would end, is closed
+        without one. The id is also put in `task_result`, so the stored
         episode describes this task's prediction and not another task's.
         """
         if prediction_id is None:
@@ -896,7 +895,7 @@ class SubIALoop:
         if prediction is None:
             return {"prediction_resolved": False}
 
-        from app.subia.prediction.llm_predict import is_fallback_prediction
+        from app.subia.prediction.llm_predict import outcome_error
 
         success = task_result.get("success")
         prediction.actual_outcome = {
@@ -904,10 +903,8 @@ class SubIALoop:
             "summary": str(task_result.get("summary", ""))[:200],
         }
         prediction.resolved = True
-        if isinstance(success, bool) and not is_fallback_prediction(prediction):
-            prediction.prediction_error = abs(
-                float(success) - float(prediction.confidence)
-            )
+        if isinstance(success, bool):
+            prediction.prediction_error = outcome_error(prediction, success)
             record_outcome = getattr(self._predict_fn, "record_outcome", None)
             if callable(record_outcome):
                 record_outcome(prediction_id, success)
