@@ -74,8 +74,7 @@ How each old failure mode dies structurally:
 `runner.run()` is in-process `subprocess` (not bridge-aware), so the worktree
 and the test-runner must be **co-located in one container**. Execution therefore
 runs in an **ephemeral evolver container**, spawned per run by the gateway via
-the existing `docker-proxy` (already `CONTAINERS`/`IMAGES`/`POST` enabled — no
-proxy change).
+the Docker filter ([DOCKER_BROKER.md](DOCKER_BROKER.md)).
 
 ```
 ┌─ gateway ─────────────────────────┐        ┌─ evolver (ephemeral) ─────────────────┐

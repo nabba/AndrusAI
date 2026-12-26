@@ -1,0 +1,166 @@
+"""The run-code tools, from the call to the output, without Docker.
+
+The real Docker library talks to the real Docker filter. Behind it stands a fake
+Docker that runs the container's command as a local process, so these tests
+cover the request, the filter and the loader that unpacks the code.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("docker")
+
+from app.docker_broker import server as broker_server  # noqa: E402
+from app.forge.runtime import python_sandbox  # noqa: E402
+
+CONTAINER = "c" * 64
+
+# macOS has no in-memory files; there a deleted temporary file stands in.
+_STAND_IN = """
+import os, tempfile
+def _memory_file(name, flags):
+    handle, path = tempfile.mkstemp()
+    os.unlink(path)
+    os.set_inheritable(handle, True)
+    return handle
+if not hasattr(os, "memfd_create"):
+    os.memfd_create = _memory_file
+"""
+
+
+class _FakeDocker(BaseHTTPRequestHandler):
+    created: dict = {}
+    process: subprocess.Popen | None = None
+    calls: list[str] = []
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+    def _answer(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        call = self.path.split("?")[0].rsplit("/", 1)[-1]
+        _FakeDocker.calls.append(f"{self.command} {call}")
+        status, payload = 200, b"{}"
+        if call == "version":
+            payload = b'{"ApiVersion": "1.43"}'
+        elif call == "create":
+            _FakeDocker.created = json.loads(body)
+            status, payload = 201, json.dumps({"Id": CONTAINER, "Warnings": []}).encode()
+        elif call == "json":
+            payload = json.dumps({"Id": CONTAINER, "Config": {"Tty": False}}).encode()
+        elif call == "start":
+            command = list(_FakeDocker.created["Cmd"])
+            assert command[:2] == ["python3", "-c"]
+            command[2] = _STAND_IN + command[2]
+            command = [sys.executable if part == "python3" else part for part in command]
+            environment = dict(entry.split("=", 1) for entry in _FakeDocker.created["Env"])
+            _FakeDocker.process = subprocess.Popen(
+                command, env={"PATH": os.environ["PATH"], **environment},
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        elif call == "wait":
+            payload = json.dumps({"StatusCode": _FakeDocker.process.wait()}).encode()
+        elif call == "logs":
+            output = _FakeDocker.process.stdout.read()
+            payload = b"\x01\0\0\0" + len(output).to_bytes(4, "big") + output
+        elif self.command == "DELETE" or call == "kill":
+            _FakeDocker.process.kill()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = do_DELETE = _answer
+
+
+@pytest.fixture(autouse=True)
+def docker_behind_the_filter(monkeypatch) -> Iterator[None]:
+    _FakeDocker.calls = []
+    monkeypatch.setattr(broker_server, "_own_containers", set())
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler)
+               for handler in (_FakeDocker, broker_server._Handler)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", f"http://127.0.0.1:{servers[0].server_port}")
+    monkeypatch.setenv("DOCKER_HOST", f"tcp://127.0.0.1:{servers[1].server_port}")
+    monkeypatch.delenv("DOCKER_TLS_VERIFY", raising=False)
+    monkeypatch.setattr(python_sandbox, "get_settings", lambda: SimpleNamespace(
+        sandbox_image="crewai-sandbox:latest", sandbox_timeout_seconds=20,
+        sandbox_memory_limit="512m", sandbox_cpu_limit=0.5))
+    yield
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def _forge(source: str, params: dict | None = None, **options: int) -> dict:
+    return python_sandbox.run_python_sandbox(None, source, params or {}, **options)
+
+
+def test_a_forged_tool_gets_its_parameters_and_returns_its_result():
+    outcome = _forge("def run(name, n):\n    return {'hello': name * n}", {"name": "õ'\"{}", "n": 2})
+    assert outcome["ok"], outcome["error"]
+    assert outcome["result"] == {"hello": "õ'\"{}õ'\"{}"}
+    host = _FakeDocker.created["HostConfig"]
+    assert host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"]
+    assert _FakeDocker.created["NetworkDisabled"] and "Binds" not in host
+    assert _FakeDocker.calls[-1].startswith("DELETE")
+
+
+def test_a_failing_forged_tool_reports_its_own_error():
+    outcome = _forge("def run():\n    raise ValueError('no such town')")
+    assert not outcome["ok"]
+    assert outcome["error"] == "ValueError: no such town"
+
+
+def test_large_parameters_fit():
+    outcome = _forge("def run(text):\n    return len(text)", {"text": "x" * 400_000})
+    assert outcome["result"] == 400_000, outcome["error"]
+
+
+def test_a_forged_tool_is_stopped_at_the_time_limit():
+    outcome = _forge("import time\ndef run():\n    time.sleep(60)", timeout_seconds=1)
+    assert not outcome["ok"] and "exceeded 1s" in outcome["error"]
+    assert _FakeDocker.calls[-1].startswith("DELETE")
+    assert _FakeDocker.process.wait(timeout=5) != 0
+
+
+@pytest.mark.parametrize("interpreter,code,expected", [
+    (["bash"], "echo \"$0\" | grep -c fd; env | grep -c SANDBOX_CODE", b"1\n0\n"),
+    ([sys.executable], "import os\nprint(any('SANDBOX' in n for n in os.environ), 'õ')", "False õ\n".encode()),
+    ([sys.executable], "", b""),
+])
+def test_the_loader_starts_the_interpreter_on_the_code(interpreter, code, expected):
+    command, environment = python_sandbox.pack_code(interpreter, code)
+    done = subprocess.run([sys.executable, "-c", _STAND_IN + command[2], *command[3:]],
+                          env={"PATH": os.environ["PATH"], "PYTHONUTF8": "1", **environment},
+                          capture_output=True, timeout=20)
+    assert done.stdout == expected, done.stderr
+
+
+def test_every_part_of_the_code_fits_in_one_variable():
+    _, environment = python_sandbox.pack_code(["python3"], "x" * 512_000)
+    assert all(len(name) + len(part) + 2 <= 128 * 1024 for name, part in environment.items())
+    assert list(environment) == sorted(environment)
+
+
+def test_execute_code_runs_through_the_filter(monkeypatch):
+    pytest.importorskip("crewai")
+    # The app's settings require these, and a clean checkout has no .env.
+    for name in ("ANTHROPIC_API_KEY", "BRAVE_API_KEY", "GATEWAY_SECRET"):
+        monkeypatch.setenv(name, "test")
+    monkeypatch.setenv("SIGNAL_BOT_NUMBER", "+10000000000")
+    monkeypatch.setenv("SIGNAL_OWNER_NUMBER", "+10000000001")
+    from app.tools import code_executor
+    run = getattr(code_executor.execute_code, "func", code_executor.execute_code)
+    assert run("Python", "print(6 * 7)") == "42\n"
+    assert run("bash", "echo hi; exit 3") == "hi\n"
+    assert "Binds" not in _FakeDocker.created["HostConfig"]

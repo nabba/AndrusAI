@@ -1,10 +1,11 @@
 """evolver_spawn — gateway-side client that runs one verified-mutation job in a
 throwaway "evolver" container (2026-05-27).
 
-Talks to the Docker Engine API through the existing ``docker-proxy``
-(``DOCKER_HOST=tcp://docker-proxy:2375``; the proxy already allows
-``CONTAINERS``/``IMAGES``/``POST`` for the Ollama fleet, so no proxy change is
-needed). Stdlib ``urllib`` only — no docker SDK dependency.
+Talks to the Docker Engine API through the Docker filter
+(``DOCKER_HOST=tcp://docker-broker:2375``), which allows only the calls in the
+flow below and the fields that ``build_create_payload`` sends; see
+``docs/DOCKER_BROKER.md`` before adding one. Stdlib ``urllib`` only — no docker
+SDK dependency.
 
 Flow: create → start → wait → read logs → extract the sentinel result JSON →
 remove. The job spec goes in via the ``AAI_EVOLVE_JOB`` env var; the result
@@ -76,12 +77,12 @@ Transport = Callable[..., tuple[int, bytes]]
 
 
 def _docker_base() -> str:
-    host = os.environ.get("DOCKER_HOST", "tcp://docker-proxy:2375")
+    host = os.environ.get("DOCKER_HOST", "tcp://docker-broker:2375")
     if host.startswith("tcp://"):
         return "http://" + host[len("tcp://") :]
     if host.startswith(("http://", "https://")):
         return host
-    return "http://docker-proxy:2375"
+    return "http://docker-broker:2375"
 
 
 def _http_transport(

@@ -22,6 +22,10 @@ BRIDGE_URL = "http://{}:{}".format(
     os.getenv("BRIDGE_PORT", "9100"),
 )
 
+# How long the bridge waits for the owner to answer an approval request
+# (APPROVAL_TIMEOUT_S in host_bridge/main.py).
+OWNER_APPROVAL_WAIT_S = 300
+
 class BridgeError(Exception):
     """Error from the host bridge."""
     def __init__(self, message: str, status_code: int = 0):
@@ -36,12 +40,14 @@ class BridgeClient:
         self.token = token
         self._base = BRIDGE_URL
 
-    def _request(self, method: str, path: str, **kwargs) -> dict:
+    def _request(self, method: str, path: str, extra_wait: int = 0, **kwargs) -> dict:
         """Make a request to the bridge with capability token.
 
         HTTP timeout derives from the `timeout` field inside the JSON body
         if present (so slow osascript / mlx_generate jobs survive), otherwise
         defaults to 60s. Bridge itself caps per-action timeouts separately.
+        ``extra_wait`` is added on top, for requests the owner may have to
+        approve first; an unreachable bridge still fails within 60s.
         """
         import httpx
         # If the caller supplies a body timeout (common for /execute, /mlx/generate),
@@ -53,7 +59,7 @@ class BridgeClient:
             response = httpx.request(
                 method, f"{self._base}{path}",
                 headers={"X-Capability-Token": self.token},
-                timeout=http_timeout,
+                timeout=httpx.Timeout(http_timeout + extra_wait, connect=60),
                 **kwargs,
             )
             if response.status_code == 403:
@@ -106,10 +112,22 @@ class BridgeClient:
 
     def execute(self, command: list[str], working_dir: str = "/tmp",
                 timeout: int = 30, env: dict = None) -> dict:
-        return self._request("POST", "/execute", json={
+        """Run a command on the Mac.
+
+        Commands not listed in host_bridge/command_policy.py wait up to five
+        minutes for the owner's yes on Signal; without it the result is
+        ``{"error": "permission_denied", ...}``. The bridge refuses ``env``.
+
+        A command that did not run has ``returncode`` -1, because callers read a
+        missing code as success.
+        """
+        result = self._request("POST", "/execute", extra_wait=OWNER_APPROVAL_WAIT_S, json={
             "command": command, "working_dir": working_dir,
             "timeout": timeout, "env": env or {},
         })
+        if "error" in result:
+            result.setdefault("returncode", -1)
+        return result
 
     # ── GPU / Ollama ──────────────────────────────────────────────
 

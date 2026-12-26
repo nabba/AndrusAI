@@ -74,7 +74,12 @@ def _build_tool_class():
                 "'app/agents/pim_agent.py'. Must be under one of the "
                 "allowed roots (app/, tests/, docs/, dashboard-react/, "
                 "deploy/, scripts/, host_bridge/). TIER_IMMUTABLE "
-                "files are refused regardless of human approval."
+                "files are refused regardless of human approval. "
+                "Files the Mac or Docker runs (deploy/, scripts/, "
+                "host_bridge/, app/browse/, app/docker_broker/, "
+                "app/paths.py, dashboard-react/ outside src/ and "
+                "public/) can be proposed, but the operator has to "
+                "apply them by hand."
             ),
         )
         new_content: str = Field(

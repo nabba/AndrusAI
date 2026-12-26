@@ -649,7 +649,7 @@ def system_status():
         """
         import json as _json
         import urllib.request as _u
-        from app.config import get_settings
+        from app.config import get_gateway_secret, get_settings
         s = get_settings()
         url = (s.signal_http_url or "").rstrip("/")
         if not url:
@@ -660,7 +660,8 @@ def system_status():
         req = _u.Request(
             f"{url}/api/v1/rpc",
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {get_gateway_secret()}"},
             method="POST",
         )
         with _u.urlopen(req, timeout=2) as r:

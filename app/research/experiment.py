@@ -3,7 +3,7 @@
 Composition only: turns one measurement script into one ephemeral-container
 run and returns the structured outcome. It owns no transport — it reuses the
 generic ``evolver_spawn.run_container_job`` (create → start → wait → logs →
-extract → remove through the existing docker-proxy) with the experiment job
+extract → remove through the Docker filter) with the experiment job
 env-var, an entrypoint override, and the experiment result extractor. Same
 sandbox image as the verified mutation engine (``Dockerfile.evolver``); only
 the baked ENTRYPOINT is swapped for ``app.research.experiment_job``.

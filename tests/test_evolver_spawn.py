@@ -17,13 +17,13 @@ except Exception as exc:  # pragma: no cover
 
 
 def test_docker_base_from_tcp(monkeypatch):
-    monkeypatch.setenv("DOCKER_HOST", "tcp://docker-proxy:2375")
-    assert es._docker_base() == "http://docker-proxy:2375"
+    monkeypatch.setenv("DOCKER_HOST", "tcp://docker-broker:2375")
+    assert es._docker_base() == "http://docker-broker:2375"
 
 
 def test_docker_base_default(monkeypatch):
     monkeypatch.delenv("DOCKER_HOST", raising=False)
-    assert es._docker_base() == "http://docker-proxy:2375"
+    assert es._docker_base() == "http://docker-broker:2375"
 
 
 def test_build_create_payload_includes_job_and_keys(monkeypatch):

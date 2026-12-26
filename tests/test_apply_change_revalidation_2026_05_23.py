@@ -318,3 +318,51 @@ def test_apply_prepares_branch_before_write_so_reset_cannot_discard_content(
         text=True,
     )
     assert "docs/x.md" in show.stdout
+
+
+# What app/bridge_client.py returns when the host bridge refuses a file.
+_REFUSED = {"error": "permission_denied", "detail": "The owner has to change it by hand"}
+
+
+def test_a_write_the_bridge_refuses_is_reported_with_its_reason(isolated_store, monkeypatch):
+    """A refusal has no ``ok`` key. It was once taken for success, and the
+    operator then saw an unrelated git error."""
+    from app.change_requests import apply, models, store
+
+    store.save(models.ChangeRequest(
+        id="cr-refused-probe", created_at="2026-12-26T00:00:00+00:00", requestor="test",
+        path="scripts/probe.sh", new_content="x\n", old_content="", reason="probe",
+        diff="", status=models.Status.APPROVED,
+    ), audit_event="probe-approved")
+    monkeypatch.setattr(apply, "_get_bridge",
+                        lambda: MagicMock(write_file=MagicMock(return_value=_REFUSED)))
+    monkeypatch.setattr(apply, "_prepare_git_branch", lambda **kwargs: MagicMock(ok=True))
+    git = MagicMock()
+    monkeypatch.setattr(apply, "_run_git_auto_pr", git)
+
+    result = apply.apply_change("cr-refused-probe")
+
+    assert result.ok is False and "by hand" in result.error
+    saved = store.get("cr-refused-probe")
+    assert saved.status == models.Status.APPLY_FAILED and "by hand" in saved.apply_error
+    git.assert_not_called()
+
+
+def test_an_undo_the_bridge_refuses_is_reported_with_its_reason(isolated_store, monkeypatch):
+    from app.change_requests import apply, models, store
+
+    store.save(models.ChangeRequest(
+        id="cr-undo-probe", created_at="2026-12-26T00:00:00+00:00", requestor="test",
+        path="scripts/probe.sh", new_content="x\n", old_content="old\n", reason="probe",
+        diff="", status=models.Status.APPLIED, git_commit_sha="0123456",
+    ), audit_event="probe-applied")
+    monkeypatch.setattr(apply, "_get_bridge",
+                        lambda: MagicMock(write_file=MagicMock(return_value=_REFUSED)))
+    git = MagicMock()
+    monkeypatch.setattr(apply, "_run_git_revert_pr", git)
+
+    result = apply.rollback_change("cr-undo-probe", operator="test")
+
+    assert result.ok is False and "by hand" in result.error
+    assert store.get("cr-undo-probe").status == models.Status.APPLIED
+    git.assert_not_called()

@@ -11,7 +11,7 @@ services:
     privileged: true
     environment:
       CONTAINERS: 1        # Allow create/start/stop containers
-      IMAGES: 1            # Allow pulling ollama/ollama image for fleet
+      IMAGES: 1            # Allow looking up the sandbox images
       NETWORKS: 0
       VOLUMES: 0           # H5: Disabled — prevents host filesystem escape via volume creation
       INFO: 1              # 2026-04-25: enable /info so the LLM registry scanner can read
@@ -24,35 +24,33 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
-      - internal
+      - docker-api
     tmpfs:
       - /run
 
-  # ── Opt-in Docker create-body filter (security review 2026-06-06, finding S2) ─
-  # Chain: gateway → docker-broker → docker-proxy → /var/run/docker.sock.
-  # docker-proxy gates which API *paths* are reachable but cannot inspect request
-  # *bodies*, so POST /containers/create can carry an arbitrary HostConfig
-  # (Binds:["/:/host"], Privileged, PidMode:host, …) and escape to the host. This
-  # broker validates that one body against app.docker_broker.policy and forwards
-  # everything else unchanged. It holds NO docker socket and is unprivileged → a
-  # bug fails CLOSED (gateway can't reach Docker), never opens a new escape.
-  #
-  # INERT by default: starts only under `--profile docker-broker`, and the
-  # gateway keeps using docker-proxy until you set
-  # GATEWAY_DOCKER_HOST=tcp://docker-broker:2375. See docs/DOCKER_BROKER.md.
+  # ── Docker filter: the only way from the app to Docker ──────────────
+  # Chain: gateway / worker → docker-broker → docker-proxy → /var/run/docker.sock.
+  # docker-proxy decides which kinds of calls exist but cannot look inside one,
+  # and a single "create container" call can hand over the whole Mac
+  # (Binds:["/:/host"], Privileged, …). docker-broker looks inside and lets
+  # through only what app/docker_broker/policy.py lists. No other service may
+  # join the docker-api network: that would go around the filter.
+  # See docs/DOCKER_BROKER.md.
   docker-broker:
     build: .
-    profiles: ["docker-broker"]
     restart: unless-stopped
     command: ["python", "-m", "app.docker_broker"]
     environment:
       DOCKER_BROKER_UPSTREAM: http://docker-proxy:2375
       DOCKER_BROKER_LISTEN: 0.0.0.0:2375
-      # DOCKER_BROKER_IMAGE_ALLOWLIST: botarmy-evolver,ollama/ollama  # default
+      # DOCKER_BROKER_IMAGE_ALLOWLIST: botarmy-evolver,crewai-sandbox  # default
     depends_on:
       - docker-proxy
     networks:
+      - docker-api
       - internal
+    security_opt:
+      - no-new-privileges:true
 
   gateway:
     build: .
@@ -70,11 +68,8 @@ services:
       # index only — ledgers/snapshots stay on the workspace bind mount. Unset
       # to roll back to workspace/<kb>/ (bind-mount originals retained).
       CHROMA_DATA_ROOT: /chroma
-      # Default unchanged (docker-proxy). Set GATEWAY_DOCKER_HOST=tcp://docker-broker:2375
-      # (+ `--profile docker-broker`) to route container-create through the body filter.
-      # NB: a DEDICATED var, not DOCKER_HOST, to avoid colliding with the operator's
-      # shell DOCKER_HOST. See docs/DOCKER_BROKER.md.
-      DOCKER_HOST: ${GATEWAY_DOCKER_HOST:-tcp://docker-proxy:2375}
+      # Always through the filter; docker-proxy is not reachable from here.
+      DOCKER_HOST: tcp://docker-broker:2375
       # litellm logs WARNING noise at import when botocore is absent (we don't
       # route to Bedrock/SageMaker, so its AWS stream-shape preload always fails).
       # ERROR silences that; genuine litellm errors still surface.
@@ -138,7 +133,7 @@ services:
       # so attempting pg_dump/neo4j-admin from inside the gateway
       # returns 403. See app/healing/db_backup.py docstring.
       DB_BACKUP_HOST_MANAGED: ${DB_BACKUP_HOST_MANAGED:-1}
-      # Verified mutation engine — image the gateway spawns (via docker-proxy)
+      # Verified mutation engine — image the gateway spawns (via docker-broker)
       # for each self-improvement run. See Dockerfile.evolver +
       # app/self_improvement/evolver_spawn.py. Built under the `evolver` profile.
       EVOLVER_IMAGE: ${EVOLVER_IMAGE:-botarmy-evolver:latest}
@@ -179,7 +174,7 @@ services:
         condition: service_healthy
       neo4j:
         condition: service_healthy
-      docker-proxy:
+      docker-broker:
         condition: service_started
     networks:
       - external
@@ -213,7 +208,7 @@ services:
   # starve the gateway's asyncio event loop / /health. DEFAULT-OFF via the
   # `worker` profile — start with:
   #   docker compose --profile worker up -d worker
-  # Shares the workspace bind-mount + DBs + docker-proxy with the gateway, but
+  # Shares the workspace bind-mount + DBs + docker-broker with the gateway, but
   # MUST NOT open ChromaDB (single-writer; app/memory/chromadb_manager fail-
   # closed-guards every client open when IDLE_SCHEDULER_ROLE=worker). Only runs
   # jobs in idle_scheduler._WORKER_ELIGIBLE_JOBS (empty until migration fills
@@ -226,11 +221,8 @@ services:
     env_file: .env
     environment:
       IDLE_SCHEDULER_ROLE: worker
-      # Default unchanged (docker-proxy). Set GATEWAY_DOCKER_HOST=tcp://docker-broker:2375
-      # (+ `--profile docker-broker`) to route container-create through the body filter.
-      # NB: a DEDICATED var, not DOCKER_HOST, to avoid colliding with the operator's
-      # shell DOCKER_HOST. See docs/DOCKER_BROKER.md.
-      DOCKER_HOST: ${GATEWAY_DOCKER_HOST:-tcp://docker-proxy:2375}
+      # Always through the filter; docker-proxy is not reachable from here.
+      DOCKER_HOST: tcp://docker-broker:2375
       LITELLM_LOG: ERROR
       CREWAI_STORAGE_DIR: /app/workspace/crewai_storage
       FIRECRAWL_API_URL: http://firecrawl-api:3002
@@ -249,7 +241,7 @@ services:
         condition: service_healthy
       neo4j:
         condition: service_healthy
-      docker-proxy:
+      docker-broker:
         condition: service_started
     networks:
       - external
@@ -274,7 +266,7 @@ services:
 
   # ── Verified mutation engine — ephemeral sandbox image (2026-05-27) ──
   # Built but NOT run as a long-lived service. The gateway spawns throwaway
-  # containers from this image via docker-proxy for each self-improvement run
+  # containers from this image via docker-broker for each self-improvement run
   # (see app/self_improvement/evolver_spawn.py). The `evolver` profile keeps
   # `docker compose up` from starting it. Build once + on each deploy so its
   # baked HEAD matches the gateway:
@@ -413,8 +405,10 @@ services:
 
   # ── Signal messaging infrastructure ──────────────────────────
   # Both signal-cli and forwarder run on the HOST via launchd:
-  #   com.botarmy.signal-cli       — signal-cli daemon (--http 127.0.0.1:7583)
-  #   com.botarmy.signal-forwarder — polls signal-cli, forwards to gateway
+  #   com.botarmy.signal-cli       — signal-cli daemon, on a private socket
+  #   com.botarmy.signal-forwarder — polls signal-cli, forwards to gateway, and
+  #                                  runs the gate on 127.0.0.1:7583 that
+  #                                  containers send through (needs the secret)
   # Docker networking causes WebSocket receive failures, so host is required.
   # Forwarder forwards to http://127.0.0.1:8765/signal/inbound (gateway port).
 
@@ -423,7 +417,10 @@ networks:
     driver: bridge
   internal:
     driver: bridge
-    internal: true   # No internet access for ChromaDB or docker-proxy
+    internal: true   # No internet access for the databases
+  docker-api:
+    driver: bridge
+    internal: true   # Only docker-proxy and docker-broker may join
 
 volumes:
   # Derived chromadb data (see the gateway service's chroma_data mount

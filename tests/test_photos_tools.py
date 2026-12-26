@@ -58,8 +58,7 @@ class TestToolExecution:
         assert "Albums (3)" in out
         assert "Favorites" in out
         assert "Reykjavik 2024" in out
-        # Verifies AppleScript invoked via osascript
-        assert self.calls[0]["command"][0] == "osascript"
+        assert self.calls[0]["command"] == ["botarmy-script", "photos-albums"]
 
     def test_list_albums_empty_library(self):
         self.response = {"stdout": "", "stderr": "", "returncode": 0}
@@ -76,9 +75,7 @@ class TestToolExecution:
         out = self.tools["photos_count"]._run(album="Reykjavik 2024")
         assert "Reykjavik 2024" in out
         assert "128 photos" in out
-        # AppleScript should be parameterized with the album name
-        script = self.calls[0]["command"][2]
-        assert "Reykjavik 2024" in script
+        assert self.calls[0]["command"][2] == "Reykjavik 2024"
 
     def test_count_album_not_found(self):
         self.response = {"stdout": "ERROR: album not found", "stderr": "", "returncode": 0}
@@ -100,11 +97,7 @@ class TestToolExecution:
         self.response = {"stdout": "x\t2026\tname\n", "stderr": "", "returncode": 0}
         self.tools["photos_recent"]._run(n=9999)   # Should clamp to 100
         self.tools["photos_recent"]._run(n=-5)     # Should clamp to 1
-        # Verify the number in the rendered AppleScript
-        script_high = self.calls[0]["command"][2]
-        script_low = self.calls[1]["command"][2]
-        assert "100" in script_high
-        assert " 1\n" in script_low or "1\n" in script_low
+        assert [c["command"][2] for c in self.calls] == ["100", "1"]
 
     def test_bridge_error_surfaces(self):
         # bridge_client returns {"error": "permission_denied", "detail": "..."} on 403
@@ -115,27 +108,24 @@ class TestToolExecution:
         assert "execute" in out
 
 
-class TestAppleScriptSafety:
-    def test_quote_escapes_backslashes_and_quotes(self):
-        from app.tools.photos_tools import _quote_applescript_string
-        out = _quote_applescript_string('alb "2024" \\test')
-        assert out == 'alb \\"2024\\" \\\\test'
-
-    def test_count_escapes_album_names_with_quotes(self, monkeypatch):
+class TestScriptSafety:
+    def test_album_names_travel_as_plain_values(self, monkeypatch):
         pytest.importorskip("crewai")
+        from host_bridge.command_policy import match_listed
         bridge = MagicMock()
         bridge.is_available.return_value = True
-        scripts = []
-
-        def fake_execute(command, timeout=30):
-            scripts.append(command[2])
-            return {"stdout": "0", "stderr": "", "returncode": 0}
-
-        bridge.execute = fake_execute
+        bridge.execute.return_value = {"stdout": "0", "stderr": "", "returncode": 0}
         monkeypatch.setattr("app.bridge_client.get_bridge", lambda _: bridge)
 
         from app.tools.photos_tools import create_photos_tools
         tools = {t.name: t for t in create_photos_tools("pim")}
-        tools["photos_count"]._run(album='Trip "summer"')
-        # The inserted album string must be escaped so AppleScript doesn't break
-        assert 'Trip \\"summer\\"' in scripts[0]
+        nasty = 'x" to do shell script "touch /tmp/pwned'
+        tools["photos_count"]._run(album=nasty)
+        tools["photos_count"]._run()
+        tools["photos_list_albums"]._run()
+        tools["photos_recent"]._run()
+
+        commands = [call.args[0] for call in bridge.execute.call_args_list]
+        assert commands[0] == ["botarmy-script", "photos-album-count", nasty]
+        # Every command must run without asking the owner.
+        assert len(commands) == 4 and all(match_listed("pim", c) for c in commands)

@@ -88,6 +88,18 @@ class ApplyResult:
     module_reload_note: str | None = None
 
 
+def _write_error(result: dict | None) -> str | None:
+    """Return why the bridge did not write the file, or None if it did.
+
+    The bridge client reports a refusal as ``{"error": ..., "detail": ...}``.
+    The detail is the part the operator can act on.
+    """
+    if result and result.get("ok") is not False and "error" not in result:
+        return None
+    result = result or {}
+    return str(result.get("detail") or result.get("error") or "unknown write_file error")
+
+
 def apply_change(request_id: str) -> ApplyResult:
     """Hot-apply the approved change + open auto-PR.
 
@@ -174,8 +186,8 @@ def apply_change(request_id: str) -> ApplyResult:
     # 2. Write the file
     try:
         result = bridge.write_file(abs_path, cr.new_content, create_dirs=True)
-        if not result or result.get("ok") is False:
-            err = (result or {}).get("error", "unknown write_file error")
+        err = _write_error(result)
+        if err:
             lifecycle.mark_apply_failed(request_id, error=f"write_file: {err}")
             return ApplyResult(ok=False, error=f"write_file: {err}")
     except Exception as exc:  # noqa: BLE001
@@ -434,8 +446,8 @@ def rollback_change(request_id: str, *, operator: str) -> ApplyResult:
     # 1. Hot-revert: write original content back
     try:
         result = bridge.write_file(abs_path, cr.old_content, create_dirs=True)
-        if not result or result.get("ok") is False:
-            err = (result or {}).get("error", "unknown write_file error")
+        err = _write_error(result)
+        if err:
             return ApplyResult(ok=False, error=f"hot-revert write_file: {err}")
     except Exception as exc:  # noqa: BLE001
         return ApplyResult(ok=False, error=f"hot-revert raised: {exc}")

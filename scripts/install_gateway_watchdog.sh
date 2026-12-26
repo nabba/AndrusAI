@@ -41,7 +41,7 @@ case "$cmd" in
     echo "✓ Installed and loaded $LABEL"
     echo "  Polls:    http://127.0.0.1:8765/health every 20s"
     echo "  Trigger:  6 consecutive failures (~2 min hung) → restart gateway"
-    echo "  Alerts:   Signal to +3725100500 via signal-cli on port 7583"
+    echo "  Alerts:   Signal to +3725100500 via signal-cli"
     echo "  Logs:     $LOG_DIR/.gateway_watchdog.log"
     ;;
   start)

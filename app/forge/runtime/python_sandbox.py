@@ -4,7 +4,7 @@ Reuses the existing code_executor's Docker pattern: network disabled, RO
 filesystem, mem/CPU caps, all caps dropped. The forged tool's source is
 wrapped in a small harness that:
 
-  1. Reads the input parameters JSON from stdin
+  1. Holds the input parameters as JSON
   2. Calls the tool's ``run(**params)`` function
   3. Prints the JSON-serialised result to stdout
 
@@ -15,10 +15,9 @@ access should be declarative.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
-import pathlib
-import tempfile
 import time
 from typing import Any
 
@@ -31,7 +30,7 @@ logger = logging.getLogger(__name__)
 _HARNESS_TEMPLATE = '''# Forge sandbox harness — auto-prepended.
 import json, sys, traceback
 
-_PARAMS = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {{}}
+_PARAMS = json.loads({params_json!r})
 {user_source}
 
 if __name__ == "__main__":
@@ -53,15 +52,33 @@ if __name__ == "__main__":
 '''
 
 
-_WORKSPACE_ROOT = "/app/workspace"
+# Runs inside the sandbox: puts the code from the environment into a file that
+# exists only in memory, then starts the interpreter on it.
+_LOADER = """
+import base64, os, sys
+names = sorted(name for name in os.environ if name.startswith("SANDBOX_CODE_"))
+code = base64.b64decode("".join(os.environ.pop(name) for name in names))
+file = os.memfd_create("code", 0)
+with open(file, "wb", closefd=False) as writer:
+    writer.write(code)
+os.lseek(file, 0, os.SEEK_SET)
+os.execvp(sys.argv[1], [*sys.argv[1:], f"/dev/fd/{file}"])
+"""
+
+# Linux refuses a single environment variable above 128 KB.
+_CHUNK = 100_000
 
 
-def _to_host_path(container_path: str) -> str:
-    settings = get_settings()
-    host_ws = settings.workspace_host_path or ""
-    if host_ws and container_path.startswith(_WORKSPACE_ROOT):
-        return host_ws + container_path[len(_WORKSPACE_ROOT):]
-    return container_path
+def pack_code(interpreter: list[str], code: str) -> tuple[list[str], dict[str, str]]:
+    """Return the command and environment that run ``code`` in the sandbox image.
+
+    The code travels inside the request that starts the container, because the
+    Docker filter lets no container mount a folder of the Mac.
+    """
+    encoded = base64.b64encode(code.encode()).decode()
+    chunks = [encoded[i:i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
+    environment = {f"SANDBOX_CODE_{n:03}": chunk for n, chunk in enumerate(chunks)}
+    return ["python3", "-c", _LOADER, *interpreter], environment
 
 
 def run_python_sandbox(
@@ -81,62 +98,50 @@ def run_python_sandbox(
     settings = get_settings()
     timeout = timeout_seconds or settings.sandbox_timeout_seconds
 
-    sandbox_tmpdir = pathlib.Path("/app/workspace/output/.forge_sandbox").resolve()
-    sandbox_tmpdir.mkdir(parents=True, exist_ok=True)
-
-    full_source = _HARNESS_TEMPLATE.format(user_source=source_code)
+    full_source = _HARNESS_TEMPLATE.format(
+        params_json=json.dumps(params or {}), user_source=source_code,
+    )
     if len(full_source.encode()) > 512_000:
         return {
             "ok": False,
             "result": None,
-            "error": "source too large (max 512 KB)",
+            "error": "source and parameters too large (max 512 KB)",
             "capability_used": None,
             "resolved_ip": None,
             "status_code": None,
             "elapsed_ms": 0,
         }
 
-    with tempfile.NamedTemporaryFile(
-        suffix=".py", dir=sandbox_tmpdir, delete=False, mode="w", encoding="utf-8",
-    ) as f:
-        f.write(full_source)
-        host_path = pathlib.Path(f.name)
-
-    container_path = f"/sandbox/{host_path.name}"
-    sandbox_mount_host = _to_host_path(str(sandbox_tmpdir))
-    params_json = json.dumps(params or {})
-
-    client = docker.from_env(timeout=10)
+    command, environment = pack_code(["python3"], full_source)
     start = time.monotonic()
-    output_text = ""
+    container = None
     try:
-        result_bytes = client.containers.run(
+        # Must outlast the wait below.
+        client = docker.from_env(timeout=timeout + 10)
+        container = client.containers.run(
             settings.sandbox_image,
-            command=["python3", container_path, params_json],
-            volumes={sandbox_mount_host: {"bind": "/sandbox", "mode": "ro"}},
+            command=command,
+            environment=environment,
             network_disabled=True,
             read_only=True,
             mem_limit=settings.sandbox_memory_limit,
             nano_cpus=int(settings.sandbox_cpu_limit * 1e9),
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
-            remove=True,
-            timeout=timeout,
-            stdout=True,
-            stderr=True,
+            detach=True,  # Required to stop the container at the time limit
         )
-        output_text = result_bytes.decode("utf-8", errors="replace")
-    except docker.errors.ContainerError as e:
-        output_text = e.stderr.decode("utf-8", errors="replace") if e.stderr else str(e)
-        return _shape_failure(output_text, start)
+        container.wait(timeout=timeout)
+        output_text = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
     except Exception as exc:
         logger.warning("forge.python_sandbox: container failed: %s", exc)
-        return _shape_failure(f"sandbox failed: {type(exc).__name__}: {exc}", start)
+        return _shape_failure(
+            f"sandbox failed or exceeded {timeout}s: {type(exc).__name__}: {exc}", start)
     finally:
-        try:
-            host_path.unlink()
-        except OSError:
-            pass
+        if container is not None:
+            try:
+                container.remove(force=True)  # Also stops it
+            except Exception as exc:
+                logger.warning("forge.python_sandbox: container not removed: %s", exc)
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
 

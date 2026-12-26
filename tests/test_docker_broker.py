@@ -1,27 +1,34 @@
-"""Tests for the docker-create broker (review finding S2).
+"""Tests for the Docker filter between the gateway and Docker.
 
-All host-runnable — no Docker. The policy core is pure; the forwarding server
-is exercised against an in-process fake upstream, so we verify end-to-end that a
-malicious create is BLOCKED (never reaches upstream) and a clean one is
-forwarded.
+No Docker needed: a small fake Docker stands behind the real filter. Every way
+around the filter that the December 2026 review found has a test here.
 """
+from __future__ import annotations
+
 import json
 import threading
+from collections.abc import Iterator
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 from app.docker_broker import server as broker_server
-from app.docker_broker.policy import validate_create_body
+from app.docker_broker.policy import Refused, clean_create_body
+
+REPO = Path(__file__).resolve().parent.parent
+CREATED = "a" * 64
+FOREIGN = "b" * 64
 
 
 def _evolver_body() -> dict:
-    """The exact locked-down shape evolver_spawn.build_create_payload produces."""
+    """The shape evolver_spawn.build_create_payload produces."""
     return {
         "Image": "botarmy-evolver:latest",
         "Env": ["AAI_EVOLVE_JOB={}"],
         "Tty": True,
+        "Labels": {"app": "botarmy-evolver"},
         "HostConfig": {
             "AutoRemove": False,
             "NetworkMode": "none",
@@ -33,26 +40,23 @@ def _evolver_body() -> dict:
     }
 
 
-# ── policy core (pure) ───────────────────────────────────────────────────────
+# ── What a container may look like ───────────────────────────────────────────
 
-def test_policy_allows_real_evolver_payload():
-    ok, reason = validate_create_body(_evolver_body())
-    assert ok, reason
-
-
-def test_policy_allows_ollama_fleet_image():
-    ok, _ = validate_create_body({"Image": "ollama/ollama:0.5.4", "HostConfig": {}})
-    assert ok
+def test_the_evolver_body_passes_unchanged():
+    assert clean_create_body(json.dumps(_evolver_body()).encode()) == _evolver_body()
 
 
-@pytest.mark.parametrize("hostconfig", [
+@pytest.mark.parametrize("host_config", [
     {"Binds": ["/:/host"]},
+    {"binds": ["/:/host"]},  # Docker ignores case
     {"Mounts": [{"Type": "bind", "Source": "/", "Target": "/host"}]},
+    {"VolumesFrom": ["crewai-team-gateway-1"]},
     {"Privileged": True},
     {"PidMode": "host"},
-    {"PidMode": "container:abc"},
     {"NetworkMode": "host"},
     {"NetworkMode": "container:abc"},
+    {"NetworkMode": "crewai-team_internal"},
+    {"NetworkMode": "crewai-team_docker-api"},
     {"UsernsMode": "host"},
     {"CgroupnsMode": "host"},
     {"UTSMode": "host"},
@@ -62,105 +66,216 @@ def test_policy_allows_ollama_fleet_image():
     {"DeviceRequests": [{"Driver": "nvidia", "Count": -1}]},
     {"Sysctls": {"kernel.shm_rmid_forced": "1"}},
     {"SecurityOpt": ["seccomp=unconfined"]},
-    {"SecurityOpt": ["apparmor:unconfined"]},
+    {"SecurityOpt": ["no-new-privileges:true", "apparmor:unconfined"]},
+    {"ExtraHosts": ["example.com:127.0.0.1"]},
+    {"PortBindings": {"80/tcp": [{"HostPort": "8765"}]}},
+    {"OomScoreAdj": -1000},
 ])
-def test_policy_rejects_host_escapes(hostconfig):
+def test_dangerous_host_settings_are_refused(host_config):
     body = _evolver_body()
-    body["HostConfig"].update(hostconfig)
-    ok, reason = validate_create_body(body)
-    assert not ok, f"escape not blocked: {hostconfig}"
+    body["HostConfig"].update(host_config)
+    with pytest.raises(Refused):
+        clean_create_body(json.dumps(body).encode())
 
 
-def test_policy_rejects_unlisted_image():
-    ok, _ = validate_create_body({"Image": "alpine:latest", "HostConfig": {}})
-    assert not ok
+@pytest.mark.parametrize("fields", [
+    {"hostconfig": {"Binds": ["/:/host"]}},
+    {"NetworkingConfig": {"EndpointsConfig": {"crewai-team_internal": {}}}},
+    {"Volumes": {"/data": {}}},
+    {"User": "root"},
+    {"Labels": {"com.docker.compose.project": "crewai-team"}},
+    {"Image": "alpine:latest"},
+    {"Image": "ollama/ollama:0.5.4"},
+    {"Image": "botarmy-evolver-evil:latest"},
+    {"Image": "botarmy-evolver/evil:latest"},
+    {"Image": "botarmy-evolver:latest\n"},
+    {"Image": None},
+])
+def test_other_unlisted_settings_are_refused(fields):
+    with pytest.raises(Refused):
+        clean_create_body(json.dumps({**_evolver_body(), **fields}).encode())
 
 
-def test_policy_image_prefix_boundary_is_not_loose():
-    # a look-alike repo must NOT match the allowlist prefix
-    ok, _ = validate_create_body({"Image": "botarmy-evolver-evil/x:latest", "HostConfig": {}})
-    assert not ok
+@pytest.mark.parametrize("raw", [
+    b'{"Image":"botarmy-evolver","HostConfig":{"Privileged":true},"HostConfig":{}}',
+    b'{"Image":"botarmy-evolver","HostConfig":{"Memory":1,"Memory":2}}',
+    b'[]', b'', b'not json', b'{"Image":"botarmy-evolver","HostConfig":[1]}',
+])
+def test_repeated_or_broken_bodies_are_refused(raw):
+    with pytest.raises(Refused):
+        clean_create_body(raw)
 
 
-def test_policy_rejects_missing_image():
-    ok, _ = validate_create_body({"HostConfig": {"Privileged": True}})
-    assert not ok
+def test_no_new_privileges_is_always_added():
+    cleaned = clean_create_body(b'{"Image":"crewai-sandbox"}')
+    assert cleaned["HostConfig"]["SecurityOpt"] == ["no-new-privileges:true"]
 
 
-# ── forwarding server (fake upstream, no Docker) ─────────────────────────────
+def test_the_image_list_can_be_changed(monkeypatch):
+    monkeypatch.setenv("DOCKER_BROKER_IMAGE_ALLOWLIST", "my/image")
+    assert clean_create_body(b'{"Image":"my/image:1"}')["Image"] == "my/image:1"
+    with pytest.raises(Refused):
+        clean_create_body(b'{"Image":"botarmy-evolver"}')
 
-class _FakeUpstream(BaseHTTPRequestHandler):
-    seen: list[tuple[str, str, bytes]] = []
 
-    def log_message(self, *a):  # silence
+# ── The filter itself, with a fake Docker behind it ──────────────────────────
+
+class _FakeDocker(BaseHTTPRequestHandler):
+    seen: list[tuple[str, str, bytes, dict[str, str]]] = []
+
+    def log_message(self, *args: object) -> None:
         pass
 
-    def _do(self):
-        cl = self.headers.get("Content-Length")
-        body = self.rfile.read(int(cl)) if cl else b""
-        _FakeUpstream.seen.append((self.command, self.path, body))
-        payload = json.dumps({"upstream": "ok", "path": self.path}).encode()
-        self.send_response(200)
+    def _answer(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        _FakeDocker.seen.append((self.command, self.path, body, dict(self.headers)))
+        path = self.path.split("?")[0]
+        status, answer = 200, {"StatusCode": 0, "MemTotal": 1, "Name": "the-mac"}
+        if path.endswith("/containers/create"):
+            status, answer = 201, {"Id": CREATED, "Warnings": []}
+        elif path.endswith("/containers/json"):
+            answer = [{"Id": FOREIGN, "Names": ["/gateway"], "Labels": {"secret": "x"}}]
+        elif path.endswith(f"/{FOREIGN}/json"):
+            answer = {"Id": FOREIGN, "Config": {"Env": ["PASSWORD=x"]},
+                      "HostConfig": {"Memory": 7, "Binds": ["/x"]}}
+        elif self.command == "DELETE":
+            status, answer = 204, None
+        payload = b"" if answer is None else json.dumps(answer).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
-    do_GET = do_POST = do_DELETE = _do
+    do_GET = do_POST = do_DELETE = do_PUT = do_HEAD = _answer
 
 
 @pytest.fixture
-def broker(monkeypatch):
-    _FakeUpstream.seen.clear()
-    up = ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstream)
-    threading.Thread(target=up.serve_forever, daemon=True).start()
-    monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", f"http://127.0.0.1:{up.server_address[1]}")
-    br = ThreadingHTTPServer(("127.0.0.1", 0), broker_server._Handler)
-    threading.Thread(target=br.serve_forever, daemon=True).start()
-    try:
-        yield br.server_address[1]
-    finally:
-        br.shutdown(); br.server_close()
-        up.shutdown(); up.server_close()
+def broker(monkeypatch) -> Iterator[int]:
+    _FakeDocker.seen.clear()
+    monkeypatch.setattr(broker_server, "_own_containers", set())
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler)
+               for handler in (_FakeDocker, broker_server._Handler)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", f"http://127.0.0.1:{servers[0].server_port}")
+    yield servers[1].server_port
+    for server in servers:
+        server.shutdown()
+        server.server_close()
 
 
-def _req(port: int, method: str, path: str, body=None):
-    c = HTTPConnection("127.0.0.1", port, timeout=5)
-    data = json.dumps(body).encode() if body is not None else None
-    c.request(method, path, body=data, headers={"Content-Type": "application/json"} if data else {})
-    r = c.getresponse(); out = r.read(); c.close()
-    return r.status, out
+def _ask(port: int, method: str, path: str, body: object = None, **headers: str) -> tuple[int, bytes]:
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    raw = body if isinstance(body, bytes) or body is None else json.dumps(body).encode()
+    connection.request(method, path, body=raw, headers=headers)
+    response = connection.getresponse()
+    answer = response.read()
+    connection.close()
+    return response.status, answer
 
 
-def _create_reached_upstream() -> bool:
-    return any(p.split("?")[0].endswith("/containers/create") for _, p, _ in _FakeUpstream.seen)
+def test_the_whole_life_of_an_own_container(broker):
+    assert _ask(broker, "POST", "/containers/create", _evolver_body())[0] == 201
+    own = f"/containers/{CREATED}"
+    assert _ask(broker, "POST", f"{own}/start")[0] == 200
+    assert _ask(broker, "POST", f"/v1.43{own}/wait")[0] == 200
+    assert _ask(broker, "GET", f"{own}/logs?stdout=1&stderr=1")[0] == 200
+    assert _ask(broker, "GET", f"{own}/json")[0] == 200
+    assert _ask(broker, "POST", f"{own}/kill")[0] == 200
+    assert _ask(broker, "DELETE", f"{own}?force=1")[0] == 204
+    assert _ask(broker, "POST", f"{own}/start")[0] == 403, "removed containers are forgotten"
+    assert [path for _, path, _, _ in _FakeDocker.seen][3] == f"{own}/logs?stdout=1&stderr=1"
 
 
-def test_broker_blocks_malicious_create_before_upstream(broker):
-    status, _ = _req(broker, "POST", "/containers/create",
-                     {"Image": "botarmy-evolver", "HostConfig": {"Binds": ["/:/host"]}})
-    assert status == 403
-    assert not _create_reached_upstream(), "malicious create reached the upstream proxy!"
+def test_docker_gets_the_rebuilt_body_and_none_of_the_callers_headers(broker):
+    body = {**_evolver_body(), "User": None}
+    _ask(broker, "POST", "/containers/create", body, **{"X-Registry-Auth": "x"})
+    _, _, sent, headers = _FakeDocker.seen[0]
+    assert json.loads(sent) == _evolver_body()
+    assert "X-Registry-Auth" not in headers
 
 
-def test_broker_forwards_clean_create(broker):
-    status, _ = _req(broker, "POST", "/containers/create", _evolver_body())
-    assert status == 200
-    assert _create_reached_upstream()
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/containers/%63reate"),
+    ("POST", "http://docker/containers/create"),
+    ("POST", "/containers/create/"),
+    ("POST", "/containers/create?name=gateway"),
+    ("POST", "/v1.43/../containers/create"),
+    ("POST", "/images/create?fromImage=alpine"),
+    ("POST", "/build"),
+    ("POST", "/commit"),
+    ("POST", "/networks/create"),
+    ("POST", "/containers/prune"),
+    ("GET", "/events"),
+    ("GET", "/images/json"),
+    ("GET", "/images/alpine/json"),
+    ("GET", f"/containers/{FOREIGN}/logs?stdout=1"),
+    ("GET", f"/containers/{FOREIGN}/archive?path=/"),
+    ("POST", f"/containers/{FOREIGN}/start"),
+    ("POST", f"/containers/{FOREIGN}/exec"),
+    ("POST", f"/containers/{FOREIGN}/kill"),
+    ("DELETE", f"/containers/{FOREIGN}?force=1"),
+    ("POST", "/containers/docker-proxy/stop"),
+    ("GET", "/containers/docker-proxy/json"),
+])
+def test_other_calls_never_reach_docker(broker, method, path):
+    assert _ask(broker, method, path, _evolver_body() if method == "POST" else None)[0] == 403
+    assert _FakeDocker.seen == []
 
 
-def test_broker_blocks_versioned_create_path(broker):
-    status, _ = _req(broker, "POST", "/v1.43/containers/create",
-                     {"Image": "botarmy-evolver", "HostConfig": {"Privileged": True}})
-    assert status == 403
-    assert not _create_reached_upstream()
+def test_an_own_container_cannot_be_changed_or_entered(broker):
+    _ask(broker, "POST", "/containers/create", _evolver_body())
+    for method, call in [("POST", "exec"), ("POST", "update"), ("POST", "rename"),
+                         ("GET", "archive"), ("POST", "start?detachKeys=x"),
+                         ("GET", "logs?follow=1&follow=0")]:
+        assert _ask(broker, method, f"/containers/{CREATED}/{call}")[0] == 403, call
+    assert _ask(broker, "PUT", f"/containers/{CREATED}/archive?path=/", b"x")[0] == 501
+    assert len(_FakeDocker.seen) == 1
 
 
-def test_broker_forwards_non_create_requests(broker):
-    # image inspect (GET) and container start (POST, but NOT create) pass through
-    s1, _ = _req(broker, "GET", "/images/botarmy-evolver:latest/json")
-    s2, _ = _req(broker, "POST", "/containers/abc123/start")
-    assert s1 == 200 and s2 == 200
-    paths = [p for _, p, _ in _FakeUpstream.seen]
-    assert any(p.endswith("/json") for p in paths)
-    assert any(p.endswith("/start") for p in paths)
+def test_a_refused_create_never_reaches_docker(broker):
+    body = _evolver_body()
+    body["HostConfig"]["Binds"] = ["/:/host"]
+    for path in ("/containers/create", "/v1.43/containers/create", "//containers/create"):
+        status, answer = _ask(broker, "POST", path, body)
+        assert status == 403 and b"Binds" in answer
+    assert _FakeDocker.seen == []
+
+
+def test_facts_leave_out_other_containers_secrets(broker):
+    assert _ask(broker, "GET", "/version")[0] == 200
+    assert _ask(broker, "GET", "/images/botarmy-evolver:latest/json")[0] == 200
+    assert json.loads(_ask(broker, "GET", "/info")[1]) == {"MemTotal": 1}
+    assert json.loads(_ask(broker, "GET", "/containers/json")[1]) == [{"Id": FOREIGN}]
+    assert json.loads(_ask(broker, "GET", f"/containers/{FOREIGN}/json")[1]) == {
+        "Id": FOREIGN, "HostConfig": {"Memory": 7}}
+
+
+def test_a_body_without_a_plain_length_is_refused(broker):
+    for headers in ({"Content-Length": "999999999"}, {"Content-Length": "+5"},
+                    {"Transfer-Encoding": "chunked"}):
+        assert _ask(broker, "POST", "/containers/create", b"", **headers)[0] == 403
+    assert _FakeDocker.seen == []
+
+
+def test_docker_out_of_reach_is_an_error_not_an_opening(broker, monkeypatch):
+    monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", "http://127.0.0.1:1")
+    assert _ask(broker, "GET", "/version")[0] == 502
+
+
+# ── The filter has to be the only way ────────────────────────────────────────
+
+def test_compose_leaves_the_filter_as_the_only_way_to_docker():
+    yaml = pytest.importorskip("yaml")
+    services = yaml.safe_load((REPO / "docker-compose.yml").read_text())["services"]
+    on_docker_network = {name for name, service in services.items()
+                         if "docker-api" in (service.get("networks") or [])}
+    with_docker_socket = {name for name, service in services.items()
+                          if "docker.sock" in str(service.get("volumes"))}
+    assert on_docker_network == {"docker-proxy", "docker-broker"}
+    assert services["docker-proxy"]["networks"] == ["docker-api"]
+    assert with_docker_socket == {"docker-proxy"}
+    assert "profiles" not in services["docker-broker"], "the filter must always run"
+    for name in ("gateway", "worker"):
+        assert services[name]["environment"]["DOCKER_HOST"] == "tcp://docker-broker:2375"

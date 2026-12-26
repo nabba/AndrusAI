@@ -1,93 +1,71 @@
-# Docker create-body broker
+# The Docker filter (docker-broker)
 
-**Closes finding S2** (2026-06-06 whole-system review): the gateway reaches the
-Docker Engine API through `tecnativa/docker-socket-proxy`, which gates *which API
-paths* are reachable but **cannot inspect request bodies**. With `CONTAINERS=1`
-+ `POST=1` enabled (required to spawn the evolver + ollama-fleet containers),
-anything that can reach `POST /containers/create` may supply an arbitrary
-`HostConfig` — e.g. `{"Binds":["/:/host"],"Privileged":true,"PidMode":"host"}` —
-then `/start`, and own the host. `VOLUMES:0` does **not** stop this: bind mounts
-ride inside the create-body `HostConfig`, not the `/volumes` endpoint.
-
-This is the *amplifier* behind the in-process-`exec` findings (#5): any code that
-executes in the gateway and can reach the proxy escalates to host root.
-
-## Design
-
-A thin, **unprivileged** HTTP body-filter inserted in front of the existing proxy:
+Whoever may start any container controls the host: one start request can ask for
+the whole disk, or for all privileges. `docker-proxy` limits only the *addresses*
+of the Docker API, not what a request contains. So the gateway and the worker
+talk to a filter:
 
 ```
-gateway → docker-broker → docker-proxy → /var/run/docker.sock
+gateway, worker → docker-broker → docker-proxy → /var/run/docker.sock
 ```
 
-- Forwards **every** request to the upstream proxy unchanged…
-- …**except** `POST /containers/create` (with or without a `/v1.43/`-style
-  version prefix), whose JSON body must pass `app/docker_broker/policy.py:validate_create_body`.
-- The broker **holds no docker socket** and runs unprivileged — it only speaks
-  HTTP to `docker-proxy`. A bug in it **fails closed** (the gateway can't reach
-  Docker), it can never *open* a new escape.
+`docker-proxy` is alone with the filter on the `docker-api` network, so there is
+no way past it. The filter has no Docker socket and no special rights. If it
+fails, starting containers fails; nothing opens up.
 
-### What the policy refuses (`validate_create_body`)
-- `HostConfig`: `Binds`, `Mounts`, `Devices`, `DeviceRequests`,
-  `DeviceCgroupRules`, `CapAdd`, `Sysctls` (present-and-truthy)
-- `Privileged: true`
-- `PidMode` / `UsernsMode` / `CgroupnsMode` / `UTSMode` / `NetworkMode` =
-  `host` or `container:<id>`
-- `IpcMode` other than `private` / `none` / `shareable`
-- `SecurityOpt` containing `unconfined` (seccomp/apparmor)
-- `Image` not on the allowlist (`DOCKER_BROKER_IMAGE_ALLOWLIST`, default
-  `botarmy-evolver,ollama/ollama`; matched on a tag/digest boundary so a
-  look-alike repo can't ride in)
+The files in `app/docker_broker/` are protected (`TIER_IMMUTABLE`): the app refuses
+change requests for them. The host bridge does not check that list. An agent token
+with write access to `app/` can still change them there, and the change takes effect
+at the next build.
 
-The locked-down body `evolver_spawn.build_create_payload` produces (and the
-ollama fleet's create) passes unchanged.
+## What passes
 
-## Activation (opt-in, reversible)
+The filter knows what is allowed and refuses the rest (`403 docker-broker: refused: …`).
 
-Default deployments are **unaffected** — the service doesn't start and the
-gateway keeps talking to `docker-proxy`. To cut over:
+- **Start a container** from `botarmy-evolver` or `crewai-sandbox`, with the
+  fields the app uses: command, environment, entrypoint, limits, and no network
+  or the default one. No folders of the host, devices, privileges, extra
+  capabilities or other containers' networks. The filter does not forward the
+  caller's text; it writes a new request from the checked fields and always adds
+  `no-new-privileges`.
+- **Start, wait, logs, stop, look at, remove**: only containers this filter
+  created. It keeps that list in memory, so after a restart of the filter the app
+  can no longer reach older containers. Remove leftovers with `docker rm` on the
+  host.
+- **A few facts**: version, total memory, the ids of the running containers and
+  their memory limits, and details of the two images.
 
-1. **Build + start the broker:**
-   ```
-   docker compose --profile docker-broker up -d --build docker-broker
-   ```
-2. **Validate it passes legitimate traffic** (with the gateway *still* on the
-   proxy): from the broker's network, a clean evolver create succeeds and a
-   malicious one is refused. Quick check — run the verified engine or a
-   `pdf_compose` call and confirm the container still spawns. Watch the broker
-   log: `docker compose logs -f docker-broker` (it logs every `BLOCKED create`).
-3. **Cut the gateway over:** set in `.env`
-   ```
-   GATEWAY_DOCKER_HOST=tcp://docker-broker:2375
-   ```
-   then recreate the gateway: `docker compose up -d gateway`.
-   (A dedicated var — **not** `DOCKER_HOST** — so it can't collide with the
-   operator's shell `DOCKER_HOST`.)
-4. **Confirm** container-spawning flows still work (verified engine / research
-   experiment / `pdf_compose` sandbox). Roll back instantly by removing
-   `GATEWAY_DOCKER_HOST` and recreating the gateway.
+Pulling or building images, `exec`, volumes, networks and copying files are
+refused. The rules are in `policy.py` (start requests) and `server.py` (the rest).
 
-### Adding a legitimately-spawned image
-If a real flow spawns a container from another image, add it (it fails *closed*
-otherwise — visible immediately):
+## Giving code to a sandbox
+
+Sandboxes cannot see a host folder, so `pack_code` in
+`app/forge/runtime/python_sandbox.py` puts the code into the start request and
+the container runs it from memory. The limit is 512 KB.
+
+## Allowing another image
+
 ```
-DOCKER_BROKER_IMAGE_ALLOWLIST=botarmy-evolver,ollama/ollama,my/other-image
+DOCKER_BROKER_IMAGE_ALLOWLIST=botarmy-evolver,crewai-sandbox,my/other-image
 ```
 
-## Verification
-`tests/test_docker_broker.py` (host-runnable, no Docker): the policy core
-(allows the real evolver payload + ollama; rejects 18 host-escape `HostConfig`
-shapes, unlisted/look-alike images) **and** the forwarding server against an
-in-process fake upstream (malicious create → 403, never reaches upstream; clean
-create + non-create requests forwarded; versioned `/v1.43/containers/create`
-path also filtered).
+The setting replaces the default list. Containers from an allowed image can use
+the network, so list only images you build yourself.
 
-## Residual / follow-ups
-- **Image pull progress is buffered**, not streamed (the pull still completes;
-  no live progress bar). Fine for the fleet's occasional pulls.
-- **`docker-proxy` still runs `privileged: true`.** It's an HAProxy front-end and
-  almost certainly doesn't need it; dropping it is a recommended follow-up
-  *after* verifying the proxy still reaches the socket on this host.
-- **Strategic end-state** beyond this broker: a runtime-isolated sandbox
-  (gVisor / Kata / rootless) for the evolver containers, so even a create that
-  the broker *allows* can't escape via a kernel bug. Out of scope here.
+## Going live
+
+```bash
+docker compose up -d --build docker-proxy docker-broker gateway
+```
+
+Add `worker` if you use it. `GATEWAY_DOCKER_HOST` and the `docker-broker` profile
+in `.env` no longer do anything. Refusals are in `docker compose logs docker-broker`.
+
+Tests, without Docker: `tests/test_docker_broker.py`, `tests/test_sandbox_code_run.py`.
+
+## Still open
+
+- `docker-proxy` runs with `privileged: true` and probably does not need it.
+- A flaw in the Linux kernel could still let code out of an allowed container. A
+  sandbox such as gVisor would close that.

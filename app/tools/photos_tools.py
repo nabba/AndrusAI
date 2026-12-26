@@ -25,72 +25,12 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-# ── AppleScript snippets ─────────────────────────────────────────────────────
+def _run_script(bridge, operation: str, *values: str) -> dict:
+    """Run one of the bridge's fixed Photos scripts (host_bridge/scripts/).
 
-_SCRIPT_LIST_ALBUMS = '''
-tell application "Photos"
-    set albumNames to {}
-    repeat with a in albums
-        set end of albumNames to (name of a as text)
-    end repeat
-    set AppleScript's text item delimiters to "\n"
-    return albumNames as text
-end tell
-'''
-
-_SCRIPT_COUNT_PHOTOS = '''
-tell application "Photos"
-    return (count of every media item) as text
-end tell
-'''
-
-_SCRIPT_COUNT_IN_ALBUM_TEMPLATE = '''
-tell application "Photos"
-    try
-        set a to album "__ALBUM__"
-    on error
-        return "ERROR: album not found"
-    end try
-    return (count of media items of a) as text
-end tell
-'''
-
-_SCRIPT_RECENT_TEMPLATE = '''
-tell application "Photos"
-    set allItems to every media item
-    set total to count of allItems
-    set n to __N__
-    if n > total then set n to total
-    set lines to {}
-    repeat with i from (total - n + 1) to total
-        set m to item i of allItems
-        set mId to id of m
-        try
-            set mDate to (date of m) as string
-        on error
-            set mDate to ""
-        end try
-        try
-            set mName to (name of m) as string
-        on error
-            set mName to ""
-        end try
-        set end of lines to mId & "\t" & mDate & "\t" & mName
-    end repeat
-    set AppleScript's text item delimiters to "\n"
-    return lines as text
-end tell
-'''
-
-
-def _osascript(bridge, script: str) -> dict:
-    """Run AppleScript via the host bridge `execute` endpoint."""
-    return bridge.execute(["osascript", "-e", script], timeout=30)
-
-
-def _quote_applescript_string(s: str) -> str:
-    """Minimal AppleScript string escape: backslashes and double quotes."""
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    Values travel as arguments, so an album name can never become script code.
+    """
+    return bridge.execute(["botarmy-script", operation, *values], timeout=30)
 
 
 def create_photos_tools(agent_id: str) -> list:
@@ -131,7 +71,7 @@ def create_photos_tools(agent_id: str) -> list:
         args_schema: type = _EmptyInput
 
         def _run(self) -> str:
-            result = _osascript(bridge, _SCRIPT_LIST_ALBUMS)
+            result = _run_script(bridge, "photos-albums")
             if "error" in result:
                 return f"Photos error: {result.get('detail', result['error'])}"
             out = (result.get("stdout") or "").strip()
@@ -149,12 +89,9 @@ def create_photos_tools(agent_id: str) -> list:
 
         def _run(self, album: str = "") -> str:
             if album.strip():
-                script = _SCRIPT_COUNT_IN_ALBUM_TEMPLATE.replace(
-                    "__ALBUM__", _quote_applescript_string(album.strip())
-                )
+                result = _run_script(bridge, "photos-album-count", album.strip())
             else:
-                script = _SCRIPT_COUNT_PHOTOS
-            result = _osascript(bridge, script)
+                result = _run_script(bridge, "photos-count")
             if "error" in result:
                 return f"Photos error: {result.get('detail', result['error'])}"
             out = (result.get("stdout") or "").strip()
@@ -175,8 +112,7 @@ def create_photos_tools(agent_id: str) -> list:
                 n = max(1, min(int(n), 100))
             except (TypeError, ValueError):
                 n = 10
-            script = _SCRIPT_RECENT_TEMPLATE.replace("__N__", str(n))
-            result = _osascript(bridge, script)
+            result = _run_script(bridge, "photos-recent", str(n))
             if "error" in result:
                 return f"Photos error: {result.get('detail', result['error'])}"
             out = (result.get("stdout") or "").strip()
