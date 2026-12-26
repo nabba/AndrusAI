@@ -182,7 +182,7 @@ def _commander(
 
 @pytest.mark.parametrize(
     ("replies", "answered"),
-    [([CRASH], False), ([CRASH, CRASH], False), ([CRASH, ANSWER], True),
+    [([CRASH], False), ([CRASH, ANSWER], True), ([ANSWER, CRASH], False),
      (["I can't open that file."], True), ([], True)],
 )
 def test_reworded_crash_is_still_a_failure(
@@ -243,6 +243,108 @@ def test_parallel_crew_reports_its_failure(
     assert pending_no_answer() is None   # nothing left for the next request
 
 
+def _routed(
+    monkeypatch: pytest.MonkeyPatch, replies: dict[str, list[str]],
+    *, difficulty: int,
+) -> Commander:
+    """As `_commander`, sending each request to all the crews in `replies`."""
+    commander = _commander(monkeypatch, replies)
+    commander.memory_tools = []
+    commander.last_crew_used = ""
+    monkeypatch.setattr(commander, "_route", lambda *_a, **_k: [
+        {"crew": crew, "task": "compare the offers", "difficulty": difficulty}
+        for crew in replies
+    ])
+    monkeypatch.setattr(orchestrator, "_run_proactive_scan", lambda *_a: "")
+    monkeypatch.setattr(
+        orchestrator, "_critic_difficulty_threshold", lambda: 99)
+    return commander
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "second_kept", "answered"),
+    [(ANSWER, CRASH, True, False), (ANSWER, CRASH, False, True),
+     (CRASH, ANSWER, True, True), (CRASH, ANSWER, False, False)],
+)
+def test_retried_request_is_judged_by_the_reply_it_keeps(
+    monkeypatch: pytest.MonkeyPatch,
+    first: str, second: str, second_kept: bool, answered: bool,
+) -> None:
+    commander = _routed(
+        monkeypatch, {"pim": [first, second]}, difficulty=8)
+    monkeypatch.setattr(orchestrator, "_passes_quality_gate", lambda *_a: True)
+    monkeypatch.setattr("app.recovery.is_enabled", lambda: False)
+    reviews = [(POLITE, False, ["too thin"]), (POLITE, second_kept, [])]
+    monkeypatch.setattr(
+        "app.vetting.vet_response_detailed", lambda *_a, **_k: reviews.pop(0))
+    envelope = subjective_request.begin_subjective_request(
+        "compare the three offers", request_id="request:45")
+
+    commander.handle(
+        "compare the three offers", "sender", [], "request:45", "context")
+
+    assert reviews == []   # it did retry
+    assert envelope._answered is answered
+
+
+def test_failed_reflexion_attempt_replaces_the_earlier_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commander = _commander(monkeypatch, {"pim": [ANSWER, CRASH, CRASH]})
+    monkeypatch.setattr(orchestrator, "_passes_quality_gate", lambda *_a: False)
+    for name in ("_load_past_reflexion_lessons", "_store_reflexion_failure"):
+        monkeypatch.setattr(orchestrator, name, lambda *_a: [])
+    monkeypatch.setattr(
+        "app.self_improvement.gap_detector.emit_reflexion_failure",
+        lambda **_k: None)
+    with track_crews() as crews:
+        assert commander._run_with_reflexion("pim", "task") == (CRASH, True)
+    assert crews == [True, False, False]
+
+
+DIAGNOSTIC = (
+    "I tried to answer your request but couldn't fully complete it.\n\n"
+    "**What went wrong:** missing tool."
+)
+
+
+@pytest.mark.parametrize(
+    ("tried", "text", "answered"),
+    [(["re_route"], ANSWER, True), (["re_route"], CRASH, False),
+     (["re_route", "direct_tool"], ANSWER, True),
+     (["re_route", "forge_queue"], DIAGNOSTIC, None),
+     ([], "", None)],
+)
+def test_recovered_request_is_judged_by_what_recovery_found(
+    monkeypatch: pytest.MonkeyPatch,
+    tried: list[str], text: str, answered: bool | None,
+) -> None:
+    from app.recovery.loop import RecoveryResult
+
+    refusal = "I can't open that file."
+    rerun = text if tried == ["re_route"] else CRASH
+    commander = _routed(monkeypatch, {"pim": [refusal, rerun]}, difficulty=3)
+
+    def recover(*_args: object, **_kwargs: object) -> RecoveryResult:
+        if "re_route" in tried:
+            commander._run_crew("pim", "again")
+        return RecoveryResult(
+            triggered=True, success=bool(text), text=text,
+            strategies_tried=tried)
+
+    monkeypatch.setattr("app.recovery.is_enabled", lambda: True)
+    monkeypatch.setattr("app.recovery.maybe_recover", recover)
+    monkeypatch.setattr(
+        "app.vetting.vet_response_detailed",
+        lambda _request, draft, *_a, **_k: (draft, True, []))
+    envelope = subjective_request.begin_subjective_request(
+        "open the file", request_id="request:46")
+
+    commander.handle("open the file", "sender", [], "request:46", "context")
+
+    assert envelope._answered is answered
+
+
 @pytest.mark.parametrize(
     ("replies", "answered", "merged"),
     [({"pim": CRASH, "research": CRASH}, False, "wasn't able to put together"),
@@ -253,18 +355,12 @@ def test_request_with_several_crews_is_judged_by_its_crews(
     monkeypatch: pytest.MonkeyPatch,
     replies: dict[str, str], answered: bool, merged: str,
 ) -> None:
-    commander = _commander(monkeypatch, {k: [v] for k, v in replies.items()})
-    commander.memory_tools = []
-    commander.last_crew_used = ""
-    monkeypatch.setattr(commander, "_route", lambda *_a, **_k: [
-        {"crew": crew, "task": "compare the offers", "difficulty": 5}
-        for crew in replies
-    ])
+    commander = _routed(
+        monkeypatch, {k: [v] for k, v in replies.items()}, difficulty=5)
     drafts = []
     monkeypatch.setattr(
         orchestrator, "vet_response",
         lambda _request, draft, *_a, **_k: drafts.append(draft) or POLITE)
-    monkeypatch.setattr(orchestrator, "_run_proactive_scan", lambda *_a: "")
     envelope = subjective_request.begin_subjective_request(
         "compare the three offers", request_id="request:44")
 

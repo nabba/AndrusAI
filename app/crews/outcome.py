@@ -116,8 +116,10 @@ _crew_results: contextvars.ContextVar[list[bool] | None] = (
 def track_crews() -> Iterator[list[bool]]:
     """Collect whether each crew run inside the block gave an answer.
 
-    When none of them did, the reply is not an answer however it reads: the
-    review step may turn "Crew pim failed: ..." into polite prose.
+    The last entry speaks for the reply: when it is False, the reply is not
+    an answer however it reads, because the review step may turn "Crew pim
+    failed: ..." into polite prose. Run an attempt that may still be thrown
+    away in a block of its own, and record it here only if it is kept.
     """
     results: list[bool] = []
     token = _crew_results.set(results)

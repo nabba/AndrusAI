@@ -102,7 +102,8 @@ _NAMED_FAILURE_RE = re.compile(
 _ERROR_OUTPUT_RE = re.compile(r"(error|exception|traceback)\s*[:(]", re.IGNORECASE)
 _REFUSAL_RE = re.compile(
     r"i (cannot|can't|could not|couldn't|am unable to|was unable to)\b"
-    r"|i'm (withholding the draft|pausing on this recommendation)\b",
+    r"|i'm (withholding the draft|pausing on this recommendation)\b"
+    r"|i tried to answer your request but couldn't\b",
     re.IGNORECASE,
 )
 _PLAIN_PUNCTUATION = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2019": "'"})

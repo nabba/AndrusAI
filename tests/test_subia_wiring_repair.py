@@ -18,6 +18,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -212,6 +213,9 @@ def test_failure_replies_match_what_the_system_really_sends() -> None:
     assert "constitutional violation: '{violation}' detected in action" in sources
     assert "i\u2019m withholding the draft because " in (
         REPO / "app/crews/critic_crew.py").read_text(encoding="utf-8").lower()
+    assert "i tried to answer your request but couldn't " in (
+        REPO / "app/recovery/strategies/forge_queue.py"
+    ).read_text(encoding="utf-8").lower()
     assert "i'm pausing on this recommendation: " in (
         REPO / "app/epistemic/orchestrator_hook.py"
     ).read_text(encoding="utf-8").lower()
@@ -249,6 +253,26 @@ def test_reply_sent_before_the_commander_finished_is_a_failure(live) -> None:
 
     assert [e["success"] for e in live.kernel.self_state.agency_log] == [False]
     assert "request:slow" not in subjective_request._awaiting
+
+
+def test_answer_that_comes_after_the_time_out_does_not_count(
+    live, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.personality import concierge_wrapper
+
+    monkeypatch.setattr(
+        "app.runtime_settings.get_concierge_persona_enabled", lambda: True)
+    monkeypatch.setattr(
+        concierge_wrapper, "_rewrite_with_llm",
+        lambda text, **_kwargs: f"Hey! {text}")
+    assert concierge_wrapper.apply_concierge(
+        "The comparison is finished.") == "Hey! The comparison is finished."
+
+    envelope = begin_subjective_request("task", request_id="request:late")
+    report_reply("request:late", "The comparison is finished.")
+    apology = "Sorry \u2014 your request stalled (no LLM activity for minutes)."
+    envelope.finalize(concierge_wrapper.apply_concierge(apology), success=True)
+    assert live.kernel.self_state.agency_log[-1]["success"] is False
 
 
 def test_abandoned_request_is_not_kept() -> None:
@@ -865,6 +889,67 @@ def test_stuck_program_does_not_block_the_saved_self(
 
     persistence.save_kernel_state(SubjectivityKernel(loop_count=8))
     assert persistence.verify_kernel_state().status == "verified"
+
+
+def test_stuck_thread_does_not_block_the_saved_self(
+    self_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scripts.remove_subia_test_fixtures import clean
+
+    persistence.save_kernel_state(SubjectivityKernel(loop_count=7))
+    monkeypatch.setattr(persistence, "_LOCK_WAIT_S", 0.1)
+    before = {path.name: path.read_bytes() for path in self_dir.iterdir()}
+    saving, let_go = Event(), Event()
+
+    def stuck_save() -> None:
+        with persistence._state_lock(write=True):
+            saving.set()
+            let_go.wait(10)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stuck = pool.submit(stuck_save)
+        try:
+            assert saving.wait(5)
+            for attempt in (
+                lambda: clean(apply=False),
+                lambda: clean(apply=True),
+                lambda: persistence.save_kernel_state(SubjectivityKernel()),
+            ):
+                with pytest.raises(persistence.StateLockedError, match="in use"):
+                    attempt()
+            assert not stuck.done()
+            assert persistence.load_kernel_state().loop_count == 7
+        finally:
+            let_go.set()
+        stuck.result(5)
+    assert {p.name: p.read_bytes() for p in self_dir.iterdir()} == before
+
+    persistence.save_kernel_state(SubjectivityKernel(loop_count=8))
+    assert persistence.verify_kernel_state().status == "verified"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write to any file")
+def test_cleanup_stops_when_it_cannot_lock_the_self(self_dir: Path) -> None:
+    from scripts.remove_subia_test_fixtures import clean
+
+    kernel = SubjectivityKernel()
+    kernel.predictions.append(Prediction(
+        id="p1", operation="researcher:ingest", predicted_outcome={},
+        predicted_self_change={}, predicted_homeostatic_effect={},
+        confidence=0.7, created_at="", prediction_error=0.6,
+    ))
+    persistence.save_kernel_state(kernel)
+    before = {path.name: path.read_bytes() for path in self_dir.iterdir()}
+    persistence._chain_path().chmod(0o444)
+    try:
+        assert clean(apply=False).removed == ["prediction p1"]
+        with pytest.raises(persistence.StateLockedError, match="opened"):
+            clean(apply=True)
+    finally:
+        persistence._chain_path().chmod(0o644)
+    assert {p.name: p.read_bytes() for p in self_dir.iterdir()} == before
 
 
 def test_cleanup_refuses_a_damaged_self(self_dir: Path) -> None:

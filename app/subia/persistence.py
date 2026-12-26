@@ -79,8 +79,8 @@ def save_kernel_state(kernel: SubjectivityKernel) -> None:
     """Persist the kernel to paths.KERNEL_STATE and paths.HOT_MD, and link
     this save to the previous one through the continuity marker.
 
-    Raises StateLockedError, with nothing written, when another process is
-    stuck in a save; the next save includes this one.
+    Raises StateLockedError, with nothing written, when another thread or
+    process is stuck in a save; the next save includes this one.
     """
     with _state_lock(write=True):
         # Build the payload once: it stamps some times with "now", so a second
@@ -139,8 +139,8 @@ def _read_kernel(target: Path) -> SubjectivityKernel:
 
 # ── Continuity marker ─────────────────────────────────────────────
 
-_STATE_LOCK = threading.RLock()
-_lock_depth = 0   # only touched while holding _STATE_LOCK
+_STATE_LOCK = threading.Lock()
+_inside = threading.local()   # .active: this thread is in a _state_lock block
 _CHAIN_TAIL_BYTES = 4096
 _last_break_logged = ""
 # How long to wait for another process. A save takes milliseconds, and the
@@ -149,7 +149,7 @@ _LOCK_WAIT_S = 2.0
 
 
 class StateLockedError(RuntimeError):
-    """Another process kept the saved self locked for too long."""
+    """The saved self is in use, or its lock file cannot be opened."""
 
 
 @contextmanager
@@ -163,54 +163,73 @@ def _state_lock(
     like tampering. It does not merge kernels: the last save still wins. A
     nested call relies on the outer one, so never write inside a read.
 
-    Raises StateLockedError when another process holds the lock too long. A
+    Raises StateLockedError when somebody else holds the lock too long. A
     read goes ahead without it unless `required`: starting with an empty self
     would be worse, and the file is always replaced whole.
     """
-    global _lock_depth
-    with _STATE_LOCK:
-        handle = None if _lock_depth else _lock_chain_file(write, required)
-        _lock_depth += 1
-        try:
-            yield
-        finally:
-            _lock_depth -= 1
-            if handle is not None:
-                handle.close()   # also releases the lock
+    if getattr(_inside, "active", False):
+        yield
+        return
+    deadline = time.monotonic() + _LOCK_WAIT_S
+    handle = None
+    alone = _STATE_LOCK.acquire(timeout=_LOCK_WAIT_S)
+    try:
+        if alone:
+            handle = _lock_chain_file(write, required, deadline)
+        else:
+            _not_locked("is in use by another task", write or required)
+        _inside.active = True
+        yield
+    finally:
+        _inside.active = False
+        if handle is not None:
+            handle.close()   # also releases the lock
+        if alone:
+            _STATE_LOCK.release()
 
 
-def _lock_chain_file(write: bool, required: bool) -> BinaryIO | None:
-    """Lock the chain file. Returns None when it cannot be opened: nothing
-    was saved yet, or the save itself is about to report the problem.
+def _lock_chain_file(
+    write: bool, required: bool, deadline: float,
+) -> BinaryIO | None:
+    """Lock the chain file. Returns None when there is nothing to lock:
+    nothing was saved yet, or the save itself is about to report the problem.
     """
     path = _chain_path()
     try:
         if write:
             path.parent.mkdir(parents=True, exist_ok=True)
         handle = path.open("ab" if write else "rb")
-    except OSError:
+    except OSError as exc:
+        if required and (write or not isinstance(exc, FileNotFoundError)):
+            _not_locked(f"cannot be opened ({type(exc).__name__})", True)
         return None
-    mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
-    deadline = time.monotonic() + _LOCK_WAIT_S
-    while True:
-        try:
-            fcntl.flock(handle, mode | fcntl.LOCK_NB)
-            return handle
-        except BlockingIOError:
-            if time.monotonic() < deadline:
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, (fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+                            | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    _not_locked("is in use by another program",
+                                write or required)
+                    break
                 time.sleep(0.02)
-                continue
-            problem = "is in use by another program"
-            refuse = write or required
-        except OSError:   # this file system has no locks
-            problem = "cannot be locked"
-            refuse = required
-        break
-    if refuse:
+            except OSError:   # this file system has no locks
+                _not_locked("cannot be locked", required)
+                break
+    except StateLockedError:
         handle.close()
-        raise StateLockedError(f"{path.name} {problem}")
-    logger.warning("subia.persistence: %s %s", path.name, problem)
+        raise
     return handle
+
+
+def _not_locked(problem: str, refuse: bool) -> None:
+    """Refuse, or go on without the lock and say so in the log."""
+    name = _chain_path().name
+    if refuse:
+        raise StateLockedError(f"{name} {problem}")
+    logger.warning("subia.persistence: %s %s", name, problem)
 
 
 @dataclass(frozen=True)

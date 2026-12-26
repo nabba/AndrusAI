@@ -20,6 +20,7 @@ from app.agents.commander.attachment_routing import (
     digest_attachment_for_routing, deliver_attachment_to_decisions,
 )
 from app.conversation_store import get_history
+from app.crews.outcome import record_crew, track_crews
 from app.firebase_reporter import crew_started, crew_completed, crew_failed
 from pathlib import Path
 
@@ -1314,7 +1315,7 @@ class Commander:
                 _prog_exc, exc_info=False,
             )
 
-        from app.crews.outcome import gave_answer, pending_no_answer, record_crew
+        from app.crews.outcome import gave_answer, pending_no_answer
         _earlier_no_answer = pending_no_answer()
         _answered = False
         try:
@@ -1349,9 +1350,7 @@ class Commander:
         run_parallel takes any returned text for a result, so a text about a
         failure would be merged into the reply as if it were an answer.
         """
-        from app.crews.outcome import (
-            clear_no_answer, consume_no_answer, track_crews,
-        )
+        from app.crews.outcome import clear_no_answer, consume_no_answer
         clear_no_answer()   # the pooled thread may hold an earlier request's
         with track_crews() as answered:
             reply = self._run_crew(
@@ -1359,7 +1358,7 @@ class Commander:
                 conversation_history=conversation_history,
             )
         gave_up = consume_no_answer()
-        if answered and not any(answered):
+        if not all(answered):
             raise RuntimeError(
                 gave_up.cause if gave_up else reply or "empty reply")
         return reply
@@ -3065,7 +3064,6 @@ class Commander:
         subjective_context: str = "",
     ) -> str:
         """Decompose input, dispatch to the right crew(s), return the answer."""
-        from app.crews.outcome import track_crews
         from app.project_context import agent_scope, sender_scope
         from app.subjective_request import report_reply
         # Signal owns the canonical outer envelope because it performs final
@@ -3108,7 +3106,7 @@ class Commander:
                 if envelope is not None:
                     envelope.finalize("Request failed before completion.", success=False)
                 raise
-            answered = any(crews) or not crews   # no crew: judged by its text
+            answered = all(crews[-1:])   # no crew: judged by its text alone
             if envelope is not None:
                 envelope.finalize(result, success=answered)
             if subjective_request_id:
@@ -3736,6 +3734,7 @@ class Commander:
                 _dispatch_error = f"Crew {crew_name} failed: {_crew_exc}"
                 logger.error(_dispatch_error, exc_info=True)
                 final_result = "Sorry, an internal error occurred while processing your request."
+                record_crew(False)
             try:
                 from app.observability.task_progress import record_output_progress
                 record_output_progress(
@@ -4048,10 +4047,11 @@ class Commander:
                         pass
                     elif _decision.action == RetryAction.RETRY_DIFFERENT_CREW:
                         _new_crew = _decision.target_crew or crew_name
-                        retry_result = self._run_crew(
-                            _new_crew, retry_task, difficulty=difficulty,
-                            conversation_history=_crew_history,
-                        )
+                        with track_crews() as retried:
+                            retry_result = self._run_crew(
+                                _new_crew, retry_task, difficulty=difficulty,
+                                conversation_history=_crew_history,
+                            )
                         _retry_vet_tuple = vet_response_detailed(
                             user_input, retry_result, _new_crew,
                             difficulty, get_last_tier() or "unknown",
@@ -4064,6 +4064,7 @@ class Commander:
                         )
                         if _retry_better:
                             final_result = retry_vet
+                            record_crew(all(retried))
                             _vet_passed = retry_passed
                             crew_name = _new_crew  # update for re-vet bookkeeping
                             logger.info(
@@ -4077,10 +4078,11 @@ class Commander:
                                 "keeping original", _new_crew,
                             )
                     else:  # RetryAction.RETRY_SAME_CREW
-                        retry_result = self._run_crew(
-                            crew_name, retry_task, difficulty=difficulty,
-                            conversation_history=_crew_history,
-                        )
+                        with track_crews() as retried:
+                            retry_result = self._run_crew(
+                                crew_name, retry_task, difficulty=difficulty,
+                                conversation_history=_crew_history,
+                            )
                         _retry_vet_tuple = vet_response_detailed(
                             user_input, retry_result, crew_name,
                             difficulty, get_last_tier() or "unknown",
@@ -4093,6 +4095,7 @@ class Commander:
                         )
                         if _retry_better:
                             final_result = retry_vet
+                            record_crew(all(retried))
                             _vet_passed = retry_passed
                             logger.info(
                                 "retry: SUCCESS via same crew with reflexion "
@@ -4163,19 +4166,22 @@ class Commander:
             try:
                 from app.recovery import maybe_recover, is_enabled as _recov_enabled
                 if _recov_enabled():
-                    rec = maybe_recover(
-                        final_result, user_input, crew_name,
-                        commander=self, difficulty=difficulty,
-                        used_tier=get_last_tier() or "unknown",
-                        conversation_history=_crew_history,
-                    )
+                    with track_crews() as rerun:
+                        rec = maybe_recover(
+                            final_result, user_input, crew_name,
+                            commander=self, difficulty=difficulty,
+                            used_tier=get_last_tier() or "unknown",
+                            conversation_history=_crew_history,
+                        )
                     if rec.triggered:
                         if rec.success and rec.text:
                             final_result = rec.text
-                            # forge_queue only explains why nothing worked.
-                            if rec.strategies_tried[-1:] != ["forge_queue"]:
-                                from app.crews.outcome import record_crew
+                            _recovered_by = rec.strategies_tried[-1:]
+                            if _recovered_by in (["re_route"], ["escalate_tier"]):
+                                record_crew(all(rerun[-1:]))
+                            elif _recovered_by != ["forge_queue"]:
                                 record_crew(True)
+                            # forge_queue only explains why nothing worked.
                             if rec.route_changed and rec.note:
                                 # Append a single-line note so the user
                                 # knows the answer's source changed.
@@ -4339,7 +4345,6 @@ class Commander:
                 logger.error(_dispatch_error, exc_info=True)
                 results = []
 
-            from app.crews.outcome import record_crew
             record_crew(any(r.success for r in results))
 
             # Aggregate raw results into one response (vet once at the

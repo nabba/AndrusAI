@@ -30,8 +30,8 @@ def report_reply(
 
     `success` is False when the Commander knows that nothing was answered.
     Ignored when the request is already finalized: nobody saw that reply. One
-    that arrives while a time-out apology is still on its way out is taken for
-    the answer; only main.py knows which of the two it sends. Never raises.
+    that arrives while a time-out apology is still on its way out does no harm
+    either: the apology is sent as written and recognised. Never raises.
     """
     envelope = _awaiting.get(request_id)
     if envelope is None:
