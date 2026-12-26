@@ -103,7 +103,9 @@ ECR_URL=$(terraform output -raw ecr_repository_url)
 # Build + push gateway image
 aws ecr get-login-password --region $(terraform output -raw cluster_region) | \
     docker login --username AWS --password-stdin "${ECR_URL%/*}"
+python3 ../../../scripts/tier3_baseline.py   # records the protected files; without it the modification engine stays off
 docker buildx build --platform linux/amd64 -t "${ECR_URL}:latest" --push ../../..
+rm ../../../app/.tier3_baseline.json
 
 # Roll the gateway pods to pick up the new image
 NS=$(terraform output -raw namespace)

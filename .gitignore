@@ -62,3 +62,8 @@ wiki/hot.md
 wiki/privacy/
 wiki/self/
 .test-baselines/
+
+# Approved fingerprints of the protected files. scripts/deploy_gateway.sh writes
+# this just before the image build and removes it afterwards; never commit it.
+app/.tier3_baseline.json
+app/.tier3_baseline.json.tmp

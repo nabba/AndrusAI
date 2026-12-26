@@ -98,7 +98,9 @@ $(terraform output -raw kubeconfig_command)
 # Push gateway image
 AR_URL=$(terraform output -raw artifact_registry_url)
 gcloud auth configure-docker "${AR_URL%%/*}" --quiet
+python3 ../../../scripts/tier3_baseline.py   # records the protected files; without it the modification engine stays off
 docker buildx build --platform linux/amd64 -t "${AR_URL}/gateway:latest" --push ../../..
+rm ../../../app/.tier3_baseline.json
 
 # Roll the gateway pods
 NS=$(terraform output -raw namespace)

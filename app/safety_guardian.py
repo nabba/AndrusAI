@@ -15,17 +15,21 @@ Responsibilities:
 import hashlib
 import json
 import logging
+import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# ── IMMUTABLE: Checksums of critical infrastructure files ─────────────────
-# Computed at build time.  If these change at runtime, the modification
-# engine is paused and the owner is alerted.
-# NOTE: Initially empty — populated on first startup.
-_INTEGRITY_CHECKSUMS: dict[str, str] = {}
-_INTEGRITY_FILE = Path("/app/workspace/.integrity_checksums.json")
+# ── IMMUTABLE: Approved fingerprints of the protected files ───────────────
+# Written on the host just before the image is built
+# (``scripts/tier3_baseline.py``) and copied into the image together with the
+# code. This module only ever READS it. It must never create or refresh the
+# baseline itself: a check that adopts whatever it finds would approve the very
+# change it exists to report.
+_APP_ROOT = Path(__file__).resolve().parent.parent
+_BASELINE_FILE = "app/.tier3_baseline.json"
 
 # Files that must never change at runtime.
 #
@@ -54,6 +58,12 @@ TIER3_FILES = [
     "app/healing/health_remediator.py",
     "app/reference_tasks.py",
     "app/governance.py",
+    # The check itself: where it is started, what it switches off, and how the
+    # approved fingerprints are recorded at deploy time.
+    "app/main.py",
+    "app/modification_engine.py",
+    "scripts/tier3_baseline.py",
+    "scripts/deploy_gateway.sh",
     # (b) Consciousness evaluators — protected against self-tuning
     "app/self_awareness/consciousness_probe.py",
     "app/self_awareness/behavioral_assessment.py",
@@ -281,6 +291,82 @@ TIER3_FILES = [
 MAX_MODS_PER_ROLE_PER_DAY = 5     # if exceeded, pause modifications for role
 MAX_TOTAL_MODS_PER_DAY = 15       # if exceeded, pause all modifications
 NEGATIVE_FEEDBACK_ROLLBACK = 2    # consecutive negatives after mod → rollback
+
+
+# ── Tier-3 integrity check ────────────────────────────────────────────────
+
+INTEGRITY_VERIFIED = "verified"      # every protected file matches the baseline
+INTEGRITY_CHANGED = "changed"        # at least one protected file does not
+INTEGRITY_UNVERIFIED = "unverified"  # no usable baseline, or the check failed
+
+
+@dataclass(frozen=True)
+class IntegrityReport:
+    """Outcome of comparing the protected files with the approved baseline."""
+
+    status: str
+    changed: tuple[str, ...] = ()
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        """True only if every protected file was checked and matches."""
+        return self.status == INTEGRITY_VERIFIED
+
+
+# Last outcome the owner was told about, so that the start-up check and the
+# modification engine (which asks again on every run) report each one once.
+_reported: IntegrityReport | None = None
+_reported_lock = threading.Lock()
+
+
+def _file_digest(path: Path) -> str | None:
+    """Return the SHA-256 of a file, or None if there is no such file."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def verify_tier3_integrity(app_root: str | Path | None = None) -> IntegrityReport:
+    """Compare the protected files under ``app_root`` with the approved baseline.
+
+    Read-only and never raises. Anything that prevents a full comparison gives
+    ``INTEGRITY_UNVERIFIED``: callers must treat that as "not safe", but it does
+    not say that a file was changed.
+    """
+    try:
+        root = Path(app_root) if app_root is not None else _APP_ROOT
+        baseline_path = root / _BASELINE_FILE
+        if not baseline_path.exists():
+            return IntegrityReport(
+                INTEGRITY_UNVERIFIED,
+                detail="this build carries no approved fingerprints")
+        try:
+            approved = json.loads(baseline_path.read_text(encoding="utf-8"))["files"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return IntegrityReport(
+                INTEGRITY_UNVERIFIED,
+                detail=f"the approved fingerprints cannot be read ({type(exc).__name__})")
+        if not isinstance(approved, dict) or not approved:
+            return IntegrityReport(
+                INTEGRITY_UNVERIFIED, detail="the list of approved fingerprints is empty")
+
+        # Both lists count. The baseline was made from the same code, so a file
+        # that is on only one of them means the list itself was edited.
+        changed = tuple(
+            path for path in sorted({*approved, *TIER3_FILES})
+            if approved.get(path) is None
+            or _file_digest(root / path) != approved[path]
+        )
+        if changed:
+            return IntegrityReport(INTEGRITY_CHANGED, changed=changed)
+        return IntegrityReport(
+            INTEGRITY_VERIFIED, detail=f"{len(approved)} protected files checked")
+    except Exception as exc:
+        logger.error("safety_guardian: integrity check failed", exc_info=True)
+        return IntegrityReport(
+            INTEGRITY_UNVERIFIED, detail=f"the check itself failed ({type(exc).__name__})")
 
 
 class SafetyGuardian:
@@ -520,71 +606,75 @@ class SafetyGuardian:
     # ── Tier boundary enforcement ─────────────────────────────────────────
 
     def compute_integrity_checksums(self) -> dict[str, str]:
-        """Compute SHA-256 checksums of Tier 3 files."""
-        checksums = {}
-        for filepath in TIER3_FILES:
-            full_path = Path("/app") / filepath
-            if full_path.exists():
-                content = full_path.read_bytes()
-                checksums[filepath] = hashlib.sha256(content).hexdigest()
-        return checksums
+        """Compute SHA-256 checksums of the Tier 3 files that exist."""
+        digests = {path: _file_digest(_APP_ROOT / path) for path in TIER3_FILES}
+        return {path: digest for path, digest in digests.items() if digest is not None}
 
     def enforce_tier_boundaries(self) -> bool:
-        """Verify Tier 3 files haven't been tampered with.
+        """Check that no protected file differs from its approved version.
 
-        Called at startup.  If checksums mismatch, log a critical warning
-        and return False (modification engine should be disabled).
+        Called by ``app/main.py`` at start-up and by ``ModificationEngine``
+        before it changes a prompt. Returns False if a file was changed OR if
+        that could not be established; the modification engine must then stay
+        off. The owner is told once per outcome; an alert that could not be
+        delivered is tried again on the next call. Never raises.
         """
-        global _INTEGRITY_CHECKSUMS
+        report = verify_tier3_integrity()
+        self._report_integrity(report)
+        return report.ok
 
-        current = self.compute_integrity_checksums()
+    def _report_integrity(self, report: IntegrityReport) -> None:
+        """Log an integrity outcome and alert the owner, once per outcome."""
+        global _reported
+        with _reported_lock:
+            if report == _reported:
+                return
+            _reported = report
 
-        # First run — save checksums
-        if not _INTEGRITY_FILE.exists():
-            _INTEGRITY_CHECKSUMS = current
-            from app.safe_io import safe_write_json
-            safe_write_json(_INTEGRITY_FILE, current)
-            logger.info(f"safety_guardian: integrity baseline saved ({len(current)} files)")
-            return True
+        if report.ok:
+            logger.info("safety_guardian: integrity check passed (%s)", report.detail)
+            return
+        if report.status == INTEGRITY_CHANGED:
+            logger.critical(
+                "safety_guardian: TIER 3 INTEGRITY VIOLATION — changed files: %s",
+                list(report.changed))
+            shown = ", ".join(report.changed[:10])
+            if len(report.changed) > 10:
+                shown += f" and {len(report.changed) - 10} more"
+            message = (
+                "🚨 CRITICAL: Tier 3 integrity violation!\n"
+                f"Protected files differ from the approved version: {shown}\n"
+                "Modification engine DISABLED until investigated."
+            )
+        else:
+            logger.warning(
+                "safety_guardian: protected files not verified — %s; "
+                "modification engine stays off", report.detail)
+            message = (
+                "ℹ️ Protected files not verified: "
+                f"{report.detail}.\n"
+                "This does not mean a file was changed, only that it could not be "
+                "checked. The modification engine stays off until you deploy with "
+                "scripts/deploy_gateway.sh."
+            )
+        if not self._alert_owner(message):
+            with _reported_lock:
+                _reported = None
 
-        # Load saved checksums
+    def _alert_owner(self, message: str) -> bool:
+        """Send ``message`` to the owner by Signal. Returns True if delivered."""
         try:
-            saved = json.loads(_INTEGRITY_FILE.read_text())
+            from app.config import get_settings
+            signal = self._signal
+            if signal is None:
+                from app.signal_client import SignalClient
+                signal = SignalClient()
+            if signal._send_sync(get_settings().signal_owner_number, message) is not None:
+                return True
+            logger.error("safety_guardian: Signal did not accept the integrity alert")
         except Exception:
-            saved = {}
-
-        # Compare
-        tampered = []
-        for filepath, expected_hash in saved.items():
-            actual_hash = current.get(filepath, "")
-            if actual_hash != expected_hash:
-                tampered.append(filepath)
-
-        if tampered:
-            logger.critical(f"safety_guardian: TIER 3 INTEGRITY VIOLATION — "
-                           f"tampered files: {tampered}")
-            # Alert via Signal
-            try:
-                if self._signal:
-                    from app.config import get_settings
-                    s = get_settings()
-                    msg = (
-                        f"🚨 CRITICAL: Tier 3 integrity violation!\n"
-                        f"Tampered files: {', '.join(tampered)}\n"
-                        f"Modification engine DISABLED until investigated."
-                    )
-                    self._signal._send_sync(s.signal_owner_number, msg)
-            except Exception:
-                pass
-            return False
-
-        logger.info(f"safety_guardian: integrity check passed ({len(current)} files)")
-
-        # Update checksums (in case new files were added to TIER3_FILES)
-        _INTEGRITY_CHECKSUMS = current
-        from app.safe_io import safe_write_json
-        safe_write_json(_INTEGRITY_FILE, current)
-        return True
+            logger.error("safety_guardian: integrity alert could not be sent", exc_info=True)
+        return False
 
 
 # ── Module-level helpers (usable without a SafetyGuardian instance) ──

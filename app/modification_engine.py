@@ -136,14 +136,39 @@ class ModificationEngine:
             logger.warning("modification_engine: query failed", exc_info=True)
             return []
 
+    def _protected_files_verified(self) -> bool:
+        """Return True only if no protected (Tier-3) file was changed.
+
+        The engine asks for itself, every time, instead of relying on the
+        start-up check: that one does not run in the worker process and cannot
+        see a change made after start-up. If it cannot be established, the
+        answer is False.
+        """
+        try:
+            from app.safety_guardian import SafetyGuardian
+            guardian = SafetyGuardian(self._db_url, self._registry)
+            verified = guardian.enforce_tier_boundaries() is True
+        except Exception:
+            logger.error("modification_engine: integrity check failed", exc_info=True)
+            verified = False
+        if not verified:
+            logger.warning("modification_engine: off — protected files are changed "
+                           "or not verified")
+        return verified
+
     def process_triggered_patterns(self) -> list[dict]:
         """Main entry point.  Called by idle scheduler.
+
+        Does nothing unless the protected files are verified.
 
         For each triggered pattern:
         1. Check rate limits
         2. Generate hypothesis
         3. Route by tier
         """
+        if not self._protected_files_verified():
+            return []
+
         from app import idle_scheduler
         patterns = self._feedback.get_triggered_patterns()
         results = []
@@ -394,7 +419,13 @@ class ModificationEngine:
         return {"attempt_id": attempt_id, "status": "awaiting_approval"}
 
     def approve_tier2(self, attempt_id_prefix: str) -> bool:
-        """Called when owner approves via Signal reply."""
+        """Called when owner approves via Signal reply.
+
+        Refused, like any other prompt change, while the engine is off.
+        """
+        if not self._protected_files_verified():
+            return False
+
         attempts = self._execute(
             """SELECT * FROM modification.attempts
                WHERE id::text LIKE :prefix AND status = 'awaiting_approval'

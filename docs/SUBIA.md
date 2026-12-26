@@ -1865,7 +1865,8 @@ Four infrastructure-level invariants, enforced by `app/safety_guardian.py`
 ### Invariant 1 — Tier-3 integrity
 
 `safety_guardian.py::TIER3_FILES` lists 130+ SubIA files. Tampering
-triggers a `CRITICAL` alert + Signal notification. The
+triggers a `CRITICAL` alert + Signal notification at start-up and keeps
+the modification engine off. The
 `tier3_status()` helper enables runtime introspection. The
 consciousness evaluators themselves are in this list — the
 Self-Improver cannot modify what it's evaluated against.
@@ -1900,11 +1901,10 @@ Adversarial tests in CI attempt each bypass path and verify rejection.
 
 ### Integrity manifest (`app/subia/.integrity_manifest.json`)
 
-The `SafetyGuardian.enforce_tier_boundaries` machinery baselines
-checksums on first boot and detects drift from that baseline — but
-that catches *runtime tampering*, not *deploy-time tampering* (an
-attacker modifies a file and restarts before the baseline is saved).
-The integrity manifest closes that gap:
+`SafetyGuardian.enforce_tier_boundaries` compares every `TIER3_FILES`
+entry with fingerprints that the deploy records from the merged commit
+(see "Protected files" in `docs/DEPLOY_AUTOMATION.md`). The integrity
+manifest is a separate, second check for the SubIA files only:
 
 ```python
 from app.subia.integrity import (

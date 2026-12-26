@@ -3,7 +3,8 @@
 The gateway image is built on the **host** (`docker compose … --build gateway`),
 so any auto-deploy mechanism has to run on the host too — it cannot live in CI or
 inside the container. The canonical deploy is `scripts/deploy_gateway.sh`
-(`git pull --ff-only` → rebuild + restart gateway → reload watchdog → verify).
+(`git pull --ff-only` → record protected files → rebuild + restart gateway →
+reload watchdog → verify).
 
 ## Active mechanism — git-pull poller (2026-06-15)
 
@@ -63,6 +64,64 @@ same SHA are silent until a fix commit advances `main`).
 ./scripts/install_deploy_poller.sh logs          # tail the log
 ./scripts/install_deploy_poller.sh stop          # back to manual deploys
 ```
+
+## Protected files: recording what is approved
+
+`TIER3_FILES` in `app/safety_guardian.py` lists the files that must never change
+outside a reviewed merge. At start-up the gateway compares each of them with the
+fingerprints that were recorded when its image was built:
+
+| Result | Owner is told | Modification engine |
+|---|---|---|
+| All match | nothing (log line only) | on |
+| A file differs, is missing, or the list was edited | 🚨 `Tier 3 integrity violation`, with the file names | off |
+| No usable fingerprints in the image | ℹ️ `Protected files not verified` | off |
+
+The gateway itself always starts. The engine repeats the check each time it runs,
+so a change made after start-up also stops it.
+
+**An approved deploy needs nothing extra.** `deploy_gateway.sh` runs
+`scripts/tier3_baseline.py` just before the build. The script takes the
+fingerprints from the commit that is merged into `main`, not from the working
+folder, and writes `app/.tier3_baseline.json`. The file goes into the image with the
+code, where the gateway can read it but not change it, and the deploy script then
+deletes it from the working folder. Never commit it. Only one deploy runs at a time
+in a folder: a second one waits up to 15 minutes for the first, then gives up.
+
+**Deploying a protected change that is not merged yet** (an urgent fix):
+
+```
+./scripts/deploy_gateway.sh --no-pull --approve-unmerged
+```
+
+This lists the protected files that differ from `main` and asks you to type
+`APPROVE PROTECTED CHANGES`. It only works in an interactive terminal, so the
+poller, the webhook and CI cannot use it. Without the option the deploy still goes
+through, but the engine stays off.
+
+**Images built any other way** (cloud builds, `docker compose build`, the `worker`
+service) carry no fingerprints unless you record them first. In the repo root:
+
+```
+git fetch origin main
+python3 scripts/tier3_baseline.py     # then build the image
+rm app/.tier3_baseline.json           # so a later build cannot reuse it
+```
+
+Do not do this in a folder that `deploy_gateway.sh` is deploying from at that
+moment; it would delete the file.
+
+**First deploy after this step was introduced:** the poller still runs the previous
+`deploy_gateway.sh`, which does not record anything. Expect one `not verified`
+message, then run `./scripts/deploy_gateway.sh --no-pull` once.
+
+**If you get the 🚨 message:** compare the named files with `main`
+(`git diff origin/main -- <file>`) and find out who changed them. Deploying again
+from a clean `main` puts the approved versions back.
+
+What this does not cover: anyone who can run commands on the Mac as the operator can
+also change the scripts or imitate a terminal. The check relies on agents not having
+that access.
 
 ## Alternative (built, not active) — inbound webhook (#133)
 

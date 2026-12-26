@@ -429,6 +429,24 @@ async def lifespan(app: FastAPI):
             "the protection layer is observational so this is non-fatal",
         )
 
+    # ── Tier-3 integrity check ──────────────────────────────────────
+    # Compares the protected files in this image with the fingerprints
+    # recorded when it was built, and alerts the owner on a difference.
+    # It runs in the background because a slow Signal must not hold up
+    # /health. Nothing depends on it finishing first: ModificationEngine
+    # makes the same check itself before it changes anything, also in the
+    # worker process, which never runs this function.
+    try:
+        from app.safety_guardian import SafetyGuardian
+
+        _guardian = SafetyGuardian("", None, signal_client=signal_client)
+        _spawn_bg(
+            asyncio.to_thread(_guardian.enforce_tier_boundaries),
+            name="tier3-integrity-check", timeout=90,
+        )
+    except Exception:
+        logger.exception("main: Tier-3 integrity check could not start (non-fatal)")
+
     # Fail fast if gateway is misconfigured to bind on a public interface.
     # Exception: when running inside Kubernetes (KUBERNETES_SERVICE_HOST is set
     # automatically by kubelet for every pod), 0.0.0.0 is correct — the pod

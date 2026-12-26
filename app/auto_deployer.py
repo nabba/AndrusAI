@@ -118,6 +118,11 @@ TIER_IMMUTABLE = frozenset({
     "app/atlas/audit_log.py",
     # Deployment infrastructure
     "app/version_manifest.py", "app/health_monitor.py", "app/healing/health_remediator.py",
+    # Approved fingerprints of the protected files: the scripts that record
+    # them on a deploy, and the file they write. An agent that could change
+    # any of these could approve its own change to a protected file.
+    "scripts/tier3_baseline.py", "scripts/deploy_gateway.sh",
+    "app/.tier3_baseline.json",
     # Self-healing v2 (mid-iteration tool repair + anomaly-driven runbook dispatch)
     "app/tool_runtime/supervisor.py", "app/healing/runbooks.py",
     # Other infrastructure

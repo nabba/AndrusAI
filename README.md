@@ -545,7 +545,7 @@ app/
 ├── governance.py            Universal promotion gate
 ├── auditor.py               Code audit + error resolution (prompts inline)
 ├── idle_scheduler.py        53 background jobs across 3 weight classes
-└── safety_guardian.py       TIER3_FILES + SHA-256 runtime baseline
+└── safety_guardian.py       TIER3_FILES + start-up check against the deployed baseline
 
 host_bridge/                 FastAPI on macOS with 4-tier capability model
 signal/forwarder.py          signal-cli → gateway bridge

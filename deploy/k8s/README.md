@@ -34,6 +34,11 @@ docker buildx build --platform linux/amd64 \
     --push .
 ```
 
+Run `python3 scripts/tier3_baseline.py` in the repo root before the build, and
+delete `app/.tier3_baseline.json` after it. Without that the gateway runs, but its
+modification engine stays off (see "Protected files" in
+`docs/DEPLOY_AUTOMATION.md`).
+
 Then point the chart at it via shell env vars (the dispatcher reads these):
 
 ```bash
