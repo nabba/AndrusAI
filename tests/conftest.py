@@ -29,11 +29,20 @@ Centralizing here means:
 """
 from __future__ import annotations
 
+import os
 import sys
 import types
+import uuid
 from unittest.mock import MagicMock
 
 import pytest
+
+
+# ── Background inquiry job ────────────────────────────────────────
+# Loading app.subia starts a job that calls the production model and writes
+# essays into the live wiki. Off before anything can load it; the guard below
+# loads it for every test. Tests of the job itself turn it back on.
+os.environ["INQUIRY_PASS_ENABLED"] = "false"
 
 
 # ── psycopg2 stub ─────────────────────────────────────────────────
@@ -140,6 +149,41 @@ def _confine_v2_settings_shim(request):
         # (test_budget_default_limit.py).
         _v2_shim.uninstall_settings_shim()
         yield
+
+
+# ── live-self leak guard ──────────────────────────────────────────
+# SubIA loops save the kernel after every cycle, and every tenth cycle also
+# write a self-description, an audit entry and training signals. Run inside
+# the gateway container, the suite used to write its fixtures ("Ship investor
+# memo", prediction p1) into the live self, where the agents then read them
+# as their own commitments. Every test now writes to a private directory.
+
+@pytest.fixture(autouse=True)
+def _keep_tests_out_of_the_live_self(monkeypatch, tmp_path_factory):
+    try:
+        from app import paths
+        from app.subia import persistence
+        from app.subia.connections import training_signal
+        from app.subia.safety import narrative_audit
+        from app.subia.wiki_surface import consciousness_state
+    except Exception:  # a host without SubIA's dependencies cannot save it
+        yield
+        return
+    # Unique per test, and created only by a test that really saves.
+    self_dir = tmp_path_factory.getbasetemp() / f"subia-self-{uuid.uuid4().hex}"
+    for module, name, filename in (
+        (persistence, "KERNEL_STATE", "kernel-state.md"),
+        (persistence, "HOT_MD", "hot.md"),
+        (paths, "SUBIA_EPISODES_FULL", "episodes-full.jsonl"),
+        (paths, "SUBIA_EPISODES_CURATED", "episodes-curated.jsonl"),
+        (consciousness_state, "CONSCIOUSNESS_STATE", "consciousness-state.md"),
+        (narrative_audit, "_AUDIT_LOG", "self-narrative-audit.jsonl"),
+        (training_signal, "_QUEUE_PATH", "training_queue.jsonl"),
+    ):
+        monkeypatch.setattr(module, name, self_dir / filename)
+    # Built on first use, and keeps the queue path it was built with.
+    monkeypatch.setattr(training_signal, "_default_emitter", None)
+    yield
 
 
 # ── collection-time leak guard (2026-06-17) ──────────────────────

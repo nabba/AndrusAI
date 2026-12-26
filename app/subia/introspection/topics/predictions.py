@@ -82,7 +82,12 @@ def format_section(data: dict) -> str:
         lines.append("Recent kernel predictions:")
         for p in data["recent_predictions"][-5:]:
             err = p.get("prediction_error")
-            err_str = f" error={err}" if err is not None else " (unresolved)"
+            if err is not None:
+                err_str = f" error={err}"
+            elif p.get("resolved"):
+                err_str = " (closed, not scored)"
+            else:
+                err_str = " (unresolved)"
             cache = " [cached]" if p.get("cached") else ""
             lines.append(
                 f"  - {p.get('operation','?')[:40]} "

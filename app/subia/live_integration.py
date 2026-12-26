@@ -24,6 +24,10 @@ If true, construct a SubIALoop wired with:
   - A consult_fn backed by the PostgreSQL belief store, so Step 6
     (Monitor) actually reads ACTIVE / SUSPENDED beliefs and the HOT-3
     closure fires against real data instead of defaulting to ALLOW.
+  - Two file-backed episode stores, so Step 10 (Consolidate) keeps every
+    experience instead of dropping it.
+  - The shared accuracy tracker, so drift checks compare the self with
+    measured results.
 
 Then register two hooks with the existing registry:
 
@@ -94,6 +98,8 @@ class LiveIntegrationState:
     pds_bridge: Any = None
     registered: bool = False
     reason: str = ""
+    memory_attached: bool = False
+    continuity: str = ""   # persistence.verify_kernel_state() at start-up
 
 
 def get_live_predictive_layer() -> Any:
@@ -178,7 +184,11 @@ def enable_subia_hooks(
     # Kernel: try to load from disk if caller requested it.
     try:
         if load_kernel:
-            from app.subia.persistence import load_kernel_state
+            from app.subia.persistence import (
+                load_kernel_state,
+                verify_kernel_state,
+            )
+            state.continuity = verify_kernel_state().status
             state.kernel = load_kernel_state()
         else:
             state.kernel = SubjectivityKernel()
@@ -224,6 +234,11 @@ def enable_subia_hooks(
         logger.debug("subia.live_integration: PDSBridge unavailable",
                      exc_info=True)
 
+    episodes_full, episodes_curated = _build_episode_stores()
+    state.memory_attached = episodes_full is not None
+
+    from app.subia.prediction.accuracy_tracker import get_tracker
+
     loop = SubIALoop(
         kernel=state.kernel,
         scene_gate=gate,
@@ -231,6 +246,9 @@ def enable_subia_hooks(
         predictive_layer=predictive_layer,
         consult_fn=consult_fn,
         dispatch_decider=decide_dispatch,
+        accuracy_tracker=get_tracker(),
+        mem0_full=episodes_full,
+        mem0_curated=episodes_curated,
     )
     state.loop = loop
     state.gate = gate
@@ -346,13 +364,25 @@ def _wrap_post(subia_hooks):
                 id=_task_id_from_ctx(ctx),
                 operation_type=_operation_type_from_ctx(ctx),
             )
-            # task_result: prefer modified_data["result"], fall back to data.
-            result = ctx.get("result", None)
-            subia_hooks.post_task(agent, task, result)
+            subia_hooks.post_task(agent, task, _task_result_from_ctx(ctx))
         except Exception:
             logger.exception("subia post-task wrapper failed")
         return ctx
     return _post
+
+
+def _task_result_from_ctx(ctx: Any) -> dict:
+    """Carry the reply and the caller's verdict; never invent a verdict.
+
+    ctx.get prefers modified_data and falls back to data.
+    """
+    result = ctx.get("result", None)
+    payload = dict(result) if isinstance(result, dict) else {"result": result}
+    for key in ("success", "error"):
+        value = ctx.get(key, None)
+        if value is not None:
+            payload[key] = value
+    return payload
 
 
 @dataclass
@@ -394,6 +424,26 @@ def _operation_type_from_ctx(ctx: Any) -> str:
 
 
 # ── consult_fn, predictor enrichment, crew-lifecycle binding ─────
+
+def _build_episode_stores() -> tuple[Any, Any]:
+    """Return the (full, curated) episode stores for Step 10.
+
+    Files next to the kernel, not Mem0: Mem0 rewrites each record with an
+    LLM call and shares one table with ordinary recall, so episodes would be
+    slow, altered and mixed into every agent's context.
+    """
+    try:
+        from app import paths
+        from app.subia.memory.episode_store import EpisodeStore
+        return (
+            EpisodeStore(paths.SUBIA_EPISODES_FULL),
+            EpisodeStore(paths.SUBIA_EPISODES_CURATED),
+        )
+    except Exception:
+        logger.exception("subia.live_integration: episode stores unavailable; "
+                         "experiences will not be remembered")
+        return None, None
+
 
 def _build_belief_consult_fn():
     """Return a consult_fn that queries the PostgreSQL belief store.
@@ -497,6 +547,7 @@ def _bind_crew_lifecycle_stubs(hooks: Any) -> None:
         exc: BaseException | None,
         task_id: str,
         task_title: str,
+        reply: str | None = None,
     ) -> None:
         try:
             result = {
@@ -504,6 +555,8 @@ def _bind_crew_lifecycle_stubs(hooks: Any) -> None:
                 "summary": status or "",
                 "error": repr(exc) if exc else "",
             }
+            if reply is not None:
+                result["result"] = reply
             hooks.post_task(_AgentShim(role=str(crew_name or "crew")),
                             _CrewTaskShim(description=str(task_title or "crew_kickoff"),
                                            id=str(task_id or ""),

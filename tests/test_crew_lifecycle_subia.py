@@ -31,8 +31,8 @@ def test_success_boundary_uses_one_stable_task_id(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         lifecycle, "subia_post_task",
-        lambda crew, status, exc, task_id, title: calls.append(
-            ("post", crew, title, task_id, status, exc),
+        lambda crew, status, exc, task_id, title, reply: calls.append(
+            ("post", crew, title, task_id, status, exc, reply),
         ),
     )
 
@@ -45,7 +45,7 @@ def test_success_boundary_uses_one_stable_task_id(monkeypatch) -> None:
         ("pre", "research", "Find primary sources", "firebase-task-17"),
         (
             "post", "research", "Find primary sources",
-            "firebase-task-17", "success", None,
+            "firebase-task-17", "success", None, "done",
         ),
     ]
 

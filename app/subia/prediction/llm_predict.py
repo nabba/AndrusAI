@@ -41,6 +41,27 @@ from app.subia.kernel import (
 
 logger = logging.getLogger(__name__)
 
+# Marks a placeholder made because the LLM gave no usable answer.
+_FALLBACK_SUMMARY = "(fallback — no LLM response)"
+
+
+def is_fallback_prediction(prediction: Prediction) -> bool:
+    """True for a placeholder; it predicts nothing, so never cache it."""
+    outcome = getattr(prediction, "predicted_outcome", None) or {}
+    return outcome.get("summary") == _FALLBACK_SUMMARY
+
+
+def outcome_error(prediction: Prediction, succeeded: bool) -> float | None:
+    """How wrong a prediction was, from 0 to 1: the distance between its
+    confidence and whether the task ended the way it said. A failure that
+    was predicted counts as right. None when it did not say.
+    """
+    outcome = getattr(prediction, "predicted_outcome", None) or {}
+    expected = outcome.get("task_succeeds")
+    if not isinstance(expected, bool):
+        return None
+    return abs(float(expected == succeeded) - float(prediction.confidence))
+
 
 # ── Public factory ────────────────────────────────────────────────
 
@@ -91,6 +112,13 @@ def build_llm_predict_fn(
             )
             return _fallback_prediction(ctx, reason=f"llm-error: {exc}")
 
+        if not parsed:
+            # Size only: the reply can quote the user's task.
+            logger.warning(
+                "subia.prediction.llm_predict: no JSON in the %d-character "
+                "reply; no prediction made for this task",
+                len(response_text or ""),
+            )
         return _parsed_to_prediction(parsed, ctx)
 
     return _predict
@@ -117,11 +145,15 @@ Recent prediction accuracy: {recent_accuracy:.2f}
 (Calibrate your confidence: if recent accuracy is low, output lower
 confidence.)
 
+Set task_succeeds to false if you expect the task to fail or to end in an
+error. confidence is how sure you are of task_succeeds, from 0 to 1.
+
 Respond with ONLY a JSON object — no prose, no code fences, no
 commentary. The JSON must match this schema:
 
 {{
   "world_changes": {{
+    "task_succeeds": true,
     "wiki_pages_affected": ["list of wiki paths likely to be created or updated"],
     "contradictions_expected": 0,
     "summary": "one-sentence world outcome"
@@ -323,7 +355,7 @@ def _fallback_prediction(ctx: dict, *, reason: str = "") -> Prediction:
     return Prediction(
         id=f"pred-{uuid.uuid4()}",
         operation=f"{agent_role}:{description}",
-        predicted_outcome={"summary": "(fallback — no LLM response)"},
+        predicted_outcome={"summary": _FALLBACK_SUMMARY},
         predicted_self_change={"confidence_change": 0.0},
         predicted_homeostatic_effect={},
         confidence=0.3,

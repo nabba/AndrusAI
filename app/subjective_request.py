@@ -11,9 +11,38 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+import weakref
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
+
+# Requests still waiting for the Commander's own verdict, by request id. Held
+# weakly, so one that is abandoned without being finalized leaves no trace.
+_awaiting: weakref.WeakValueDictionary[str, SubjectiveRequestEnvelope] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def report_reply(
+    request_id: str, reply: object, *, success: bool = True,
+) -> None:
+    """Judge the Commander's own reply, before anything rewords it.
+
+    `success` is False when the Commander knows that nothing was answered.
+    Ignored when the request is already finalized: nobody saw that reply. One
+    that arrives while a time-out apology is still on its way out does no harm
+    either: the apology is sent as written and recognised. Never raises.
+    """
+    envelope = _awaiting.get(request_id)
+    if envelope is None:
+        return
+    try:
+        from app.subia.hooks import resolve_outcome
+        envelope._answered = resolve_outcome(
+            success, "" if reply is None else str(reply)).success
+    except Exception:
+        logger.debug("judging the Commander's reply failed", exc_info=True)
+        envelope._answered = success
 
 
 @dataclass
@@ -28,6 +57,8 @@ class SubjectiveRequestEnvelope:
     context: str = field(default="", init=False)
     _started: bool = field(default=False, init=False, repr=False)
     _finished: bool = field(default=False, init=False, repr=False)
+    # Whether a reply sent as a success really answered; None is unknown.
+    _answered: bool | None = field(default=True, init=False, repr=False)
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False,
     )
@@ -66,11 +97,17 @@ class SubjectiveRequestEnvelope:
                 return ""
 
     def finalize(self, result: object, *, success: bool = True) -> None:
-        """Emit ON_COMPLETE once with the exact final response text."""
+        """Emit ON_COMPLETE once with the exact final response text.
+
+        `success` only holds if the request was answered; see
+        `begin_subjective_request`.
+        """
         with self._lock:
             if self._finished:
                 return
             self._finished = True
+            answered = self._answered if success else False
+        _awaiting.pop(self.request_id, None)
         # Keep pairing deterministic even when a caller forgot begin().
         if not self._started:
             self.begin()
@@ -81,7 +118,10 @@ class SubjectiveRequestEnvelope:
                 hook_point=HookPoint.ON_COMPLETE,
                 agent_id=self.agent_id,
                 task_description=self.user_message,
-                data={"result": str(result), "success": bool(success)},
+                data={
+                    "result": "" if result is None else str(result),
+                    "success": answered,
+                },
                 metadata={
                     "task_id": self.request_id,
                     "request_id": self.request_id,
@@ -99,10 +139,19 @@ def begin_subjective_request(
     *,
     request_id: str | None = None,
 ) -> SubjectiveRequestEnvelope:
-    """Construct and begin the canonical request envelope."""
+    """Construct and begin the canonical request envelope.
+
+    A caller that passes `request_id` hands it to the Commander too, which
+    then reports how it ended (`report_reply`). Until then the request counts
+    as unanswered, whatever is sent: main.py finalizes every reply as a
+    success, time-out apologies included, and may have reworded it first.
+    """
     envelope = SubjectiveRequestEnvelope(
         user_message=user_message,
         request_id=request_id or f"request:{uuid.uuid4().hex}",
     )
+    if request_id:
+        envelope._answered = False
+        _awaiting[request_id] = envelope
     envelope.begin()
     return envelope

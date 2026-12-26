@@ -24,6 +24,7 @@ a pure container; callers decide when to consult it and when to store.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import time
 from dataclasses import dataclass, field
@@ -31,6 +32,10 @@ from typing import Iterable, Optional
 
 from app.subia.config import SUBIA_CONFIG
 from app.subia.kernel import Prediction
+from app.subia.prediction.llm_predict import (
+    is_fallback_prediction,
+    outcome_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +45,11 @@ class _Entry:
     template: Prediction
     use_count: int = 0
     recent_accuracy: float = 0.5
+    outcome_count: int = 0   # results it has been scored against
     last_used_at: float = field(default_factory=time.monotonic)
     serve_count: int = 0   # incremented on every HIT served
+    # Tells this entry from a later one stored under the same signature.
+    generation: int = field(default_factory=itertools.count(1).__next__)
 
 
 class PredictionCache:
@@ -141,6 +149,27 @@ class PredictionCache:
             ),
         )
 
+    def generation(self, signature: str) -> int | None:
+        """Identify the entry now stored under a signature, if any."""
+        entry = self._entries.get(signature)
+        return entry.generation if entry is not None else None
+
+    def record_outcome(
+        self, signature: str, succeeded: bool, generation: int | None,
+    ) -> None:
+        """Score the entry a prediction came from against what happened.
+        Ignored when that entry has since been evicted or replaced.
+
+        Scores the template. The served copy is already damped by past
+        accuracy; scoring that one would damp it again every time it was
+        right until the entry was worthless.
+        """
+        entry = self._entries.get(signature)
+        if entry is not None and entry.generation == generation:
+            error = outcome_error(entry.template, succeeded)
+            if error is not None:
+                self.update_accuracy(signature, 1.0 - error)
+
     def update_accuracy(self, signature: str, observed_accuracy: float) -> None:
         """Feed back an observed accuracy (1 - error) for the entry.
 
@@ -156,20 +185,22 @@ class PredictionCache:
         alpha = 0.3
         new_accuracy = max(0.0, min(1.0, float(observed_accuracy)))
         entry.recent_accuracy = (1 - alpha) * entry.recent_accuracy + alpha * new_accuracy
+        entry.outcome_count += 1
 
         # Phase 6: accuracy-driven eviction. A cache entry that
         # keeps producing bad predictions must be refreshed from
         # live LLM. Only evict after the entry has been tested
-        # enough times to be statistically meaningful.
+        # enough times to be statistically meaningful. use_count would
+        # not do: it stops growing once the entry is being served.
         if (
-            entry.use_count >= self._eviction_min_uses
+            entry.outcome_count >= self._eviction_min_uses
             and entry.recent_accuracy < self._eviction_floor
         ):
             logger.info(
                 "prediction_cache: accuracy-eviction for signature=%s "
-                "(recent_accuracy=%.3f < floor=%.3f, use_count=%d)",
+                "(recent_accuracy=%.3f < floor=%.3f, outcome_count=%d)",
                 signature, entry.recent_accuracy,
-                self._eviction_floor, entry.use_count,
+                self._eviction_floor, entry.outcome_count,
             )
             self._entries.pop(signature, None)
             self.accuracy_evictions = getattr(
@@ -276,9 +307,27 @@ def cached_predict_fn(
       3. on miss, calls the live predict_fn and stores the result
       4. on hit, returns the cached copy (0 LLM tokens)
 
+    A placeholder is never stored: serving it again would stop the real
+    predictor from being asked. `record_outcome(prediction_id, succeeded)`
+    on the returned function scores the entry a prediction came from.
+
     This lets SubIALoop stay cache-agnostic; callers opt in by wrapping.
     """
-    cache = cache or PredictionCache()
+    cache = cache if cache is not None else PredictionCache()
+    # prediction id -> signature and generation of its entry, oldest first
+    served: dict[str, tuple[str, int | None]] = {}
+
+    def _remember(prediction: Prediction, sig: str) -> Prediction:
+        served[prediction.id] = (sig, cache.generation(sig))
+        while len(served) > 512:   # tasks that never report back
+            served.pop(next(iter(served)))
+        return prediction
+
+    def _record_outcome(prediction_id: str, succeeded: bool) -> None:
+        origin = served.pop(prediction_id, None)
+        if origin is not None:
+            sig, generation = origin
+            cache.record_outcome(sig, succeeded, generation)
 
     def _predict(ctx: dict):
         agent_role = str(ctx.get("agent_role", "agent"))
@@ -289,13 +338,16 @@ def cached_predict_fn(
 
         hit = cache.get(sig)
         if hit is not None:
-            return hit
+            return _remember(hit, sig)
 
         fresh = live_predict_fn(ctx)
+        if is_fallback_prediction(fresh):
+            return fresh
         cache.store(sig, fresh)
-        return fresh
+        return _remember(fresh, sig)
 
     _predict.cache = cache  # expose for stats and tests
+    _predict.record_outcome = _record_outcome
     return _predict
 
 

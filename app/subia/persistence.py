@@ -23,21 +23,35 @@ timestamp handling, size caps. Callers use:
 save/load_kernel_state are the common case — they read/write from
 paths.KERNEL_STATE and paths.HOT_MD atomically via safe_io.
 
+Continuity marker: every save hashes the kernel together with the previous
+save's marker, stores the result in `self_state.identity` and appends it to
+continuity-chain.jsonl next to the kernel. `verify_kernel_state` then tells
+whether the self on disk is the last one saved. It reveals accidental edits,
+restored older copies and lost files; it is not a signature, and somebody
+who can rewrite both files can forge it.
+
 Infrastructure-level. Not agent-modifiable. See PROGRAM.md Phase 4.
 """
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import logging
 import re
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from app.paths import HOT_MD, KERNEL_STATE
 from app.safe_io import safe_write
 from app.subia.config import SUBIA_CONFIG
+from app.subia.memory.episode_store import append_jsonl
 from app.subia.kernel import (
     Commitment,
     ConsolidationBuffer,
@@ -62,32 +76,271 @@ _FRONTMATTER_RE = re.compile(
 # ── Top-level entry points ─────────────────────────────────────────
 
 def save_kernel_state(kernel: SubjectivityKernel) -> None:
-    """Persist the kernel to paths.KERNEL_STATE and paths.HOT_MD."""
-    content = serialize_kernel_to_markdown(kernel)
-    safe_write(KERNEL_STATE, content)
-    safe_write(HOT_MD, generate_hot_md(kernel))
+    """Persist the kernel to paths.KERNEL_STATE and paths.HOT_MD, and link
+    this save to the previous one through the continuity marker.
+
+    Raises StateLockedError, with nothing written, when another thread or
+    process is stuck in a save; the next save includes this one.
+    """
+    with _state_lock(write=True):
+        # Build the payload once: it stamps some times with "now", so a second
+        # build could differ from the one the marker was computed over.
+        payload = _kernel_payload(kernel)
+        chain = _chain_tail()
+        links = {"continuity_previous": chain[-1] if chain else None}
+        payload["self_state"]["identity"].update(links)
+        links["continuity_marker"] = _continuity_marker(payload)
+        payload["self_state"]["identity"].update(links)
+
+        # The file goes first. If the chain entry then fails, the file is one
+        # save ahead and still links to the chain; the next save links there
+        # too, so repeated failures never drift further apart.
+        safe_write(KERNEL_STATE, serialize_kernel_to_markdown(kernel, payload))
+        kernel.self_state.identity.update(links)
+        append_jsonl(_chain_path(), {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "loop_count": kernel.loop_count,
+            "marker": links["continuity_marker"],
+            "previous": links["continuity_previous"],
+        })
+        safe_write(HOT_MD, generate_hot_md(kernel))
 
 
 def load_kernel_state(path: Path | str | None = None) -> SubjectivityKernel:
     """Load a kernel from paths.KERNEL_STATE. Missing/corrupt file
     returns a fresh default kernel — never raises.
+
+    A broken continuity chain is logged and noted in the loaded kernel's
+    identity, but does not stop the load: refusing to start would lose more
+    than it protects.
     """
     target = Path(path) if path else KERNEL_STATE
+    if target != KERNEL_STATE:
+        return _read_kernel(target)
+    with _state_lock():
+        continuity = verify_kernel_state()
+        kernel = _read_kernel(target)
+    if continuity.status == "broken":
+        _note_break(kernel, continuity.detail)
+    return kernel
+
+
+def _read_kernel(target: Path) -> SubjectivityKernel:
     if not target.exists():
         logger.debug("subia.persistence: no kernel-state at %s", target)
         return SubjectivityKernel()
     try:
         content = target.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, ValueError):
         logger.exception("subia.persistence: failed to read %s", target)
         return SubjectivityKernel()
     return load_kernel_from_markdown(content)
 
 
+# ── Continuity marker ─────────────────────────────────────────────
+
+_STATE_LOCK = threading.Lock()
+_inside = threading.local()   # .active: this thread is in a _state_lock block
+_CHAIN_TAIL_BYTES = 4096
+_last_break_logged = ""
+# How long to wait for another process. A save takes milliseconds, and the
+# gateway saves on its main thread, so a stuck process may not hold it up.
+_LOCK_WAIT_S = 2.0
+
+
+class StateLockedError(RuntimeError):
+    """The saved self is in use, or its lock file cannot be opened."""
+
+
+@contextmanager
+def _state_lock(
+    *, write: bool = False, required: bool = False,
+) -> Iterator[None]:
+    """Keep the saved file and its chain entry in step.
+
+    Holds off other threads and, through a lock on the chain file, other
+    processes on this machine; two interleaved saves would otherwise look
+    like tampering. It does not merge kernels: the last save still wins. A
+    nested call relies on the outer one, so never write inside a read.
+
+    Raises StateLockedError when somebody else holds the lock too long. A
+    read goes ahead without it unless `required`: starting with an empty self
+    would be worse, and the file is always replaced whole.
+    """
+    if getattr(_inside, "active", False):
+        yield
+        return
+    deadline = time.monotonic() + _LOCK_WAIT_S
+    handle = None
+    alone = _STATE_LOCK.acquire(timeout=_LOCK_WAIT_S)
+    try:
+        if alone:
+            handle = _lock_chain_file(write, required, deadline)
+        else:
+            _not_locked("is in use by another task", write or required)
+        _inside.active = True
+        yield
+    finally:
+        _inside.active = False
+        if handle is not None:
+            handle.close()   # also releases the lock
+        if alone:
+            _STATE_LOCK.release()
+
+
+def _lock_chain_file(
+    write: bool, required: bool, deadline: float,
+) -> BinaryIO | None:
+    """Lock the chain file. Returns None when there is nothing to lock:
+    nothing was saved yet, or the save itself is about to report the problem.
+    """
+    path = _chain_path()
+    try:
+        if write:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("ab" if write else "rb")
+    except OSError as exc:
+        if required and (write or not isinstance(exc, FileNotFoundError)):
+            _not_locked(f"cannot be opened ({type(exc).__name__})", True)
+        return None
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, (fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+                            | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    _not_locked("is in use by another program",
+                                write or required)
+                    break
+                time.sleep(0.02)
+            except OSError:   # this file system has no locks
+                _not_locked("cannot be locked", required)
+                break
+    except StateLockedError:
+        handle.close()
+        raise
+    return handle
+
+
+def _not_locked(problem: str, refuse: bool) -> None:
+    """Refuse, or go on without the lock and say so in the log."""
+    name = _chain_path().name
+    if refuse:
+        raise StateLockedError(f"{name} {problem}")
+    logger.warning("subia.persistence: %s %s", name, problem)
+
+
+@dataclass(frozen=True)
+class ContinuityStatus:
+    """Whether the self on disk is the last one saved.
+
+    status:
+      verified     it is.
+      interrupted  its save finished but was not logged in the chain (crash).
+      unmarked     it was saved before markers existed.
+      absent       nothing was ever saved.
+      broken       it was changed, replaced, lost or damaged; see `detail`.
+    """
+    status: str
+    detail: str = ""
+
+
+def verify_kernel_state() -> ContinuityStatus:
+    """Check paths.KERNEL_STATE against the continuity chain. Never raises."""
+    with _state_lock():
+        chain = _chain_tail()
+        try:
+            content = KERNEL_STATE.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if chain:
+                return ContinuityStatus("broken", "the saved self is missing")
+            return ContinuityStatus("absent")
+        except (OSError, ValueError) as exc:
+            return ContinuityStatus("broken", f"unreadable: {type(exc).__name__}")
+
+    match = _FRONTMATTER_RE.match(content)
+    payload = (
+        _parse_frontmatter(match.group("yaml")).get("kernel_payload")
+        if match else None
+    )
+    try:
+        identity = payload["self_state"]["identity"]
+        marker = identity.get("continuity_marker")
+        previous = identity.get("continuity_previous")
+    except (TypeError, KeyError, AttributeError):
+        return ContinuityStatus("broken", "the saved self cannot be parsed")
+
+    if not marker:
+        if chain:
+            return ContinuityStatus("broken", "the marker was removed")
+        return ContinuityStatus("unmarked")
+    if _continuity_marker(payload) != marker:
+        return ContinuityStatus("broken", "contents changed after the save")
+    tail = chain[-1] if chain else None
+    if marker == tail:
+        return ContinuityStatus("verified")
+    if previous == tail:
+        return ContinuityStatus("interrupted")
+    return ContinuityStatus("broken", "not the last saved version")
+
+
+def _continuity_marker(payload: dict[str, Any]) -> str:
+    """Hash the payload, which already names the previous marker."""
+    # Round-trip first so the hash matches what a later load parses.
+    plain = json.loads(json.dumps(payload, default=str))
+    plain["self_state"]["identity"].pop("continuity_marker", None)
+    canonical = json.dumps(plain, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _chain_path() -> Path:
+    return KERNEL_STATE.with_name("continuity-chain.jsonl")
+
+
+def _chain_tail() -> list[str]:
+    """Markers of the latest saves, oldest first. Unreadable lines are
+    skipped: a cut-off last line means that save was not logged.
+    """
+    try:
+        with _chain_path().open("rb") as handle:
+            size = handle.seek(0, 2)
+            handle.seek(max(0, size - _CHAIN_TAIL_BYTES))
+            lines = handle.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    markers: list[str] = []
+    for line in lines:
+        try:
+            markers.append(str(json.loads(line)["marker"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return markers
+
+
+def _note_break(kernel: SubjectivityKernel, detail: str) -> None:
+    """Record a broken chain in the kernel; log each distinct break once,
+    because status pages may load the kernel every few seconds.
+    """
+    global _last_break_logged
+    kernel.self_state.identity["continuity_last_break"] = {
+        "at": datetime.now(timezone.utc).isoformat(), "detail": detail,
+    }
+    key = f"{KERNEL_STATE}:{detail}:{kernel.loop_count}"
+    if key != _last_break_logged:
+        _last_break_logged = key
+        logger.error("subia.persistence: continuity broken: %s "
+                     "(loaded at loop %d)", detail, kernel.loop_count)
+
+
 # ── Serialization ──────────────────────────────────────────────────
 
-def serialize_kernel_to_markdown(kernel: SubjectivityKernel) -> str:
-    """Serialize kernel to YAML-frontmatter markdown.
+def serialize_kernel_to_markdown(
+    kernel: SubjectivityKernel, payload: dict[str, Any] | None = None,
+) -> str:
+    """Serialize kernel to YAML-frontmatter markdown. `payload` is the
+    kernel payload when the caller has already built it.
 
     Format matches SubIA Part II §19.1. The frontmatter contains the
     complete dataclass payload as a compact JSON-in-YAML block so the
@@ -95,6 +348,8 @@ def serialize_kernel_to_markdown(kernel: SubjectivityKernel) -> str:
     summarizing what Andrus would want to see when browsing in Obsidian.
     """
     fm = _frontmatter_dict(kernel)
+    if payload is not None:
+        fm["kernel_payload"] = payload
     return (
         _yaml_frontmatter(fm)
         + "\n"

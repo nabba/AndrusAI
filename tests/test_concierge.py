@@ -105,6 +105,19 @@ def test_skip_known_structured_prefixes(_enable_concierge, monkeypatch, prefix):
 
 # ── LLM rewrite path ──────────────────────────────────────────────────────
 
+def test_skip_failure_notices(_enable_concierge, monkeypatch):
+    """SubIA recognises failures by their wording; see app/subia/hooks.py."""
+    from app.personality.concierge_wrapper import apply_concierge
+    from app.subia.hooks import SYSTEM_FAILURE_REPLIES
+    monkeypatch.setattr(
+        "app.personality.concierge_wrapper._rewrite_with_llm",
+        lambda *a, **kw: pytest.fail("a failure notice must go out as written"),
+    )
+    for opening in SYSTEM_FAILURE_REPLIES:
+        notice = f"{opening} Please try again in a moment."
+        assert apply_concierge(notice) == notice
+
+
 def test_rewrite_replaces_terse_with_warm(_enable_concierge, monkeypatch):
     from app.personality.concierge_wrapper import apply_concierge
     handle = patch_chat_completion(

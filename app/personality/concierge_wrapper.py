@@ -10,6 +10,7 @@ Returns the original text unchanged when:
   - the response is empty / very short (already terse enough)
   - the response is structured (JSON, fenced code, slash-command help,
     completion-notification echo, status / skill-registry readouts)
+  - the response reports a failure
 
 Otherwise, calls a cheap LLM (Anthropic Haiku 4.5 by default) with a system
 prompt sourced from ``app/souls/concierge.md`` and asks it to reword the
@@ -123,7 +124,14 @@ def _should_skip(text: str) -> bool:
     first_line = stripped.split("\n", 1)[0]
     if first_line.startswith(_SKIP_PREFIXES):
         return True
-    return False
+    # Notices that something failed. SubIA recognises them by their wording,
+    # so a reworded time-out apology could be recorded as an answer.
+    try:
+        from app.subia.hooks import resolve_outcome
+        return resolve_outcome(True, stripped).success is False
+    except Exception:
+        logger.debug("concierge: failure check failed", exc_info=True)
+        return False
 
 
 # ── LLM rewrite ────────────────────────────────────────────────────────────

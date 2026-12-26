@@ -8,7 +8,8 @@ adapter objects. Tests pass in-memory stubs. Production runs these live
 adapters, which in turn delegate to:
 
   - app.tools.wiki_tools        (filesystem wiki + semantic search)
-  - app.memory.mem0_manager     (episodic memory)
+  - app.subia.memory.episode_store (SubIA's own episodes)
+  - app.memory.mem0_manager     (shared memory pool)
   - app.memory.chromadb_manager (embeddings + vector search)
   - Neo4j via a guarded driver   (graph walks; absence → empty list)
   - app.llm_factory             (Tier-1/Tier-2 LLM via the cascade)
@@ -28,6 +29,7 @@ import os
 import random
 import re
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Optional
 
@@ -167,11 +169,33 @@ def _chromadb_query(collection: str, query: str, *, n: int) -> list:
 
 
 def _mem0_full_search(query: str, limit: int) -> list:
+    """Search SubIA's own episodes and the shared memory pool, taking
+    results from each in turn so neither crowds out the other.
+    """
     if not query:
         return []
+    limit = max(1, int(limit))
+    found = [_search_episodes(query, limit), _search_shared_pool(query, limit)]
+    return [
+        memory for pair in zip_longest(*found) for memory in pair
+        if memory is not None
+    ][:limit]
+
+
+def _search_episodes(query: str, limit: int) -> list:
+    try:
+        from app import paths
+        from app.subia.memory.episode_store import EpisodeStore
+        return EpisodeStore(paths.SUBIA_EPISODES_FULL).search(query, limit)
+    except Exception:
+        logger.warning("reverie: episode search failed", exc_info=True)
+        return []
+
+
+def _search_shared_pool(query: str, limit: int) -> list:
     try:
         from app.memory.mem0_manager import search_shared
-        return list(search_shared(query[:500], n=max(1, int(limit))))
+        return list(search_shared(query[:500], n=limit))
     except Exception:
         logger.debug("reverie: mem0 search failed", exc_info=True)
         return []
@@ -509,7 +533,7 @@ def _fetch_action_log(kernel: SubjectivityKernel, days: int) -> list:
     for entry in log[-200:]:
         out.append({
             "variable_addressed": (entry.get("summary", "")[:20] or "unknown"),
-            "success": bool(entry.get("success", True)),
+            "success": entry.get("success"),   # None = outcome unknown
         })
     return out
 
