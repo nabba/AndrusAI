@@ -6,6 +6,7 @@ ChromaDB in a temporary directory and a stand-in for the embedding model.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import gzip
 import hashlib
@@ -756,6 +757,34 @@ def test_every_library_is_found_by_its_collection_name():
     assert set(DEFAULT_KB_COLLECTIONS) <= known
 
 
+@pytest.mark.parametrize("library", ["episteme", "experiential"])
+def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, monkeypatch):
+    from app.companion.workspace_kb import _kb_v2_snippets
+    from app.memory import library_store
+
+    passages = {
+        "a text about refunds": {"title": "Refunds"},
+        "a lesson about refunds": {"status": "active"},
+        "a new lesson about refunds": {"status": "shadow", "transfer_scope": "shadow"},
+        "a lesson about refunds of another project": {
+            "status": "active", "transfer_scope": "project_local", "project_origin": "tickets"},
+        "a lesson about refunds for all": {
+            "status": "active", "transfer_scope": "global_meta"},
+        "an old lesson about refunds": {"status": "superseded"},
+        "a withdrawn lesson about refunds": {"status": "archived"},
+    }
+    store = _open(library, workspace.root)
+    monkeypatch.setattr(
+        importlib.import_module(f"app.{library}.vectorstore"), "_store", store)
+    library_store.write_passages(
+        library, store._collection, [f"p{n}" for n in range(len(passages))],
+        list(passages), list(passages.values()))
+
+    found = {snippet.text for snippet in _kb_v2_snippets("a lesson about refunds", top_k=10)}
+
+    assert found == {"a text about refunds", "a lesson about refunds"}
+
+
 def test_cutting_a_research_text_does_not_repeat_its_end():
     from app.episteme.ingestion import chunk_text
 
@@ -1254,7 +1283,7 @@ def queue(workspace, upload, monkeypatch) -> Callable[..., dict]:
         found = SimpleNamespace(get=lambda: [entry])
         found.where = found.limit = found.collection = lambda *_: found
         rounds = iter([False])      # one round, then stop
-        name = {"philosophy": "phil", "fiction": "fiction"}[library]
+        name = {"philosophy": "phil", "fiction": "fiction", "knowledge": "kb"}[library]
         monkeypatch.setattr(listeners, "_get_db", lambda: found)
         monkeypatch.setattr(listeners, f"_{name}_poll_stop",
                             SimpleNamespace(wait=lambda _seconds: next(rounds, True)))
@@ -1277,6 +1306,21 @@ def test_a_book_and_its_file_are_removed_together_or_not_at_all(workspace, queue
     removed = remove_book(name)
 
     assert bool(removed) != (workspace.root / "fiction_texts" / "guide.md").exists()
+
+
+def test_a_queued_document_that_is_not_stored_is_not_reported_as_done(
+        workspace, queue, monkeypatch):
+    from app.knowledge_base.vectorstore import KnowledgeStore
+
+    monkeypatch.setattr(
+        KnowledgeStore.__init__, "__defaults__",
+        (workspace.root / "knowledge", *KnowledgeStore.__init__.__defaults__[1:]))
+    long, short = (base64.b64encode(text.encode()).decode()
+                   for text in ("Refunds are paid within a week. " * 40, "Hi."))
+
+    assert queue("knowledge", content_b64=long)["chunks_created"] >= 1
+    with pytest.raises(RuntimeError, match="too short"):
+        queue("knowledge", content_b64=short)
 
 
 UPLOADED = ["episteme", "philosophy", "fiction"]

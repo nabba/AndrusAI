@@ -188,6 +188,8 @@ def start_kb_queue_poller() -> None:
                             from app.memory.library_store import text_turn
                             with text_turn("knowledge"):
                                 result = ks.add_document(tmp_path, category=category)
+                            if not result.success:
+                                raise ValueError(result.error or "Ingestion failed")
 
                             # Store original filename mapping in Firestore for dashboard
                             snap.reference.update({
