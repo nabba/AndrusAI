@@ -10,7 +10,6 @@ Mounted in main.py as: app.include_router(fiction_router)
 import asyncio
 import logging
 import re
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -75,8 +74,11 @@ def save_book(text: str, filename: str, replaces: str | None = None) -> int:
     before = {name: _ingest_times(col, name) for name in {filename, replaces or filename}}
 
     # Taken in from a draft. It becomes the file in the library only once it is
-    # stored: a failed upload must not replace the old file.
-    with tempfile.TemporaryDirectory(prefix="fiction_upload_") as folder:
+    # stored: a failed upload must not replace the old file. The draft is on the
+    # same disk, so that it only needs a new name then.
+    _ensure_dirs()
+    with tempfile.TemporaryDirectory(
+            prefix=".fiction_upload_", dir=FICTION_LIBRARY_DIR.parent) as folder:
         draft = Path(folder) / filename
         draft.write_text(text, encoding="utf-8")
         chunks = ingest_book(draft, False).get("ingested", 0)
@@ -84,9 +86,8 @@ def save_book(text: str, filename: str, replaces: str | None = None) -> int:
             raise NothingToStore
         # Moved, not written again: ingest_book adds what it found out about
         # the book to the file.
-        _ensure_dirs()
         saved = FICTION_TEXTS_DIR / filename
-        shutil.move(draft, saved)
+        draft.replace(saved)
 
     for name, passages in before.items():
         _drop_replaced(col, name, passages)

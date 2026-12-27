@@ -27,7 +27,9 @@ import hashlib
 import importlib
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -147,6 +149,23 @@ class NothingToStore(ValueError):
 
     def __init__(self) -> None:
         super().__init__("The text is too short to store.")
+
+
+@contextmanager
+def file_once_stored(file: Path, text: str) -> Iterator[None]:
+    """Save a text as ``file`` once the block has stored its passages.
+
+    It is written beside the file before that, so that a full disk is noticed
+    while nothing has changed. If the block fails, the old file stays.
+    """
+    file.parent.mkdir(parents=True, exist_ok=True)
+    draft = file.with_name(f".{file.name}.new")
+    try:
+        draft.write_text(text, encoding="utf-8")
+        yield
+        draft.replace(file)
+    finally:
+        draft.unlink(missing_ok=True)
 
 
 def write_passages(

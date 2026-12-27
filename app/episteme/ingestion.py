@@ -216,19 +216,16 @@ def ingest_text(
 
 
 def save_text(text: str, filename: str) -> int:
-    """Store a text's passages and then its file. Call it in ``text_turn``.
+    """Store a text's passages and its file. Call it in ``text_turn``.
 
     Raises ``NothingToStore`` if there is no passage to store.
     """
-    from app.memory.library_store import NothingToStore
+    from app.memory.library_store import NothingToStore, file_once_stored
 
-    added = ingest_content(text, filename)
-    if not added:
-        raise NothingToStore
-    # Saved only now: a text that was not stored must not replace the old file.
-    folder = Path(config.TEXTS_DIR)
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / filename).write_text(text, encoding="utf-8")
+    with file_once_stored(Path(config.TEXTS_DIR) / filename, text):
+        added = ingest_content(text, filename)
+        if not added:
+            raise NothingToStore
     return added
 
 

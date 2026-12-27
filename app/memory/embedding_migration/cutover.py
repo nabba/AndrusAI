@@ -402,11 +402,14 @@ def post_apply_hook() -> CutoverApplyResult:
             # already applied for this collection (perhaps a previous
             # post_apply_hook call partially succeeded). Skip silently
             # rather than re-archiving target-dim vectors as "old data."
+            # Between models of one dim this shows nothing: a second call
+            # then stops at the shadow, which the swap has removed.
             try:
                 live_probe = client.get_collection(col_name)
                 sample = live_probe.peek(1)
                 embs = sample.get("embeddings") if sample else None
-                if embs is not None and len(embs) and len(embs[0]) == plan.target.dim:
+                if (plan.source.dim != plan.target.dim and embs is not None
+                        and len(embs) and len(embs[0]) == plan.target.dim):
                     skipped_already_swapped.append(col_name)
                     logger.info(
                         "cutover: collection %s already at target dim %d; skipping",

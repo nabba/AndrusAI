@@ -77,6 +77,14 @@ def _texts(store: Any) -> set[str]:
     return set(store._collection.get(include=["documents"])["documents"])
 
 
+def _passages(workspace: SimpleNamespace, library: str) -> set[str]:
+    if library != "fiction":
+        return _texts(_open(library, workspace.root))
+    from app.fiction_inspiration import _get_collection
+
+    return set(_get_collection().get(include=["documents"])["documents"])
+
+
 def _replayed(library: str, collection: str) -> set[str]:
     """Ids that a rebuild from the source ledger would bring back."""
     from app.memory.source_ledger import surviving_ids
@@ -348,12 +356,13 @@ def test_a_rebuilt_collection_keeps_memories_without_labels(workspace, monkeypat
     assert done.ok and _texts_and_labels(client.get_collection("notes")) == NOTES
 
 
-def test_another_embedding_model_keeps_memories_without_labels(workspace, monkeypatch):
+@pytest.mark.parametrize("length", [4, DIM])
+def test_another_embedding_model_takes_over_every_memory(workspace, monkeypatch, length):
     from app.memory.embedding_migration import cutover, dual_write, plan, state
 
     planned = plan.MigrationPlan(
         plan_id="p", source=plan.EmbeddingModel("ollama", "old", DIM),
-        target=plan.EmbeddingModel("ollama", "new", 4),
+        target=plan.EmbeddingModel("ollama", "new", length),
         targets=[plan.MigrationTarget("chromadb", kb="memory", collection="notes")])
     phase = SimpleNamespace(phase=state.PHASE_BACKFILLING, counters=SimpleNamespace())
     monkeypatch.setattr(plan, "load_plan", lambda: planned)
@@ -363,7 +372,8 @@ def test_another_embedding_model_keeps_memories_without_labels(workspace, monkey
     for name in ("_emit_substrate_migration_event", "_publish_substrate_migration_to_gw",
                  "_claim_restart_after_cutover"):
         monkeypatch.setattr(cutover, name, lambda *_a: None)
-    monkeypatch.setattr(dual_write, "_embed_target", lambda *_a: [1.0, 0.0, 0.0, 0.0])
+    new_vector = [1.0] + [0.0] * (length - 1)
+    monkeypatch.setattr(dual_write, "_embed_target", lambda *_a: new_vector)
     client = _notes(workspace)
 
     assert dual_write.backfill_one_collection("notes")["rows_written"] == 2
@@ -374,6 +384,8 @@ def test_another_embedding_model_keeps_memories_without_labels(workspace, monkey
     for name in ("notes", *done.archived_collection_names):
         assert _texts_and_labels(client.get_collection(name)) == NOTES
     assert len(done.archived_collection_names) == 1
+    vectors = client.get_collection("notes").get(include=["embeddings"])["embeddings"]
+    assert [list(vector) for vector in vectors] == [new_vector] * 2
 
 
 @pytest.mark.parametrize("name, module, constant", [
@@ -751,6 +763,41 @@ def test_an_upload_that_is_not_stored_touches_no_file(workspace, upload, library
         asyncio.run(upload(library, "pears", overwrite=True))
 
     assert file.read_text() == saved
+
+
+@pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction"])
+def test_a_text_whose_file_cannot_be_saved_replaces_nothing(
+        workspace, upload, library, monkeypatch):
+    """Otherwise the passages are of one version and the file is of another."""
+    from fastapi import HTTPException
+
+    file = workspace.root / f"{library}_texts" / "guide.md"
+    asyncio.run(upload(library, "apples"))
+    before = file.read_text(), _passages(workspace, library)
+
+    def disk_full(path: Path, text: str, **_: Any) -> int:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as full, pytest.raises(HTTPException):
+        full.setattr(Path, "write_text", disk_full)
+        asyncio.run(upload(library, "pears", overwrite=True))
+
+    assert (file.read_text(), _passages(workspace, library)) == before
+    assert [f.name for f in file.parent.iterdir()] == ["guide.md"]
+
+
+def test_the_draft_of_a_book_lies_on_the_disk_of_the_library(workspace, upload, monkeypatch):
+    """Then moving it there cannot fail for want of space."""
+    from app import fiction_inspiration as fiction
+
+    drafts: list[Path] = []
+    ingest_book = fiction.ingest_book
+    monkeypatch.setattr(fiction, "ingest_book",
+                        lambda path, *args: drafts.append(path) or ingest_book(path, *args))
+
+    asyncio.run(upload("fiction", "apples"))
+
+    assert drafts[0].parent.parent == workspace.root.parent
 
 
 @pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction", "knowledge"])
