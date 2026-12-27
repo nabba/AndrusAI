@@ -393,72 +393,80 @@ def _last_hash(path: Path) -> str:
 
 
 def _safe_append(path: Path, line: str) -> None:
-    """Atomic-append a line. Falls back from app.safe_io.safe_append
-    (POSIX flock + fsync) to plain Python open(..., 'a') if safe_io
-    isn't importable (tests / stripped builds)."""
+    """Append one or more lines. Falls back from app.safe_io.safe_append
+    (fsync, free-space check) to plain Python open(..., 'a') if that fails
+    (tests / stripped builds).
+
+    Call it under ``_append_lock``: what a failed attempt has written is cut
+    off again. Half a line would spoil the next row too."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    size = path.stat().st_size if path.exists() else 0
     try:
         from app.safe_io import safe_append  # type: ignore
         safe_append(path, line)
         return
     except Exception:
-        pass
-    # Fallback — atomic enough for tests; safe_io adds the flock+fsync
-    # for production single-writer guarantees.
-    with path.open("a", encoding="utf-8") as f:
-        if not line.endswith("\n"):
-            line = line + "\n"
-        f.write(line)
+        _cut_back(path, size)
+    try:
+        with path.open("a", encoding="utf-8") as f:
+            if not line.endswith("\n"):
+                line = line + "\n"
+            f.write(line)
+    except Exception:
+        _cut_back(path, size)
+        raise
+
+
+def _cut_back(path: Path, size: int) -> None:
+    if path.exists() and path.stat().st_size > size:
+        os.truncate(path, size)
 
 
 def _append_op(kb_name: str, op: str, collection: str, doc_id: str,
                text: str = "", metadata: Optional[dict] = None,
                ts: Optional[float] = None) -> Optional[LedgerRow]:
-    """Generic op-append. Called by ``append_row`` (add), ``append_update``,
-    and ``append_delete``. Hash chain stays valid across all three op
-    types because the ``op`` field is part of the hashed payload for
+    """Append one row. See ``_append_rows``. None if it could not be written."""
+    rows = _append_rows(kb_name, op, collection, [(doc_id, text, metadata)], ts)
+    return rows[0] if rows else None
+
+
+def _append_rows(kb_name: str, op: str, collection: str,
+                 documents: list[tuple[str, str, Optional[dict]]],
+                 ts: Optional[float] = None) -> list[LedgerRow]:
+    """Generic op-append for ``(doc_id, text, metadata)`` of one or more
+    documents: all of them, or none. Hash chain stays valid across all three
+    op types because the ``op`` field is part of the hashed payload for
     non-add operations.
 
     Failure-isolated: any error is logged and the function returns
-    ``None`` — callers must not be impacted by ledger I/O failures.
+    an empty list — callers must not be impacted by ledger I/O failures.
     """
     if op not in _VALID_OPS:
         logger.warning("source_ledger: invalid op %s for kb=%s", op, kb_name)
-        return None
+        return []
     try:
         path = ledger_path(kb_name)
+        rows: list[LedgerRow] = []
         with _append_lock(kb_name, path):
             prev = _last_hash(path)
-            ts_v = float(ts) if ts is not None else time.time()
-            payload = {
-                "ts": ts_v,
-                "collection": collection,
-                "doc_id": doc_id,
-                "text": text,
-                "metadata": dict(metadata or {}),
-                "prev_hash": prev,
-            }
-            # Backward-compat: op is included in the hashed payload only
-            # when it's not the default ``add``. This way pre-tombstone
-            # ``add`` rows hash identically under both the old and new
-            # schema. See ``LedgerRow.payload_for_hash`` for the symmetric
-            # read path.
-            if op != OP_ADD:
-                payload["op"] = op
-            h = _compute_hash(prev, payload)
-            row = LedgerRow(
-                ts=ts_v, collection=collection, doc_id=doc_id, text=text,
-                metadata=dict(metadata or {}), prev_hash=prev, hash=h, op=op,
-            )
-            line = _canonical_json(row.to_dict())
-            _safe_append(path, line + "\n")
-            return row
+            for doc_id, text, metadata in documents:
+                row = LedgerRow(
+                    ts=float(ts) if ts is not None else time.time(),
+                    collection=collection, doc_id=doc_id, text=text,
+                    metadata=dict(metadata or {}), prev_hash=prev, hash="", op=op,
+                )
+                row.hash = prev = _compute_hash(prev, row.payload_for_hash)
+                rows.append(row)
+            if rows:
+                _safe_append(path, "".join(
+                    _canonical_json(row.to_dict()) + "\n" for row in rows))
+        return rows
     except Exception:
         logger.debug(
-            "source_ledger: _append_op failed kb=%s op=%s collection=%s",
+            "source_ledger: append failed kb=%s op=%s collection=%s",
             kb_name, op, collection, exc_info=True,
         )
-        return None
+        return []
 
 
 def append_row(kb_name: str, collection: str, doc_id: str, text: str,
@@ -552,16 +560,11 @@ def hook_collection_delete(kb_name: str, collection: str,
     Replay treats each tombstone as terminal for ``(collection, doc_id)``
     so deleted rows don't get resurrected on rebuild.
 
-    Failure-isolated per-row.
+    All of them, or none and 0: the caller then deletes nothing, and a noted
+    deletion would remove the document at the next rebuild all the same.
     """
-    if not ids:
-        return 0
-    n_appended = 0
-    for doc_id in ids:
-        row = append_delete(kb_name, collection, str(doc_id))
-        if row is not None:
-            n_appended += 1
-    return n_appended
+    return len(_append_rows(
+        kb_name, OP_DELETE, collection, [(str(doc_id), "", None) for doc_id in ids]))
 
 
 def hook_collection_update(kb_name: str, collection: str,
@@ -593,6 +596,59 @@ def hook_collection_update(kb_name: str, collection: str,
         if row is not None:
             n_appended += 1
     return n_appended
+
+
+# ── What a worker process has written ────────────────────────────────────
+#
+# A worker only writes to the ledger, and asks the gateway to replay it. If
+# the gateway does not get to that, a full replay does not help: it deletes
+# nothing. So the time of each write is kept in a small file until a replay
+# from that time on has succeeded.
+
+
+_WAITING_FILENAME = ".source_ledger.waiting.json"
+
+
+@contextlib.contextmanager
+def worker_write(kb_name: str) -> Iterator[float]:
+    """Hold the ledger while a worker process writes rows, and note that the
+    library does not have them yet. Gives the time to replay from."""
+    with _append_lock(kb_name, ledger_path(kb_name)):
+        since = time.time() - 1.0
+        yield since
+        _set_waiting(kb_name, [*waiting_writes(kb_name), since])
+
+
+def waiting_writes(kb_name: str) -> list[float]:
+    """Since when the library may lack what a worker has written, per write."""
+    path = ledger_path(kb_name).with_name(_WAITING_FILENAME)
+    try:
+        return [float(since) for since in json.loads(path.read_text())]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError):
+        logger.error("source_ledger: cannot read %s", path, exc_info=True)
+        return []
+
+
+def writes_replayed(kb_name: str, since: list[float]) -> None:
+    """These writes, from ``waiting_writes`` before the replay, are done."""
+    with _append_lock(kb_name, ledger_path(kb_name)):
+        _set_waiting(kb_name, [
+            write for write in waiting_writes(kb_name) if write not in set(since)])
+
+
+def _set_waiting(kb_name: str, writes: list[float]) -> None:
+    path = ledger_path(kb_name).with_name(_WAITING_FILENAME)
+    try:
+        if not writes:
+            path.unlink(missing_ok=True)
+            return
+        draft = path.with_suffix(".tmp")
+        draft.write_text(json.dumps(writes))
+        os.replace(draft, path)
+    except OSError:
+        logger.error("source_ledger: cannot write %s", path, exc_info=True)
 
 
 # ── Read ─────────────────────────────────────────────────────────────────
@@ -880,6 +936,8 @@ class ReplayResult:
     rows_upserted: int = 0
     rows_deleted: int = 0
     rows_skipped: int = 0
+    # Documents that an error kept from being stored or deleted.
+    rows_failed: int = 0
     collections_seen: list[str] = field(default_factory=list)
     error: str = ""
     duration_s: float = 0.0
@@ -899,6 +957,7 @@ class ReplayResult:
             "rows_upserted": self.rows_upserted,
             "rows_deleted": self.rows_deleted,
             "rows_skipped": self.rows_skipped,
+            "rows_failed": self.rows_failed,
             "collections_seen": self.collections_seen,
             "error": self.error,
             "duration_s": round(self.duration_s, 3),
@@ -1105,6 +1164,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                 col_name, exc,
             )
             result.rows_skipped += len(rows)
+            result.rows_failed += len(rows)
             if _is_client_wedged_exc(exc):
                 result.client_wedged_errors += 1
             continue
@@ -1135,6 +1195,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                         embeddings.append(None)
                 # Filter rows where embed failed.
                 keep = [(i, e) for i, e in enumerate(embeddings) if e is not None]
+                result.rows_failed += len(batch) - len(keep)
                 if not keep:
                     result.rows_skipped += len(batch)
                     continue
@@ -1163,6 +1224,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                     kb_name, col_name, exc,
                 )
                 result.rows_skipped += len(batch)
+                result.rows_failed += len(batch)
                 if _is_client_wedged_exc(exc):
                     result.client_wedged_errors += 1
                 continue
@@ -1184,6 +1246,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                 "source_ledger.replay_kb: deletion failed kb=%s col=%s: %s",
                 kb_name, col_name, exc,
             )
+            result.rows_failed += len(gone)
             if _is_client_wedged_exc(exc):
                 result.client_wedged_errors += 1
 
@@ -1395,21 +1458,17 @@ def check_drift(kb_name: str) -> DriftResult:
 
 
 def list_kbs() -> list[str]:
-    """All chromadb-managed KBs under the workspace root.
+    """All KBs that have a ChromaDB database or a ledger.
 
-    Same filter as ``chromadb_integrity.chromadb_kbs`` — skips
-    quarantined snapshots, derived backup dirs, etc.
+    Either can be there without the other: the database is in another folder
+    if ``CHROMA_DATA_ROOT`` is set, and gone if the KB is to be rebuilt.
+    Skips quarantined snapshots, derived backup dirs, etc.
     """
-    root = _workspace_root()
-    if not root.exists():
-        return []
-    out: list[str] = []
-    for p in root.glob("*/chroma.sqlite3"):
-        parent = p.parent
-        if any(seg in parent.name for seg in ("corrupt_", "bak_", "_backup", ".backup")):
-            continue
-        out.append(parent.name)
-    return sorted(out)
+    from app.memory.chromadb_integrity import chromadb_kbs, is_set_aside
+
+    folders = [path.parent for path in chromadb_kbs()]
+    folders += [path.parent for path in _workspace_root().glob(f"*/{LEDGER_FILENAME}")]
+    return sorted({folder.name for folder in folders if not is_set_aside(folder)})
 
 
 # ── Compaction ───────────────────────────────────────────────────────────
@@ -1530,12 +1589,14 @@ def count_surviving(kb_name: str, max_rows: Optional[int] = None) -> int:
     return sum(1 for row in state.values() if row is not None)
 
 
-def surviving_ids(kb_name: str, collection: str) -> list[str]:
-    """Doc ids a full replay would bring back into ``collection``."""
+def surviving_ids(kb_name: str, collection: str, where: Optional[dict] = None) -> list[str]:
+    """Doc ids a full replay would bring back into ``collection``, or those of
+    them that have the labels ``where``."""
     state, _ = _fold_ledger_from(ledger_path(kb_name), 0)
     return [
         doc_id for (name, doc_id), row in state.items()
         if name == collection and row is not None
+        and all(row[1].get(key) == value for key, value in (where or {}).items())
     ]
 
 
@@ -1691,6 +1752,13 @@ def compact_ledger(kb_name: str, force: bool = False) -> CompactionResult:
         # against writers. Lock hold is bounded by tail size, not
         # ledger size.
         with _append_lock(kb_name, ledger):
+            if waiting_writes(kb_name):
+                # Deletions are left out of the compacted ledger. The library
+                # would never hear of those it does not have yet.
+                compacted.unlink(missing_ok=True)
+                result.skipped_reason = "worker_writes_waiting"
+                result.ok = True
+                return result
             final_size = ledger.stat().st_size
             if final_size > snapshot_size:
                 _, tail_consumed = _fold_ledger_from(

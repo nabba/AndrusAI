@@ -469,6 +469,40 @@ def test_nothing_is_deleted_if_the_ledger_cannot_note_it(workspace, monkeypatch)
     assert _texts(store) == {"kept"}
 
 
+def test_a_refused_deletion_leaves_no_trace_in_the_ledger(workspace, monkeypatch):
+    """The next rebuild would delete the passages noted before the disk was full."""
+    from app import safe_io
+
+    store = _open("episteme", workspace.root)
+    store.replace_source(
+        "a.md", ["one", "two", "three"], [{"source_file": "a.md"}] * 3)
+    before = _replayed("episteme", store._collection.name)
+    assert len(before) == 3
+    room, open_file = [1], Path.open
+
+    def room_for_one_line(path: Path, lines: str) -> None:
+        for line in lines.splitlines(keepends=True):
+            if not room[0]:
+                raise OSError("no space left on device")
+            room[0] -= 1
+            with open_file(path, "a") as ledger:
+                ledger.write(line)
+
+    def no_room(path: Path, mode: str = "r", *args: Any, **options: Any) -> Any:
+        if mode == "a":
+            raise OSError("no space left on device")
+        return open_file(path, mode, *args, **options)
+
+    with monkeypatch.context() as full:
+        full.setattr(safe_io, "safe_append", room_for_one_line)
+        full.setattr(Path, "open", no_room)
+        with pytest.raises(RuntimeError, match="nothing was deleted"):
+            store.remove_by_source("a.md")
+
+    assert room == [0]
+    assert _replayed("episteme", store._collection.name) == before
+
+
 def test_a_text_missing_from_the_ledger_is_reported(workspace, monkeypatch, caplog):
     from app.memory import source_ledger
 
@@ -1046,6 +1080,144 @@ def test_what_is_stored_again_meanwhile_is_not_deleted(workspace, monkeypatch):
 
     assert ledger.replay_kb("philosophy", since_ts=before).rows_deleted == 0
     assert _texts(store) == {"one"}
+
+
+@pytest.fixture
+def worker(workspace, monkeypatch) -> SimpleNamespace:
+    """A library as a worker process sees it. ``gateway.up`` says whether the
+    gateway answers, ``gateway.replays`` whether it gets to the replays."""
+    from app.memory import kb_proxy, source_ledger
+
+    store = _open("philosophy", workspace.root)
+    gateway = SimpleNamespace(up=True, replays=True)
+
+    def answer(path: str, body: dict, timeout: int = 30) -> dict:
+        if not gateway.up or (path.endswith("replay") and not gateway.replays):
+            raise OSError("no answer")
+        if path.endswith("replay"):
+            replay = source_ledger.replay_kb(body["kb"], since_ts=body["since_ts"])
+            return {"result": replay.to_dict()}
+        assert path.endswith("get")
+        query = {key: body[key] for key in ("ids", "where", "include") if body.get(key)}
+        return {"result": store._collection.get(**query)}
+
+    def settle() -> None:
+        for thread in threading.enumerate():
+            if thread.name.startswith("kb-replay-"):
+                thread.join(timeout=10)
+
+    monkeypatch.setattr(kb_proxy, "_internal_post", answer)
+    client = kb_proxy._ProxyClient("philosophy")
+    return SimpleNamespace(
+        store=store, gateway=gateway, client=client, settle=settle,
+        collection=client.get_collection(store._collection.name))
+
+
+def _daily_pass() -> dict:
+    from app.life_companion import _common
+    from app.memory.source_ledger_daemon import _run_one_pass
+
+    with pytest.MonkeyPatch.context() as silent:  # it reports what it fills
+        silent.setattr(_common, "send_signal_alert", lambda *_, **__: None)
+        return _run_one_pass()
+
+
+def test_what_a_worker_deletes_while_the_gateway_is_down_is_deleted_later(worker):
+    from app.memory import source_ledger as ledger
+    from app.memory.library_store import write_passages
+
+    write_passages("philosophy", worker.store._collection, ["p1", "p2"],
+                   ["one", "two"], [{"n": 1}, {"n": 2}])
+    worker.gateway.up = False
+    worker.collection.delete(ids=["p1"])
+    worker.settle()
+
+    # A compacted ledger does not tell that there was a deletion.
+    refused = ledger.compact_ledger("philosophy", force=True)
+    assert refused.skipped_reason == "worker_writes_waiting"
+    assert _texts(worker.store) == {"one", "two"}
+
+    _daily_pass()
+
+    assert _texts(worker.store) == {"two"}
+    assert ledger.waiting_writes("philosophy") == []
+    assert ledger.compact_ledger("philosophy", force=True).skipped_reason == ""
+
+
+def test_a_worker_write_that_arrives_does_not_wait(worker):
+    from app.memory import source_ledger as ledger
+
+    worker.collection.add(ids=["p1"], documents=["one"], metadatas=[{"n": 1}])
+    worker.settle()
+
+    assert _texts(worker.store) == {"one"}
+    assert ledger.waiting_writes("philosophy") == []
+
+
+def test_a_replay_that_failed_is_tried_again(worker, workspace, monkeypatch):
+    from app.memory import source_ledger as ledger
+
+    with monkeypatch.context() as down:
+        down.setattr(workspace.manager, "embed", _disk_full)
+        worker.collection.add(ids=["p1"], documents=["one"], metadatas=[{"n": 1}])
+        worker.settle()
+    assert ledger.waiting_writes("philosophy")
+
+    _daily_pass()
+
+    assert _texts(worker.store) == {"one"}
+    assert ledger.waiting_writes("philosophy") == []
+
+
+def test_a_worker_replaces_a_text_twice_before_the_gateway_has_the_first(worker):
+    from app.memory.library_store import matching_ids, replace_passages
+
+    where = {"source_file": "a.md"}
+    worker.gateway.replays = False
+    for version in ("first", "second"):
+        replace_passages(
+            "philosophy", worker.collection,
+            lambda: matching_ids(worker.collection, where),
+            [f"id-{version}"], [version], [where])
+    worker.settle()
+
+    _daily_pass()
+
+    assert _texts(worker.store) == {"second"}
+
+
+def test_a_worker_empties_a_library(worker):
+    from app.memory.library_store import empty_collection, write_passages
+
+    write_passages("philosophy", worker.store._collection, ["p1", "p2"],
+                   ["one", "two"], [{"n": 1}, {"n": 2}])
+
+    empty_collection("philosophy", worker.client, worker.collection)
+    worker.settle()
+
+    assert _texts(worker.store) == set()
+
+
+def test_a_library_without_its_database_is_filled_from_the_ledger(
+        workspace, monkeypatch):
+    """The way to change the embedding model in docs/MEMORY_ARCHITECTURE.md."""
+    from app import paths
+    from app.memory.library_store import write_passages
+
+    databases = workspace.root / "databases"
+    monkeypatch.setenv("CHROMA_DATA_ROOT", str(databases))
+    monkeypatch.setattr(paths, "CHROMA_DATA_ROOT", databases)
+    store = _open("philosophy", databases)
+    write_passages("philosophy", store._collection, ["p1"], ["one"], [{"n": 1}])
+
+    (databases / "philosophy").rename(databases / "philosophy.corrupt_2026")
+    for cache in ("_kb_clients", "_clients_by_path", "_collections", "_count_cache"):
+        monkeypatch.setattr(workspace.manager, cache, {})
+
+    drift = _daily_pass()["drifts"]
+
+    assert list(drift) == ["philosophy"]
+    assert _texts(_open("philosophy", databases)) == {"one"}
 
 
 def test_two_label_changes_at_once_are_both_kept(workspace, monkeypatch):

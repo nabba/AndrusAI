@@ -118,14 +118,16 @@ _WHOSE_VALUE = re.compile(r"\s+(?:for|of|at|is|was)\s+([^\W\d_][\w&-]*)")
 
 
 def _states_the_value(message: str, match: re.Match, prior_response: str) -> bool:
-    from .claims import is_exact_value
+    from .claims import _NOT_A_NAME, is_exact_value
     value = whole_amount(message, match.span(1))
     if not is_exact_value(message, value):
         return False
     between = _plain_words(message[match.start():value[0]])
     known = _LINKING_WORDS | _name_words(prior_response)
+    # With a capital it can be a name, but "Actually NOT €0.65" has none.
     return all(
-        word[0].isupper() or word in known
+        word.lower() in known
+        or (word[0].isupper() and not _NOT_A_NAME.fullmatch(word))
         for word in re.findall(r"[^\W\d_]+", between)
     )
 

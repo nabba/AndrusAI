@@ -5,6 +5,7 @@ the source ledger (embeddings dropped) and succeed even with the gateway down,
 reads route to the gateway and are fail-soft, and a worker must not destroy a
 collection. Pure logic — source_ledger + HTTP are monkeypatched, so host-runnable.
 """
+import contextlib
 import sys
 import types
 
@@ -16,7 +17,7 @@ kb_proxy = pytest.importorskip("app.memory.kb_proxy")
 @pytest.fixture(autouse=True)
 def _no_replay(monkeypatch):
     # Don't spawn real replay-trigger threads during unit tests.
-    monkeypatch.setattr(kb_proxy, "_trigger_replay", lambda kb, since_ts=None: None)
+    monkeypatch.setattr(kb_proxy, "_trigger_replay", lambda kb, since_ts: None)
 
 
 def test_proxy_never_opens_chromadb():
@@ -44,8 +45,11 @@ def _fake_ledger(monkeypatch, sink: dict):
         hook_collection_add=lambda kb, col, ids, docs, metas=None: sink.update(add=(kb, col, ids, docs, metas)),
         hook_collection_update=lambda kb, col, ids, docs=None, metas=None: sink.update(update=(kb, col, ids, docs, metas)),
         hook_collection_delete=lambda kb, col, ids: sink.update(delete=(kb, col, ids)),
+        worker_write=lambda kb: contextlib.nullcontext(0.0),
     )
     monkeypatch.setitem(sys.modules, "app.memory.source_ledger", fake)
+    # Once another test has imported it, the import takes it from the package.
+    monkeypatch.setattr(sys.modules["app.memory"], "source_ledger", fake, raising=False)
 
 
 def test_add_writes_ledger_dropping_embeddings(monkeypatch):

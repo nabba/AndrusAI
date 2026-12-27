@@ -261,6 +261,9 @@ def empty_collection(kb: str, client: Any, col: Any) -> Any:
     """
     from app.memory.source_ledger import surviving_ids
 
+    if hasattr(col, "ids_where"):      # a worker process cannot drop it
+        delete_passages(kb, col, col.ids_where({}))
+        return col
     name = col.name
     with library_lock(kb):
         ids = set((col.get(include=[]) or {}).get("ids") or [])
@@ -287,9 +290,6 @@ def _note_added(
 def _note_deleted(kb: str, name: str, ids: list[str]) -> None:
     from app.memory.source_ledger import hook_collection_delete
 
-    noted = hook_collection_delete(kb, name, ids)
-    if noted < len(ids):
+    if hook_collection_delete(kb, name, ids) < len(ids):
         raise RuntimeError(
-            f"{kb}: nothing was deleted, because the ledger could not be "
-            f"written ({noted} of {len(ids)} deletions noted)"
-        )
+            f"{kb}: nothing was deleted, because the ledger could not be written")

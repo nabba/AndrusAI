@@ -74,6 +74,26 @@ def _gate(name: str) -> bool:
     return True
 
 
+def _replay_worker_writes(kb_name: str) -> dict | None:
+    """Bring in what a worker process wrote while the gateway did not answer,
+    deletions included. None if there is nothing."""
+    from app.memory import source_ledger as sl
+    from app.memory.chromadb_integrity import kb_integrity_check
+
+    waiting = sl.waiting_writes(kb_name)
+    if not waiting:
+        return None
+    integrity = kb_integrity_check(kb_name)
+    if integrity not in ("ok", "missing"):
+        logger.warning("source_ledger_daemon: %s is damaged (%s), %d worker "
+                       "writes keep waiting", kb_name, integrity, len(waiting))
+        return {"replay_deferred": f"integrity_broken: {integrity}"}
+    replay = sl.replay_kb(kb_name, since_ts=min(waiting))
+    if replay.ok and not replay.rows_failed:
+        sl.writes_replayed(kb_name, waiting)
+    return replay.to_dict()
+
+
 def _run_one_pass() -> dict:
     """Single daemon iteration. Returns summary dict for logging.
 
@@ -81,6 +101,7 @@ def _run_one_pass() -> dict:
     breaks the others — every step in try/except.
     """
     summary: dict[str, Any] = {
+        "worker_writes": {},
         "bootstraps": {},
         "drifts": {},
         "chain_verifications": {},
@@ -98,6 +119,18 @@ def _run_one_pass() -> dict:
 
     kbs = sl.list_kbs()
     summary["kbs"] = kbs
+
+    # ── Worker writes that the gateway missed ───────────────────
+    if _gate("chromadb_ledger_drift_replay_enabled"):
+        for kb_name in kbs:
+            try:
+                replayed = _replay_worker_writes(kb_name)
+                if replayed is not None:
+                    summary["worker_writes"][kb_name] = replayed
+            except Exception:
+                logger.exception(
+                    "source_ledger_daemon: worker writes raised for %s", kb_name,
+                )
 
     # ── Bootstrap branch ────────────────────────────────────────
     if _gate("chromadb_ledger_bootstrap_enabled"):

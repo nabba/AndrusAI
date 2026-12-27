@@ -288,6 +288,7 @@ def test_an_amount_is_the_same_however_it_is_written(
 @pytest.mark.parametrize("message", [
     "I have no more than €500 to invest",
     "actually not €0.65",
+    "Actually NOT €0.65",
     "no, it is €0.10 cheaper elsewhere",
     "actually it was up €0.02",
     "actually it was between €0.50 and €0.70",
