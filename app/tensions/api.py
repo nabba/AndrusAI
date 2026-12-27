@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -118,7 +119,7 @@ async def delete_tension(tension_id: str):
     from app.tensions.vectorstore import get_store
     store = get_store()
     try:
-        delete_passages("tensions", store._collection, [tension_id])
+        await asyncio.to_thread(delete_passages, "tensions", store._collection, [tension_id])
         _report_async()
         return {"status": "ok", "deleted": tension_id}
     except Exception as e:

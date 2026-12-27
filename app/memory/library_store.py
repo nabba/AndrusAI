@@ -17,6 +17,9 @@ The copies shared four faults, all of which lose text without saying so:
 Rules kept here: opening and searching never delete; a replacement is in place
 before the old copy goes; a deletion is recorded in the source ledger before it
 happens; one change at a time per library.
+
+What the owner deletes goes through ``delete_passages``. Automatic pruning
+(cache, retention) may note its deletions afterwards: it prunes again.
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _LOCKS: dict[str, threading.RLock] = {}
+_TURNS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
 
 COSINE: dict[str, str] = {"hnsw:space": "cosine"}
@@ -114,6 +118,28 @@ def library_lock(kb: str) -> threading.RLock:
     """
     with _LOCKS_GUARD:
         return _LOCKS.setdefault(kb, threading.RLock())
+
+
+def text_turn(library: str) -> threading.Lock:
+    """Let one change of a text and its file at a time into a library.
+
+    Held from the duplicate check until the file is saved, and while a file is
+    read in again. Otherwise the file of one version could end up beside the
+    passages of another.
+
+    Not to be taken on the event loop, which would then wait for itself:
+    routes use ``app.api.kb_dedup.upload_turn``. Taken before ``library_lock``,
+    never after it, and not twice by one caller.
+    """
+    with _LOCKS_GUARD:
+        return _TURNS.setdefault(library, threading.Lock())
+
+
+class NothingToStore(ValueError):
+    """A text with no passage long enough to be stored."""
+
+    def __init__(self) -> None:
+        super().__init__("The text is too short to store.")
 
 
 def write_passages(

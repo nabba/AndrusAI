@@ -69,7 +69,6 @@ async def _process_one_upload(
             "chunks_created": 0,
         }
 
-    dest = texts_dir / safe_name
     text = content.decode("utf-8", errors="replace")
 
     if not text.startswith("---"):
@@ -91,13 +90,9 @@ async def _process_one_upload(
         # timeout" + cascading "Failed to load" cards across all KBs.
         # Philosophy + fiction handlers already use asyncio.to_thread;
         # this fix brings episteme into line.
-        from app.episteme.ingestion import ingest_content
+        from app.episteme.ingestion import remove_text, save_text
         import asyncio as _asyncio
-        chunks = await _asyncio.to_thread(ingest_content, text, safe_name)
-        if not chunks:
-            raise ValueError("The text is too short to store.")
-        # Saved only now: a text that was not stored must not replace the old file.
-        dest.write_text(text, encoding="utf-8")
+        chunks = await _asyncio.to_thread(save_text, text, safe_name)
     except Exception as e:
         logger.error("Ingestion failed for %s: %s", safe_name, e)
         return {"filename": safe_name, "error": str(e)[:200], "chunks_created": 0}
@@ -106,10 +101,7 @@ async def _process_one_upload(
     # under another name goes only now that the new one is stored.
     if dup and dup.existing_filename != safe_name:
         try:
-            await _asyncio.to_thread(
-                _get_episteme_store().remove_by_source, dup.existing_filename,
-            )
-            (texts_dir / dup.existing_filename).unlink(missing_ok=True)
+            await _asyncio.to_thread(remove_text, dup.existing_filename)
         except Exception as e:
             logger.error("Old copy %s not removed: %s", dup.existing_filename, e)
             return {
@@ -230,6 +222,8 @@ async def list_texts():
 
 @episteme_router.post("/reingest")
 async def reingest():
+    import asyncio as _asyncio
     from app.episteme.ingestion import ingest_directory
-    total = ingest_directory()
+    # In a thread: it waits for its turn, which a route may hold meanwhile.
+    total = await _asyncio.to_thread(ingest_directory)
     return {"status": "ok", "total_chunks": total}

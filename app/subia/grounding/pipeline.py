@@ -23,9 +23,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter, Phase2BeliefAdapter
-from .claims import extract_claims
+from .claims import date_phrase, extract_claims, is_dated
 from .correction import CorrectionCapture, DetectedCorrection
 from .evidence import EvidenceCheck, GroundingDecision, decide_for_claim
+from .notation import days_written
 from .rewriter import rewrite_response, RewriterResult
 from .source_registry import SourceRegistry, get_default_registry
 
@@ -100,31 +101,35 @@ class GroundingPipeline:
                         c.topic_hint = _topic_hint_for(topic_text)
                 # Same for date — if draft omits it but user mentioned
                 # a date, propagate.
-                from .claims import _DATE_PHRASE
-                if not any(c.attributed_date for c in claims):
-                    m = _DATE_PHRASE.search(user_message)
-                    if m:
-                        for c in claims:
-                            c.attributed_date = m.group(0)
-            if self.config.only_high_stakes:
-                claims = [c for c in claims if c.is_high_stakes()]
-            if not claims:
-                return GroundingResult(text=draft, skipped=True,
-                                        explanation="no high-stakes claims")
-            verdicts = [
-                decide_for_claim(
+                asked = date_phrase(days_written(user_message))
+                if not any(is_dated(c.attributed_date) for c in claims):
+                    for c in claims:
+                        if is_dated(asked) or not c.attributed_date:
+                            c.attributed_date = asked
+            verdicts = []
+            for c in claims:
+                needs_backing = (
+                    c.is_high_stakes() or not self.config.only_high_stakes)
+                if not (needs_backing or c.attributed_date):
+                    continue
+                verdict = decide_for_claim(
                     c, belief_adapter=self.beliefs,
                     source_registry=self.registry,
                 )
-                for c in claims
-            ]
+                # A figure "in 2022" may be given without backing, but not
+                # against what the user has said it is.
+                if needs_backing or verdict.decision == GroundingDecision.BLOCK:
+                    verdicts.append(verdict)
+            if not verdicts:
+                return GroundingResult(text=draft, skipped=True,
+                                        explanation="no high-stakes claims")
             check = EvidenceCheck(verdicts=verdicts)
             rewritten: RewriterResult = rewrite_response(draft, check)
             transformed = rewritten.text != draft
             if self.config.log_decisions:
                 logger.info(
                     "grounding: decision=%s transformed=%s n_claims=%d explanation=%s",
-                    rewritten.decision, transformed, len(claims),
+                    rewritten.decision, transformed, len(verdicts),
                     rewritten.explanation,
                 )
             return GroundingResult(

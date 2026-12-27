@@ -278,6 +278,7 @@ async def kb_documents():
 @router.post("/remove")
 async def kb_remove(request: Request):
     """Remove a document by source_path."""
+    from app.api.kb_dedup import upload_turn
     from app.knowledge_base.vectorstore import SeveralDocuments
     try:
         body = await request.json()
@@ -285,7 +286,8 @@ async def kb_remove(request: Request):
         if not source_path:
             raise HTTPException(status_code=400, detail="source_path required")
         store = await asyncio.to_thread(_get_kb_store)
-        count = await asyncio.to_thread(store.remove_document, source_path)
+        async with upload_turn("knowledge"):
+            count = await asyncio.to_thread(store.remove_document, source_path)
         try:
             from app.firebase_reporter import report_knowledge_base
             report_knowledge_base()

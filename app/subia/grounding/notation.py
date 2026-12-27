@@ -80,18 +80,34 @@ _DAY_FORMS: tuple[tuple[re.Pattern, Callable[[re.Match], str]], ...] = tuple(
 )
 
 
+def _blank(match: re.Match) -> str:
+    return " " * len(match[0])
+
+
+def _find_days(text: str) -> tuple[list[tuple[int, str, str]], str]:
+    found: list[tuple[int, str, str]] = []
+    rest = AMOUNT.sub(lambda m: _blank(m) if currency_of(m[0]) else m[0], text)
+    for pattern, read in _DAY_FORMS:
+        def note(match: re.Match, read: Callable = read) -> str:
+            found.append((match.start(), text[slice(*match.span())], read(match)))
+            return _blank(match)
+        rest = pattern.sub(note, rest)
+    return sorted(found), rest
+
+
+def days_written(text: str) -> list[tuple[int, str, str]]:
+    """Every day a text names, in reading order: where it stands, how it is
+    written, and which day it is."""
+    return _find_days(text or "")[0]
+
+
 def split_days(text: str) -> tuple[set[str], str]:
     """The days a text names, and the text without them.
 
     A day is "2022-04-14", a longer time "2022-04", "2022-q3" or "2022".
     """
-    found: set[str] = set()
-    rest = AMOUNT.sub(lambda m: " " if currency_of(m[0]) else m[0], text or "")
-    for pattern, read in _DAY_FORMS:
-        def note(match: re.Match, read: Callable = read) -> str:
-            found.add(read(match))
-            return " "
-        rest = pattern.sub(note, rest)
+    written, rest = _find_days(text or "")
+    found = {day for _, _, day in written}
     if any(day[0] not in (VAGUE, ABOUT) for day in found):
         # "4 years ago, on April 14, 2022" names one day, not two.
         found = {day for day in found if day[0] != ABOUT}
@@ -108,37 +124,57 @@ def days_in(text: str) -> set[str]:
 
 # ── Amounts ──────────────────────────────────────────────────────────
 
-_CODES = "EUR|USD|GBP|JPY|CHF|SEK|NOK"
-_SYMBOLS = {"€": "EUR", "$": "USD", "£": "GBP", "¥": "JPY"}
+CODES = "EUR|USD|GBP|JPY|CHF|SEK|NOK"
+_SYMBOLS = {"€": "EUR", "$": "USD", "US$": "USD", "£": "GBP", "¥": "JPY"}
+_SIGN = rf"(?:[€$£¥]|(?:{CODES})\b)"
 _SCALES = {"thousand": 1e3, "k": 1e3, "million": 1e6, "mln": 1e6, "mio": 1e6,
            "mn": 1e6, "m": 1e6, "billion": 1e9, "bn": 1e9, "b": 1e9,
            "trillion": 1e12}
 _SPACE = "[ \u00a0\u202f]"
 
+SCALE = "thousand|million|billion|trillion|mln|mio|mn|bn"
+
 AMOUNT = re.compile(
-    rf"""(?<![\w.,])
-    (?:(?P<before>[€$£¥]|\b(?:{_CODES}))\s*)?
+    rf"""
+    # The end of a day: "in 2022 EUR 787 million", "on April 14 €0.60"
+    (?!(?:19|20)\d\d\s+{_SIGN}\s*\d)
+    (?!\d{{1,2}}\s+{_SIGN}\s*(?!\d{{1,2}}\.\d{{1,2}}\.\d{{4}})
+       \d[\d.,]*(?:[.,]\d|\s*(?:{SCALE})\b))
+    (?:(?P<before>(?:\b(?-i:[A-Z]{{1,3}}))?[€$£¥]|(?<![\w.,])(?:{CODES}))\s*
+       |(?<![\w.,]))
     (?P<number>\d{{1,3}}(?:{_SPACE}\d{{3}})+(?!\d)(?:[.,]\d+)?|\d+(?:[.,]\d+)*)
-    (?:\s*(?P<word>thousand|million|billion|trillion|mln|mio|mn|bn)\b
+    (?:\s*(?P<word>{SCALE})\b
        |(?P<letter>[kmb])\b)?
-    (?:\s*(?P<after>[€$£¥]|(?:{_CODES})\b))?
+    (?:\s*(?P<after>[€$£¥](?!\d)|(?:{CODES})\b))?
     """,
     re.VERBOSE | re.IGNORECASE,
 )
 
 
+def amounts_in(text: str) -> list[re.Match]:
+    """Every amount of money in a text, with its currency."""
+    return [match for match in AMOUNT.finditer(text) if currency_of(match[0])]
+
+
+def whole_amount(text: str, span: tuple[int, int]) -> tuple[int, int]:
+    """Where the amount that a match lies in starts and ends: that of
+    "€787 million", not of "€787"."""
+    return next((match.span() for match in AMOUNT.finditer(text)
+                 if match.start() < span[1] and match.end() > span[0]), span)
+
+
 def amount_at(text: str, span: tuple[int, int]) -> str:
-    """The whole amount that a match lies in: "€787 million", not "€787"."""
-    for match in AMOUNT.finditer(text):
-        if match.start() < span[1] and match.end() > span[0]:
-            return re.sub(r"(?<=[€$£¥])\s+", "", " ".join(match[0].split()))
-    return " ".join(text[slice(*span)].split())
+    """The whole amount that a match lies in."""
+    amount = text[slice(*whole_amount(text, span))]
+    return re.sub(r"(?<=[€$£¥])\s+", "", " ".join(amount.split()))
 
 
 def currency_of(amount: str) -> str:
     """The currency code of an amount, or ""."""
     match = AMOUNT.search(amount)
     sign = (match["before"] or match["after"] or "") if match else ""
+    if sign == "sek":
+        return ""        # seconds
     return _SYMBOLS.get(sign, sign.upper())
 
 

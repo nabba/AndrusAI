@@ -21,7 +21,8 @@ from typing import Optional
 
 from .belief_adapter import BeliefAdapter
 from .claims import Figure
-from .notation import ABOUT, amount_at, days_in, split_days
+from .notation import (
+    ABOUT, CODES, SCALE, amount_at, days_in, days_written, split_days, whole_amount)
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -29,31 +30,36 @@ logger = logging.getLogger(__name__)
 
 # ── Detection patterns (deterministic; LLM disambiguation optional) ─
 
+# Enough to find an amount. `whole_amount` says where it starts and ends.
+_NUMBER = r"\b\d[\d.,]*"
+_MONEY = (rf"(?:[€$£¥]|\b(?:{CODES})\b)\s*\d[\d.,]*"
+          rf"|{_NUMBER}(?:\s*(?:{SCALE}|[kmb])\b)?\s*(?:[€$£¥]|(?:{CODES})\b)")
+
 _CORRECTION_PATTERNS = [
     # Permissive marker-form: "actually <anything> <currency>"
     # Handles "actually it's €0.595", "in fact 0.595 EUR", "no, €0.595"
     re.compile(
         r"\b(?:actually|in\s+fact|no,?|nope|wrong)\b[^.\n]{0,60}?"
-        r"([€$£¥]\s*\d{1,4}(?:[.,]\d+)?|\b\d{1,4}[.,]\d+\s*(?:EUR|USD|GBP)\b)",
+        rf"({_MONEY})",
         re.IGNORECASE,
     ),
     # "I see/think/know that the price is X" — explicit knowledge claim
     re.compile(
         r"\bI\s+(?:see|think|know|believe)\b[^.\n]{0,80}?"
         r"(?:price|value|amount|figure|number|cost)\s+(?:is|was)\s+"
-        r"([€$£¥]?\s*\d{1,4}(?:[.,]\d+)?(?:\s*(?:EUR|USD|GBP))?)",
+        rf"({_MONEY}|{_NUMBER})",
         re.IGNORECASE,
     ),
     # "it's actually 0.595" / "that's really €0.595"
     re.compile(
         r"(?:it'?s|that'?s)\s+(?:actually|really)\s+"
-        r"([€$£¥]\s*\d{1,4}(?:[.,]\d+)?|\d{1,4}[.,]\d+\s*(?:EUR|USD|GBP))",
+        rf"({_MONEY})",
         re.IGNORECASE,
     ),
     # "the correct/actual figure is X"
     re.compile(
         r"\b(?:correct|actual|right|real)\s+(?:price|figure|value|number|amount)\s+"
-        r"(?:is|was)\s+([€$£¥]?\s*\d{1,4}(?:[.,]\d+)?(?:\s*(?:EUR|USD|GBP))?)",
+        rf"(?:is|was)\s+({_MONEY}|{_NUMBER})",
         re.IGNORECASE,
     ),
 ]
@@ -113,9 +119,10 @@ _WHOSE_VALUE = re.compile(r"\s+(?:for|of|at|is|was)\s+([^\W\d_][\w&-]*)")
 
 def _states_the_value(message: str, match: re.Match, prior_response: str) -> bool:
     from .claims import is_exact_value
-    if not is_exact_value(message, match.span(1)):
+    value = whole_amount(message, match.span(1))
+    if not is_exact_value(message, value):
         return False
-    between = _plain_words(message[match.start():match.start(1)])
+    between = _plain_words(message[match.start():value[0]])
     known = _LINKING_WORDS | _name_words(prior_response)
     return all(
         word[0].isupper() or word in known
@@ -148,7 +155,7 @@ def _names_another(message: str, value: re.Match, prior_response: str) -> bool:
     def unknown(word: str) -> bool:
         return not (word.lower() in known or _NOT_A_NAME.fullmatch(word))
 
-    whose = _WHOSE_VALUE.match(message, value.end(1))
+    whose = _WHOSE_VALUE.match(message, whole_amount(message, value.span(1))[1])
     if whose and unknown(whose[1]):
         return True
     for sentence in re.split(r"(?<=[.!?;])\s+|\n+", _plain_words(message)):
@@ -269,9 +276,8 @@ class CorrectionCapture:
 
     @staticmethod
     def _infer_date(text: str) -> str:
-        from .claims import _DATE_PHRASE
-        m = _DATE_PHRASE.search(text or "")
-        return m.group(0) if m else ""
+        from .claims import date_phrase
+        return date_phrase(days_written(text))
 
     @staticmethod
     def _extract_source_hint(user_message: str) -> tuple:

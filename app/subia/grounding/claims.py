@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
 
-from .notation import VAGUE, amount_at, days_in, today
+from .notation import VAGUE, amount_at, amounts_in, days_in, days_written, today
 
 
 class ClaimKind(str, Enum):
@@ -39,44 +39,35 @@ class FactualClaim:
     def is_high_stakes(self) -> bool:
         """High-stakes = numeric + (date OR source) → must be backed."""
         if self.kind in (ClaimKind.NUMERIC_PRICE, ClaimKind.NUMERIC_QUANTITY):
-            return bool(self.attributed_date or self.attributed_source)
+            return bool(self.attributed_source) or is_dated(self.attributed_date)
         return False
 
 
+_FULL_DATE = re.compile(r"\d{4}-(?:\d\d-\d\d|[qh]\d)")
+_WITH_YEAR = re.compile(r"\d{4}|/\d\d$")
+
+
+def is_dated(phrase: str) -> bool:
+    """Whether a phrase gives a day, quarter or half-year with its year.
+
+    "14.04.2022" and "Q3 2024" do, and so does "14/04/2022", though it is not
+    clear which day that is. "In 2022" and "yesterday" do not.
+    """
+    return bool(_WITH_YEAR.search(phrase)) and any(
+        day == VAGUE or _FULL_DATE.fullmatch(day) for day in days_in(phrase))
+
+
+def date_phrase(phrases: Iterable[tuple[int, str, str]]) -> str:
+    """Of the days a text names, the one its figures are about, as written.
+
+    A date comes before "in 2022" or "yesterday". "" when none is clear.
+    """
+    phrases = list(phrases)
+    return next((written for _, written, _ in phrases if is_dated(written)),
+                next((written for _, written, day in phrases if day != VAGUE), ""))
+
+
 # ── Regex patterns (Tier-3 — do not loosen without phase review) ────
-
-# Currency amounts: €0.65, EUR 0.65, $1,234.56, £42, 0.595 EUR, etc.
-_CURRENCY_NUM = re.compile(
-    r"""
-    (?:
-        # Symbol-prefix:  €0.65   $50   £42
-        [€$£¥]\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d+)?
-        |
-        # Code-prefix:    EUR 0.65   USD 1,234.56
-        \b(?:EUR|USD|GBP|JPY|CHF|SEK|NOK)\s+\d{1,3}(?:[.,]\d{3})*(?:[.,]\d+)?\b
-        |
-        # Code-suffix:    0.595 EUR   1,234.56 USD
-        \b\d{1,3}(?:[.,]\d{3})*(?:[.,]\d+)?\s+(?:EUR|USD|GBP|JPY|CHF|SEK|NOK)\b
-    )
-    """,
-    re.VERBOSE,
-)
-
-# Date attribution near a fact: "on April 14, 2022", "in Q3 2024", "as of 2024-12-31"
-_DATE_PHRASE = re.compile(
-    r"""
-    \b(?:
-        on\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,)?\s+\d{4}
-        |
-        in\s+(?:Q[1-4]|H[12])\s+\d{4}
-        |
-        as\s+of\s+\d{4}-\d{2}-\d{2}
-        |
-        \d{4}-\d{2}-\d{2}
-    )\b
-    """,
-    re.VERBOSE | re.IGNORECASE,
-)
 
 # Source attribution: "(Source: X)", "(source: X)", "according to X", "per X data"
 _SOURCE_PHRASE = re.compile(
@@ -274,12 +265,12 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
     several, each sentence has to say it for its own amount: otherwise one
     company's figure would be taken for another's.
     """
-    amounts = list(_CURRENCY_NUM.finditer(text))
+    amounts = amounts_in(text)
     sentences = [_sentence_at(text, amount.start()) for amount in amounts]
     figures = []
     for amount, sentence in zip(amounts, sentences):
         clear = is_exact_value(text, amount.span()) and (len(amounts) == 1 or (
-            len(_CURRENCY_NUM.findall(sentence)) == 1
+            len(amounts_in(sentence)) == 1
             and topics_in(sentence) and subjects_in(sentence)
             and (days_in(sentence) or not days_in(text))))
         figures.append((
@@ -306,18 +297,19 @@ def extract_claims(draft: str, question: str = "") -> list:
     if not draft:
         return []
     out: list[FactualClaim] = []
+    days = days_written(draft)
 
     # Currency / numeric matches anchor the claim
     for m, figure in figures_of(draft, question):
         window = _nearby_window(draft, m.span(), radius=120)
-        date_match = _DATE_PHRASE.search(window)
         src_match = _SOURCE_PHRASE.search(window)
         attributed_source = ""
         if src_match:
             attributed_source = next(
                 (g for g in src_match.groups() if g), ""
             ).strip()
-        attributed_date = date_match.group(0) if date_match else ""
+        attributed_date = date_phrase(
+            day for day in days if m.start() - 120 <= day[0] <= m.end() + 120)
         out.append(FactualClaim(
             text=m.group(0),
             kind=ClaimKind.NUMERIC_PRICE,

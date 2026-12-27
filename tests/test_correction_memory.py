@@ -16,7 +16,7 @@ import pytest
 import app.control_plane.db as db
 from app.subia.belief.store import BeliefStore
 from app.subia.grounding.belief_adapter import Phase2BeliefAdapter
-from app.subia.grounding.notation import same_amount
+from app.subia.grounding.notation import amounts_in, same_amount
 from app.subia.grounding.pipeline import GroundingPipeline, GroundingPipelineConfig
 from app.subia.grounding.rewriter import GroundingDecision
 from app.subia.grounding.source_registry import SourceRegistry
@@ -327,3 +327,77 @@ def test_a_target_a_change_or_an_estimate_is_not_the_price(beliefs, pipeline, ot
     _teach(pipeline, SAID, CORRECTION)
 
     assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("status", ["SUPERSEDED", "RETRACTED"])
+@pytest.mark.parametrize("change", [0.4, -0.4])
+def test_a_replaced_belief_does_not_become_true_again(beliefs, status, change):
+    beliefs.execute(
+        "INSERT INTO beliefs (belief_id, content, confidence, evidence_sources, "
+        "belief_status) VALUES ('b1', 'old', 0.5, '[]', ?)", (status,))
+
+    assert BeliefStore().update_confidence("b1", change, "outcome", "it went well") is None
+
+    assert tuple(beliefs.execute(
+        "SELECT belief_status, confidence FROM beliefs").fetchone()) == (status, 0.5)
+
+
+def test_a_suspended_belief_may_recover(beliefs):
+    beliefs.execute(
+        "INSERT INTO beliefs (belief_id, content, confidence, evidence_sources, "
+        "belief_status) VALUES ('b1', 'old', 0.1, '[]', 'SUSPENDED')")
+
+    assert BeliefStore().update_confidence("b1", 0.9, "outcome", "it went well")
+
+    assert beliefs.execute("SELECT belief_status FROM beliefs").fetchone()[0] == "ACTIVE"
+
+
+@pytest.mark.parametrize("day", [
+    "14 April 2022", "14.04.2022", "14th of April 2022", "Apr 14, 2022", "14/04/2022"])
+def test_a_figure_with_a_date_needs_backing_however_it_is_written(beliefs, pipeline, day):
+    for text, question in (
+        (f"Tallink share price was €0.65 on {day}.", ""),
+        ("Tallink share price was €0.65.", f"What was the Tallink share price on {day}?"),
+    ):
+        result = pipeline().check_egress(text, user_message=question)
+        assert result.decision == GroundingDecision.ESCALATE and result.transformed
+
+
+@pytest.mark.parametrize("amount", [
+    "787 million EUR", "EUR 787 million", "€787m", "787,000,000 EUR", "787 000 000 €"])
+def test_an_amount_needs_backing_however_it_is_written(beliefs, pipeline, amount):
+    said = f"Tallink revenue was {amount} in Q3 2024."
+    assert pipeline().check_egress(said).decision == GroundingDecision.ESCALATE
+
+    _teach(pipeline, said, "actually it's 800 million EUR")
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+    assert pipeline().check_egress(
+        "Tallink revenue was €800 million in Q3 2024.").decision == GroundingDecision.ALLOW
+
+
+@pytest.mark.parametrize("text, amounts", [
+    ("In 2022 €0.60 was paid", ["€0.60"]),
+    ("In 2022 EUR 787 million was paid", ["EUR 787 million"]),
+    ("On April 14 EUR 0.60 was paid", ["EUR 0.60"]),
+    ("0.595 EUR 14.04.2022", ["0.595 EUR"]),
+    ("the price is€0.60", ["€0.60"]),
+    ("US$5 and HK$6", ["US$5", "HK$6"]),
+    ("it took 5 sek", []),
+])
+def test_an_amount_is_not_mixed_up_with_what_stands_beside_it(text, amounts):
+    assert [match[0] for match in amounts_in(text)] == amounts
+
+
+@pytest.mark.parametrize("when", ["in 2022", "in April 2022", "yesterday"])
+def test_without_a_date_only_a_corrected_figure_is_stopped(beliefs, pipeline, when):
+    said = f"Tallink revenue was €700 million {when}."
+    assert pipeline().check_egress(said).skipped
+
+    _teach(pipeline, said, "actually it's €787 million")
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+    assert pipeline().check_egress(said.replace("700", "787")).text == (
+        said.replace("700", "787"))
+    other = f"Nordea revenue was €700 million {when}."
+    assert pipeline().check_egress(other).skipped

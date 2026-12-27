@@ -144,7 +144,9 @@ def start_kb_queue_poller() -> None:
                                 else:
                                     from app.knowledge_base.vectorstore import KnowledgeStore
                                     ks = KnowledgeStore()
-                                removed = ks.remove_document(source_path)
+                                from app.memory.library_store import text_turn
+                                with text_turn("knowledge"):
+                                    removed = ks.remove_document(source_path)
                                 snap.reference.update({
                                     "status": "done",
                                     "removed": removed,
@@ -183,7 +185,9 @@ def start_kb_queue_poller() -> None:
                             else:
                                 from app.knowledge_base.vectorstore import KnowledgeStore
                                 ks = KnowledgeStore()
-                            result = ks.add_document(tmp_path, category=category)
+                            from app.memory.library_store import text_turn
+                            with text_turn("knowledge"):
+                                result = ks.add_document(tmp_path, category=category)
 
                             # Store original filename mapping in Firestore for dashboard
                             snap.reference.update({
@@ -258,15 +262,10 @@ def start_phil_queue_poller() -> None:
                             # Delete a text and its chunks
                             fname = data.get("filename", "")
                             if fname:
-                                from app.philosophy.vectorstore import get_store
-                                store = get_store()
-                                removed = store.remove_by_source(fname)
-                                # Remove file from disk
-                                from pathlib import Path
-                                from app.philosophy import config as phil_config
-                                fpath = Path(phil_config.TEXTS_DIR) / fname
-                                if fpath.exists():
-                                    fpath.unlink()
+                                from app.memory.library_store import text_turn
+                                from app.philosophy.ingestion import remove_text
+                                with text_turn("philosophy"):
+                                    removed = remove_text(fname)
                                 snap.reference.update({
                                     "status": "done",
                                     "chunks_removed": removed,
@@ -321,24 +320,17 @@ def start_phil_queue_poller() -> None:
                                 fm_lines.append("---\n")
                                 content = "\n".join(fm_lines) + content
 
-                            # Save to texts directory
-                            from pathlib import Path
-                            from app.philosophy import config as phil_config
-                            texts_dir = Path(phil_config.TEXTS_DIR)
-                            texts_dir.mkdir(parents=True, exist_ok=True)
-                            dest = texts_dir / safe_name
-                            dest.write_text(content, encoding="utf-8")
-
-                            # Ingest
-                            from app.philosophy.ingestion import ingest_text
-                            chunks_added = ingest_text(
-                                text=content,
-                                filename=safe_name,
-                                author=author or "Unknown",
-                                tradition=tradition or "Unknown",
-                                era=era or "Unknown",
-                                title=title or fname,
-                            )
+                            from app.memory.library_store import text_turn
+                            from app.philosophy.ingestion import save_text
+                            with text_turn("philosophy"):
+                                chunks_added = save_text(
+                                    content,
+                                    safe_name,
+                                    author=author or "Unknown",
+                                    tradition=tradition or "Unknown",
+                                    era=era or "Unknown",
+                                    title=title or fname,
+                                )
 
                             snap.reference.update({
                                 "status": "done",
@@ -403,47 +395,10 @@ def start_fiction_queue_poller() -> None:
                         if action == "delete":
                             fname = data.get("filename", "")
                             if fname:
-                                from app.fiction_inspiration import _get_collection as _fc
-                                coll = _fc()
-                                # Find and delete chunks by filename
-                                results = coll.get(
-                                    where={"source_file": fname},
-                                    include=["metadatas"],
-                                )
-                                if results["ids"]:
-                                    coll.delete(ids=results["ids"])
-                                    removed = len(results["ids"])
-                                    # PROGRAM §56 iter-2 hook — mirror
-                                    # delete into the source ledger so
-                                    # replay rebuilds won't resurrect
-                                    # fiction chunks. Fiction's collection
-                                    # is opened via chromadb_manager.
-                                    # get_client() which routes to the
-                                    # ``memory`` KB (PERSIST_DIR =
-                                    # /app/workspace/memory), not
-                                    # ``knowledge``.
-                                    try:
-                                        from app.memory.source_ledger import (
-                                            hook_collection_delete,
-                                        )
-                                        col_name = getattr(coll, "name", "fiction")
-                                        hook_collection_delete(
-                                            "memory", col_name, list(results["ids"]),
-                                        )
-                                    except Exception:
-                                        logger.debug(
-                                            "firebase.listeners: fiction "
-                                            "delete ledger hook failed",
-                                            exc_info=True,
-                                        )
-                                else:
-                                    removed = 0
-                                # Remove file from disk
-                                from pathlib import Path
-                                from app.fiction_inspiration import FICTION_LIBRARY_DIR
-                                fpath = FICTION_LIBRARY_DIR / fname
-                                if fpath.exists():
-                                    fpath.unlink()
+                                from app.api.fiction import remove_book
+                                from app.memory.library_store import text_turn
+                                with text_turn("fiction"):
+                                    removed = remove_book(fname)
                                 snap.reference.update({
                                     "status": "done",
                                     "chunks_removed": removed,
@@ -527,27 +482,17 @@ def start_fiction_queue_poller() -> None:
                                 fm.append("---\n")
                                 content = "\n".join(fm) + content
 
-                            # Save to fiction library directory
-                            from pathlib import Path
-                            from app.fiction_inspiration import FICTION_LIBRARY_DIR
-                            FICTION_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
-                            dest = FICTION_LIBRARY_DIR / safe_name
-                            dest.write_text(content, encoding="utf-8")
-
-                            # Ingest into ChromaDB
-                            from app.fiction_inspiration import ingest_book
-                            result = ingest_book(dest)
-                            # ingest_book does not write to the ledger.
-                            from app.fiction_inspiration import _get_collection
-                            from app.memory.library_store import note_stored
-                            note_stored("memory", _get_collection(), {"source_file": safe_name})
+                            from app.api.fiction import save_book
+                            from app.memory.library_store import text_turn
+                            with text_turn("fiction"):
+                                chunks_added = save_book(content, safe_name)
 
                             snap.reference.update({
                                 "status": "done",
-                                "chunks_created": result.get("ingested", 0),
+                                "chunks_created": chunks_added,
                                 "processed_at": _now_iso(),
                             })
-                            logger.info(f"firebase.listeners: fiction ingested '{safe_name}' -> {result.get('ingested', 0)} chunks")
+                            logger.info(f"firebase.listeners: fiction ingested '{safe_name}' -> {chunks_added} chunks")
 
                     except Exception as e:
                         snap.reference.update({
@@ -641,9 +586,10 @@ def _process_episteme(action: str, data: dict) -> dict:
         fname = data.get("filename", "")
         if not fname:
             raise ValueError("No filename")
-        from app.episteme.vectorstore import get_store
-        removed = get_store().remove_by_source(fname)
-        return {"chunks_removed": removed}
+        from app.episteme.ingestion import remove_text
+        from app.memory.library_store import text_turn
+        with text_turn("episteme"):
+            return {"chunks_removed": remove_text(fname)}
     else:
         content = data.get("content", "")
         if not content:
@@ -654,15 +600,10 @@ def _process_episteme(action: str, data: dict) -> dict:
         if not safe_name.endswith((".md", ".txt")):
             safe_name += ".md"
 
-        from pathlib import Path
-        from app.episteme import config as epi_config
-        texts_dir = Path(epi_config.TEXTS_DIR)
-        texts_dir.mkdir(parents=True, exist_ok=True)
-        dest = texts_dir / safe_name
-        dest.write_text(content, encoding="utf-8")
-
-        from app.episteme.ingestion import ingest_file
-        chunks = ingest_file(dest)
+        from app.episteme.ingestion import save_text
+        from app.memory.library_store import text_turn
+        with text_turn("episteme"):
+            chunks = save_text(content, safe_name)
         return {"chunks_created": chunks, "filename": safe_name}
 
 
@@ -673,14 +614,8 @@ def _process_experiential(action: str, data: dict) -> dict:
         if not entry_id:
             raise ValueError("No entry_id")
         from app.experiential.vectorstore import get_store
-        store = get_store()
-        store._collection.delete(ids=[entry_id])
-        # PROGRAM §56 iter-2 — ledger tombstone
-        try:
-            from app.memory.source_ledger import hook_collection_delete
-            hook_collection_delete("experiential", store.collection_name, [entry_id])
-        except Exception:
-            pass
+        from app.memory.library_store import delete_passages
+        delete_passages("experiential", get_store()._collection, [entry_id])
         return {"deleted": entry_id}
     else:
         text = data.get("content", data.get("text", ""))
@@ -705,14 +640,8 @@ def _process_aesthetics(action: str, data: dict) -> dict:
         if not pattern_id:
             raise ValueError("No pattern_id")
         from app.aesthetics.vectorstore import get_store
-        store = get_store()
-        store._collection.delete(ids=[pattern_id])
-        # PROGRAM §56 iter-2 — ledger tombstone
-        try:
-            from app.memory.source_ledger import hook_collection_delete
-            hook_collection_delete("aesthetics", store.collection_name, [pattern_id])
-        except Exception:
-            pass
+        from app.memory.library_store import delete_passages
+        delete_passages("aesthetics", get_store()._collection, [pattern_id])
         return {"deleted": pattern_id}
     else:
         text = data.get("content", data.get("text", ""))
@@ -742,14 +671,8 @@ def _process_tensions(action: str, data: dict) -> dict:
         if not tension_id:
             raise ValueError("No tension_id")
         from app.tensions.vectorstore import get_store
-        store = get_store()
-        store._collection.delete(ids=[tension_id])
-        # PROGRAM §56 iter-2 — ledger tombstone
-        try:
-            from app.memory.source_ledger import hook_collection_delete
-            hook_collection_delete("tensions", store.collection_name, [tension_id])
-        except Exception:
-            pass
+        from app.memory.library_store import delete_passages
+        delete_passages("tensions", get_store()._collection, [tension_id])
         return {"deleted": tension_id}
     else:
         pole_a = data.get("pole_a", "")

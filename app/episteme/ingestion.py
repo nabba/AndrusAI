@@ -215,6 +215,33 @@ def ingest_text(
     return store.replace_source(filename, chunks=chunks, metadatas=metadatas)
 
 
+def save_text(text: str, filename: str) -> int:
+    """Store a text's passages and then its file. Call it in ``text_turn``.
+
+    Raises ``NothingToStore`` if there is no passage to store.
+    """
+    from app.memory.library_store import NothingToStore
+
+    added = ingest_content(text, filename)
+    if not added:
+        raise NothingToStore
+    # Saved only now: a text that was not stored must not replace the old file.
+    folder = Path(config.TEXTS_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / filename).write_text(text, encoding="utf-8")
+    return added
+
+
+def remove_text(filename: str) -> int:
+    """Remove a text's passages and then its file. Call it in ``text_turn``.
+
+    A file left behind would bring the text back when the folder is read again.
+    """
+    removed = get_store().remove_by_source(filename)
+    (Path(config.TEXTS_DIR) / Path(filename).name).unlink(missing_ok=True)
+    return removed
+
+
 def ingest_directory(
     directory: Path | None = None,
     store: EpistemeStore | None = None,
@@ -227,10 +254,14 @@ def ingest_directory(
 
     directory.mkdir(parents=True, exist_ok=True)
 
+    from app.memory.library_store import text_turn
+
     total = 0
     for filepath in sorted(directory.glob("*.md")):
         try:
-            total += ingest_file(filepath, store)
+            with text_turn("episteme"):
+                if filepath.exists():  # not deleted while this one waited
+                    total += ingest_file(filepath, store)
         except Exception as e:
             logger.error("Failed to ingest %s: %s", filepath.name, e)
 

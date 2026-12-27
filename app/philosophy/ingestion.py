@@ -253,6 +253,30 @@ def ingest_text(
     _detect_dialectics(chunks, metadatas, base_meta)
     return added
 
+def save_text(text: str, filename: str, **labels: str) -> int:
+    """Store a text's passages and then its file. Call it in ``text_turn``.
+
+    Raises ``NothingToStore`` if there is no passage to store.
+    """
+    from app.memory.library_store import NothingToStore
+
+    added = ingest_text(text=text, filename=filename, **labels)
+    if not added:
+        raise NothingToStore
+    # Saved only now: a text that was not stored must not replace the old file.
+    folder = Path(config.TEXTS_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / filename).write_text(text, encoding="utf-8")
+    return added
+
+
+def remove_text(filename: str) -> int:
+    """Remove a text's passages and then its file. Call it in ``text_turn``."""
+    removed = get_store().remove_by_source(filename)
+    (Path(config.TEXTS_DIR) / Path(filename).name).unlink(missing_ok=True)
+    return removed
+
+
 def ingest_directory(
     texts_dir: Path | None = None,
     store: PhilosophyStore | None = None,
@@ -277,10 +301,14 @@ def ingest_directory(
     total_chunks = 0
     errors = []
 
+    from app.memory.library_store import text_turn
+
     for filepath in md_files:
         try:
-            added = ingest_file(filepath, store)
-            total_chunks += added
+            with text_turn("philosophy"):
+                if not filepath.exists():  # deleted while this one waited
+                    continue
+                total_chunks += ingest_file(filepath, store)
         except Exception as e:
             msg = f"Failed to ingest {filepath.name}: {e}"
             logger.error(msg)

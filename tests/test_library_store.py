@@ -684,3 +684,241 @@ def test_a_text_without_labels_reaches_the_copy_for_a_new_model(workspace, monke
     copy = workspace.manager.get_kb_client("memory").get_collection(
         dual_write.shadow_collection_name("team_shared", "p1"))
     assert copy.get(ids=["1"])["documents"] == ["a text"]
+
+
+# ── Uploads from the queue, and changes at the same time ─────────────
+
+
+@pytest.fixture
+def queue(workspace, upload, monkeypatch) -> Callable[..., dict]:
+    """Lets the queue reader of a library handle one entry; returns the answer."""
+    from app.firebase import listeners
+
+    def handle(library: str, topic: str = "", **data: Any) -> dict:
+        data.setdefault("filename", "guide.md")
+        if topic:
+            data["content"] = f"The {topic} text says something about {topic}. " * 40
+        if library == "episteme":
+            return listeners._process_episteme(data.get("action", "upload"), data)
+
+        answer: dict = {}
+        entry = SimpleNamespace(
+            id="1", to_dict=lambda: data, reference=SimpleNamespace(update=answer.update))
+        found = SimpleNamespace(get=lambda: [entry])
+        found.where = found.limit = found.collection = lambda *_: found
+        rounds = iter([False])      # one round, then stop
+        name = {"philosophy": "phil", "fiction": "fiction"}[library]
+        monkeypatch.setattr(listeners, "_get_db", lambda: found)
+        monkeypatch.setattr(listeners, f"_{name}_poll_stop",
+                            SimpleNamespace(wait=lambda _seconds: next(rounds, True)))
+        monkeypatch.setattr(listeners, "threading", SimpleNamespace(
+            Thread=lambda target, **_: SimpleNamespace(start=target)))
+        getattr(listeners, f"start_{name}_queue_poller")()
+        if answer["status"] != "done":
+            raise RuntimeError(answer["error"])
+        return answer
+
+    return handle
+
+
+UPLOADED = ["episteme", "philosophy", "fiction"]
+
+
+@pytest.mark.parametrize("library", UPLOADED)
+def test_a_queued_upload_that_is_not_stored_touches_no_file(workspace, queue, library):
+    file = workspace.root / f"{library}_texts" / "guide.md"
+    assert queue(library, "apples")["chunks_created"] >= 1
+    saved = file.read_text()
+    assert "apples" in saved
+
+    workspace.break_embedding()
+    with pytest.raises(RuntimeError, match="embedding model is down"):
+        queue(library, "pears")
+
+    assert file.read_text() == saved
+
+
+@pytest.mark.parametrize("library", UPLOADED)
+def test_a_queued_text_waits_for_the_upload_before_it(workspace, upload, queue, library):
+    """Otherwise the file of one could stand beside the passages of the other."""
+    from app.memory.library_store import text_turn
+
+    file = workspace.root / f"{library}_texts" / "guide.md"
+    reader = threading.Thread(target=queue, args=(library, "pears"))
+    with text_turn(library):
+        reader.start()
+        reader.join(timeout=0.3)
+        assert reader.is_alive() and not file.exists()
+    reader.join(timeout=10)
+    assert "pears" in file.read_text()
+
+
+def test_an_upload_waits_for_the_queue_and_can_be_cancelled(workspace, upload):
+    from app.memory.library_store import text_turn
+
+    async def give_up() -> None:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(upload("philosophy", "apples"), timeout=0.3)
+
+    turn = text_turn("philosophy")
+    with turn:
+        asyncio.run(give_up())
+    # The cancelled upload has not taken the turn after all.
+    assert turn.acquire(timeout=1)
+    turn.release()
+    assert not (workspace.root / "philosophy_texts" / "guide.md").exists()
+
+
+@pytest.mark.parametrize("library", UPLOADED)
+def test_a_text_deleted_through_the_queue_does_not_come_back(workspace, queue, library):
+    from app.api.fiction import FICTION_LIBRARY_DIR
+
+    queue(library, "apples")
+    copy = FICTION_LIBRARY_DIR / "guide.md"     # where the queue used to put books
+    copy.write_text("apples")
+
+    assert queue(library, action="delete")["chunks_removed"] >= 1
+
+    assert not (workspace.root / f"{library}_texts" / "guide.md").exists()
+    assert library != "fiction" or not copy.exists()
+    kb, name = ("memory", "fiction_inspiration") if library == "fiction" else (
+        library, _open(library, workspace.root)._collection.name)
+    assert _replayed(kb, name) == set()
+
+
+@pytest.mark.parametrize("library", ["episteme", "philosophy"])
+def test_reading_a_folder_again_skips_a_text_deleted_meanwhile(
+        workspace, queue, library, monkeypatch, caplog):
+    ingestion = importlib.import_module(f"app.{library}.ingestion")
+    folder = workspace.root / f"{library}_texts"
+    queue(library, "apples", filename="a.md")
+    queue(library, "pears", filename="b.md")
+    store = ingestion.get_store()
+    replace = store.replace_source
+
+    def replace_and_delete_the_other(name: str, **passages: Any) -> int:
+        other = folder / ({"a.md", "b.md"} - {name}).pop()
+        if other.exists():
+            other.unlink()
+            store.remove_by_source(other.name)
+        return replace(name, **passages)
+
+    monkeypatch.setattr(store, "replace_source", replace_and_delete_the_other)
+    ingestion.ingest_directory(folder, store)
+
+    assert "Failed" not in caplog.text
+    left = [file.name for file in folder.iterdir()]
+    assert len(left) == 1
+    assert {labels["source_file"] for labels in
+            store._collection.get()["metadatas"]} == set(left)
+
+
+@pytest.mark.parametrize("library, add", [
+    ("experiential", lambda s: s.add_entry("kept", {"entry_type": "x"}, "one")),
+    ("aesthetics", lambda s: s.add_pattern("kept", {"pattern_type": "x"}, "one")),
+    ("tensions", lambda s: s.add_tension("kept", {"tension_type": "x"}, "one")),
+])
+def test_an_entry_is_only_deleted_if_the_ledger_can_note_it(
+        workspace, monkeypatch, library, add):
+    fastapi = pytest.importorskip("fastapi")
+    from app.firebase import listeners
+    from app.memory import source_ledger
+
+    store = _open(library, workspace.root)
+    add(store)
+    monkeypatch.setattr(
+        importlib.import_module(f"app.{library}.vectorstore"), "get_store", lambda: store)
+    delete = getattr(listeners, f"_process_{library}")
+    field = {"experiential": "entry_id", "aesthetics": "pattern_id",
+             "tensions": "tension_id"}[library]
+    api = importlib.import_module(f"app.{library}.api")
+    route = next(route.endpoint for route in getattr(api, f"{library}_router").routes
+                 if "DELETE" in route.methods)
+
+    with monkeypatch.context() as full:
+        full.setattr(source_ledger, "_safe_append", _disk_full)
+        with pytest.raises(RuntimeError, match="nothing was deleted"):
+            delete("delete", {field: "one"})
+        with pytest.raises(fastapi.HTTPException):
+            asyncio.run(route("one"))
+        assert _texts(store) == {"kept"}
+
+    delete("delete", {field: "one"})
+    assert _texts(store) == set()
+    assert _replayed(library, store._collection.name) == set()
+
+
+# ── A rebuild while the library is in use ────────────────────────────
+
+
+def _replay_while(workspace: SimpleNamespace, monkeypatch: Any, change: Callable) -> Any:
+    """Replays philosophy, and makes a change after its ledger was read."""
+    from app.memory.source_ledger import replay_kb
+
+    def embed_after_the_change(text: str) -> list[float]:
+        monkeypatch.setattr(workspace.manager, "embed", _fake_embed)
+        change()
+        return _fake_embed(text)
+
+    monkeypatch.setattr(workspace.manager, "embed", embed_after_the_change)
+    return replay_kb("philosophy")
+
+
+def test_a_rebuild_does_not_bring_back_what_is_deleted_meanwhile(workspace, monkeypatch):
+    store = _open("philosophy", workspace.root)
+    for name in ("a.md", "b.md"):
+        store.replace_source(name, [f"text of {name}"], [{"source_file": name}])
+
+    result = _replay_while(workspace, monkeypatch, lambda: store.remove_by_source("a.md"))
+
+    assert _texts(store) == {"text of b.md"}
+    assert result.ok and result.rows_upserted == 1
+
+
+def test_a_rebuild_does_not_undo_a_change_made_meanwhile(workspace, monkeypatch):
+    from app.memory.library_store import write_passages
+
+    store = _open("philosophy", workspace.root)
+
+    def write(text: str) -> None:
+        write_passages("philosophy", store._collection, ["p1"], [text], [{"k": "v"}])
+
+    write("old")
+    _replay_while(workspace, monkeypatch, lambda: write("new"))
+
+    assert _texts(store) == {"new"}
+
+
+def test_a_rebuild_starts_again_when_the_ledger_is_compacted(workspace, monkeypatch):
+    from app.memory.source_ledger import compact_ledger
+
+    store = _open("philosophy", workspace.root)
+    for name in ("a.md", "b.md"):
+        store.replace_source(name, [f"text of {name}"], [{"source_file": name}])
+
+    def delete_and_compact() -> None:
+        store.remove_by_source("a.md")
+        assert compact_ledger("philosophy", force=True).ok
+
+    result = _replay_while(workspace, monkeypatch, delete_and_compact)
+
+    assert _texts(store) == {"text of b.md"}
+    assert result.ok and result.rows_upserted == 1
+
+
+def test_filling_the_ledger_waits_for_a_deletion(workspace):
+    """A passage read before it is deleted would be noted as a new one."""
+    from app.memory.library_store import library_lock
+    from app.memory.source_ledger import bootstrap_kb
+
+    store = _open("philosophy", workspace.root)
+    store._collection.add(ids=["p1"], documents=["not in the ledger"],
+                          embeddings=[_fake_embed("x")], metadatas=[{"k": "v"}])
+    filling = threading.Thread(target=bootstrap_kb, args=("philosophy",))
+    with library_lock("philosophy"):
+        filling.start()
+        filling.join(timeout=0.3)
+        assert filling.is_alive()
+        store._collection.delete(ids=["p1"])
+    filling.join(timeout=10)
+    assert _replayed("philosophy", store._collection.name) == set()

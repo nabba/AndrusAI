@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -114,7 +115,7 @@ async def delete_pattern(pattern_id: str):
     from app.memory.library_store import delete_passages
     store = get_store()
     try:
-        delete_passages("aesthetics", store._collection, [pattern_id])
+        await asyncio.to_thread(delete_passages, "aesthetics", store._collection, [pattern_id])
         _report_async()
         return {"status": "ok", "deleted": pattern_id}
     except Exception as e:

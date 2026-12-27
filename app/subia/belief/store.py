@@ -337,7 +337,8 @@ class BeliefStore:
         """Adjust belief confidence. Asymmetric: decay faster than growth.
 
         A correction from the user is not lowered: time passing or a failed
-        task says nothing against it.
+        task says nothing against it. A belief that was replaced or withdrawn
+        is not changed: it would count as true again.
         """
         try:
             from app.control_plane.db import execute
@@ -370,14 +371,17 @@ class BeliefStore:
                 action = "BELIEF_SUSPENDED"
                 new_status = "SUSPENDED"
 
-            execute(
+            updated = execute(
                 """
                 UPDATE beliefs
                 SET confidence = %s, last_updated = NOW(), belief_status = %s
-                WHERE belief_id = %s
+                WHERE belief_id = %s AND belief_status IN ('ACTIVE', 'SUSPENDED')
+                RETURNING belief_id
                 """,
-                (new_conf, new_status, belief_id),
+                (new_conf, new_status, belief_id), fetch=True,
             )
+            if not updated:
+                return None
 
             # Mirror confidence + status changes to Neo4j (best-effort).
             try:

@@ -35,6 +35,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -89,16 +91,24 @@ class DuplicateMatch:
 
 # ── One upload at a time ──────────────────────────────────────────────────
 
-_TURNS: dict[str, asyncio.Lock] = {}
+@asynccontextmanager
+async def upload_turn(library: str) -> AsyncIterator[None]:
+    """``library_store.text_turn`` for routes: waits without blocking others.
 
-
-def upload_turn(library: str) -> asyncio.Lock:
-    """Let one upload at a time into a library.
-
-    From the duplicate check until the file is saved. Two uploads under one
-    name could otherwise leave the file of one and the passages of the other.
+    The queue pollers and re-reading a folder run in threads and take the same
+    turn.
     """
-    return _TURNS.setdefault(library, asyncio.Lock())
+    from app.memory.library_store import text_turn
+
+    turn = text_turn(library)
+    # Asked for again and again, not waited for in a thread: that thread would
+    # still take the turn after its request was cancelled, and never return it.
+    while not turn.acquire(blocking=False):
+        await asyncio.sleep(0.05)
+    try:
+        yield
+    finally:
+        turn.release()
 
 
 # ── Duplicate lookup ──────────────────────────────────────────────────────

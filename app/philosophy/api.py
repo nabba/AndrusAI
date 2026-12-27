@@ -35,19 +35,15 @@ def _texts_dir() -> Path:
 
 async def _store_text(text: str, safe_name: str, **labels: str) -> int:
     """Store a text's passages and then its file. Call it in ``upload_turn``."""
-    from app.philosophy.ingestion import ingest_text
+    from app.memory.library_store import NothingToStore
+    from app.philosophy.ingestion import save_text
     try:
-        chunks_added = await asyncio.to_thread(
-            ingest_text, text=text, filename=safe_name, **labels,
-        )
+        return await asyncio.to_thread(save_text, text, safe_name, **labels)
+    except NothingToStore as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
         logger.error(f"Philosophy ingestion failed: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
-    if not chunks_added:
-        raise HTTPException(status_code=422, detail="The text is too short to store.")
-    # Saved only now: a text that was not stored must not replace the old file.
-    (_texts_dir() / safe_name).write_text(text, encoding="utf-8")
-    return chunks_added
 
 
 @philosophy_router.post("/upload")
@@ -134,10 +130,8 @@ async def upload_philosophy_text(
         # Ingesting replaced the passages of a text with the same name. A copy of
         # this text under another name goes only now that the new one is stored.
         if dup and dup.existing_filename != safe_name:
-            await asyncio.to_thread(
-                get_store().remove_by_source, dup.existing_filename,
-            )
-            (texts_dir_path / dup.existing_filename).unlink(missing_ok=True)
+            from app.philosophy.ingestion import remove_text
+            await asyncio.to_thread(remove_text, dup.existing_filename)
 
     # Report stats to Firebase
     try:
@@ -258,20 +252,16 @@ async def list_philosophy_texts():
 async def delete_philosophy_text(filename: str):
     """Remove a philosophy text and its chunks from the collection."""
     safe_name = re.sub(r"[^\w\-.]", "_", filename)
-    filepath = _texts_dir() / safe_name
 
-    # Remove from ChromaDB
+    from app.api.kb_dedup import upload_turn
+    from app.philosophy.ingestion import remove_text
     try:
-        store = await asyncio.to_thread(_get_store)
-        removed = await asyncio.to_thread(store.remove_by_source, safe_name)
+        async with upload_turn("philosophy"):
+            removed = await asyncio.to_thread(remove_text, safe_name)
     except Exception as exc:
         logger.exception("Philosophy chunk removal failed")
         logger.error(f"API error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
-
-    # Remove file
-    if filepath.exists():
-        filepath.unlink()
 
     try:
         _report_stats_async()
