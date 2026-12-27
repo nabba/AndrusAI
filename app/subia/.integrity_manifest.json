@@ -185,8 +185,8 @@
       "size": 11210
     },
     "app/subia/hooks.py": {
-      "sha256": "427bf9daeeb10967df2bfd4a5427d91c622fa76ced7022b9479032408f7a28da",
-      "size": 15992
+      "sha256": "a01f7d5a1bed85f2baebac99788528b83a3674ddb4a860ad33259d9903dde56e",
+      "size": 16045
     },
     "app/subia/idle/__init__.py": {
       "sha256": "bceb011c7dbff24ff8524eb1039bef151f6fc8b8048e3e25b38b73dd9df36239",

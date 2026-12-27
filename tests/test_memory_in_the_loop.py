@@ -5,11 +5,12 @@ significant enough to remember, and nothing remembered was ever used.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -45,10 +46,12 @@ def manager(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 @pytest.fixture
 def in_project(monkeypatch) -> Callable[[str | None], None]:
-    """Make a project the active one. None: the control plane does not answer."""
+    """Make a project the active one. None: the control plane does not know."""
     def switch(project: str | None) -> None:
-        monkeypatch.setattr(
-            "app.project_context.resolve_current_project_id", lambda: project)
+        # The module itself needs a database driver.
+        monkeypatch.setitem(sys.modules, "app.control_plane.projects", SimpleNamespace(
+            get_projects=lambda: SimpleNamespace(
+                get_active_project_id=lambda: project or "")))
 
     switch("tickets")
     return switch
@@ -142,6 +145,26 @@ def test_an_episode_belongs_to_the_project_its_task_started_in(
     assert "[Memory]" not in _context(_loop(tiers), TASK)
     in_project("tickets")
     assert "the morning boat is cheapest" in _context(_loop(tiers), TASK)
+
+
+@pytest.mark.parametrize("started_in", ["clearance", None])
+def test_a_task_that_waits_its_turn_stays_in_its_project(tiers, in_project, started_in):
+    """The user can switch to another project meanwhile."""
+    _remember(tiers)
+    hooks = SubIALifecycleHooks(_loop(tiers))
+    agent = SimpleNamespace(role="researcher")
+    task = SimpleNamespace(description=TASK, operation_type="task_execute")
+
+    @contextlib.contextmanager
+    def switch_while_it_waits() -> Iterator[None]:
+        in_project("tickets")
+        yield
+
+    in_project(started_in)
+    hooks._lock = switch_while_it_waits()
+    assert "[Memory]" not in hooks.pre_task(agent, task)
+    hooks._lock = threading.RLock()
+    assert "[Memory]" in hooks.pre_task(agent, task)
 
 
 def test_the_reminder_is_about_the_task_and_not_its_reference_data(tiers):

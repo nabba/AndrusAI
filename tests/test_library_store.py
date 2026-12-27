@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -384,12 +384,13 @@ def test_a_collection_from_the_disaster_backup_is_what_it_was(workspace):
     _assert_notes(client.get_collection("fiction_inspiration"))
 
 
-def _move(workspace: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
-          length: int) -> SimpleNamespace:
-    """A planned move of two collections to another embedding model."""
+def _move(workspace: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, length: int,
+          names: Sequence[str] = ("fiction_inspiration", "skill_records"),
+          ) -> SimpleNamespace:
+    """A planned move of collections to another embedding model."""
     from app.memory.embedding_migration import cutover, dual_write, plan, state
 
-    names = ["fiction_inspiration", "skill_records"]
+    names = list(names)
     planned = plan.MigrationPlan(
         plan_id="p", source=plan.EmbeddingModel("ollama", "old", DIM),
         target=plan.EmbeddingModel("ollama", "new", length),
@@ -451,6 +452,32 @@ def test_a_move_to_another_embedding_model_goes_on_where_it_stopped(
     assert len(archives) == 2
     for name in archives:
         _assert_notes(client.get_collection(name))
+
+
+def test_a_move_cut_off_before_the_new_collection_keeps_how_it_is_searched(
+        workspace, monkeypatch):
+    """The memory of a single agent has no fixed name to know it by."""
+    from app.memory.embedding_migration import cutover, dual_write, state
+
+    move = _move(workspace, monkeypatch, DIM, ["scope_agent_researcher"])
+    dual_write.backfill_one_collection("scope_agent_researcher")
+    move.phase.phase = state.PHASE_CUTOVER
+    delete = type(move.client).delete_collection
+
+    def delete_and_stop(client: Any, name: str) -> None:
+        delete(client, name)
+        _disk_full()
+
+    with monkeypatch.context() as cut_off:
+        cut_off.setattr(type(move.client), "delete_collection", delete_and_stop)
+        assert not cutover.post_apply_hook().ok
+    assert "scope_agent_researcher" not in {
+        collection.name for collection in move.client.list_collections()}
+
+    done = cutover.post_apply_hook()
+
+    assert done.ok, done.error
+    _assert_notes(move.client.get_collection("scope_agent_researcher"))
 
 
 def test_a_second_move_at_the_same_time_is_refused(workspace, monkeypatch):

@@ -69,6 +69,8 @@ except Exception:
 _DEFAULT_RETENTION_DAYS = 30
 # The newest copies of each component stay, however old they are.
 _MIN_COPIES = 7
+# A copy that is still being written ends in this, and does not count as one.
+_PART = ".part"
 
 
 def _retention_days() -> int:
@@ -126,6 +128,11 @@ def _container_by_name_or_label(client: Any, *candidates: str):
     return None
 
 
+def _unfinished(target: Path) -> Path:
+    """Where a copy is written until it is whole."""
+    return target.with_name(target.name + _PART)
+
+
 def _backup_postgres(now_ts: str) -> dict:
     """Run ``pg_dump`` inside the Postgres container; gzip the output."""
     if _host_managed():
@@ -164,6 +171,7 @@ def _backup_postgres(now_ts: str) -> dict:
     target_dir = _BACKUP_ROOT / "postgres"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"postgres-{now_ts}.sql.gz"
+    part = _unfinished(target)
 
     try:
         # exec_run with stream=True returns chunks we can pipe straight
@@ -172,22 +180,23 @@ def _backup_postgres(now_ts: str) -> dict:
             container.id, cmd, environment=env, stdout=True, stderr=False,
         )
         stream = client.api.exec_start(exec_id, stream=True, demux=False)
-        with gzip.open(target, "wb") as gz:
+        with gzip.open(part, "wb") as gz:
             for chunk in stream:
                 if chunk:
                     gz.write(chunk)
         info = client.api.exec_inspect(exec_id)
         rc = int(info.get("ExitCode") or 0)
         if rc != 0:
-            target.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
             out["error"] = f"pg_dump exit={rc}"
             return out
+        part.replace(target)
         size = target.stat().st_size
         out["ok"] = True
         out["path"] = str(target.relative_to(_BACKUP_ROOT.parent))
         out["bytes"] = size
     except Exception as exc:
-        target.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         out["error"] = f"{type(exc).__name__}: {exc}"
         logger.debug("db_backup.postgres: dump failed", exc_info=True)
     finally:
@@ -226,6 +235,7 @@ def _backup_neo4j(now_ts: str) -> dict:
     target_dir = _BACKUP_ROOT / "neo4j"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"neo4j-{now_ts}.dump"
+    part = _unfinished(target)
 
     # Use --to-stdout to stream without needing a writable volume in
     # the neo4j container. ``neo4j`` is the default DB on community.
@@ -236,22 +246,23 @@ def _backup_neo4j(now_ts: str) -> dict:
             container.id, cmd, stdout=True, stderr=False, user="neo4j",
         )
         stream = client.api.exec_start(exec_id, stream=True, demux=False)
-        with target.open("wb") as f:
+        with part.open("wb") as f:
             for chunk in stream:
                 if chunk:
                     f.write(chunk)
         info = client.api.exec_inspect(exec_id)
         rc = int(info.get("ExitCode") or 0)
         if rc != 0:
-            target.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
             out["error"] = f"neo4j-admin exit={rc}"
             return out
+        part.replace(target)
         size = target.stat().st_size
         out["ok"] = True
         out["path"] = str(target.relative_to(_BACKUP_ROOT.parent))
         out["bytes"] = size
     except Exception as exc:
-        target.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         out["error"] = f"{type(exc).__name__}: {exc}"
         logger.debug("db_backup.neo4j: dump failed", exc_info=True)
     finally:
@@ -277,9 +288,10 @@ def _backup_chromadb(now_ts: str) -> dict:
     target_dir = _BACKUP_ROOT / "chromadb"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"chromadb-{now_ts}.tar.gz"
+    part = _unfinished(target)
 
     try:
-        with tarfile.open(target, "w:gz") as tar:
+        with tarfile.open(part, "w:gz") as tar:
             # Filter: skip transient lock + journal files. They're
             # harmless on restore (re-created), and including them
             # makes the tarball racy when chroma is actively writing.
@@ -291,12 +303,13 @@ def _backup_chromadb(now_ts: str) -> dict:
             tar.add(
                 _CHROMA_DATA_DIR, arcname="memory", filter=_filter,
             )
+        part.replace(target)
         size = target.stat().st_size
         out["ok"] = True
         out["path"] = str(target.relative_to(_BACKUP_ROOT.parent))
         out["bytes"] = size
     except Exception as exc:
-        target.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         out["error"] = f"{type(exc).__name__}: {exc}"
         logger.debug("db_backup.chromadb: tar failed", exc_info=True)
     finally:
@@ -309,7 +322,8 @@ def _purge_old_archives(retention_days: int, components: list[str]) -> dict:
 
     ``components`` are those with a new copy from this run. The others keep
     all their files: while backups fail, the old copies are the only ones
-    there are. Same rule as deploy/scripts/backup.sh.
+    there are. An unfinished copy, of a run that is still going on or was
+    stopped, does not count as one. Same rule as deploy/scripts/backup.sh.
     """
     summary = {"deleted": 0, "bytes_freed": 0, "errors": 0}
     cutoff = time.time() - retention_days * 24 * 3600
@@ -318,11 +332,13 @@ def _purge_old_archives(retention_days: int, components: list[str]) -> dict:
         if not d.exists():
             continue
         try:
+            files = [f for f in d.iterdir() if f.is_file()]
             newest_first = sorted(
-                (f for f in d.iterdir() if f.is_file()),
+                (f for f in files if f.suffix != _PART),
                 key=lambda f: f.stat().st_mtime, reverse=True,
             )
-            for f in newest_first[_MIN_COPIES:]:
+            unfinished = [f for f in files if f.suffix == _PART]
+            for f in newest_first[_MIN_COPIES:] + unfinished:
                 try:
                     if f.stat().st_mtime > cutoff:
                         continue

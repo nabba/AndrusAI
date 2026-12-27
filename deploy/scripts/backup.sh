@@ -67,6 +67,7 @@ mkdir -p "${BACKUP_ROOT}/postgres" "${BACKUP_ROOT}/neo4j" "${BACKUP_ROOT}/chroma
 PG_OUT="${BACKUP_ROOT}/postgres/postgres-${TS}.sql.gz"
 NEO_OUT="${BACKUP_ROOT}/neo4j/neo4j-${TS}.dump"
 CHR_OUT="${BACKUP_ROOT}/chromadb/chromadb-${TS}.tar.gz"
+# Each is written as <name>.part and gets its name once it is whole.
 MANIFEST="${BACKUP_ROOT}/manifest.json"
 
 PG_OK=0
@@ -98,13 +99,14 @@ else
     if docker exec -e PGPASSWORD="$PG_PASS" "$PG_CONTAINER" \
         pg_dump --username "$PG_USER" --dbname "$PG_DB" \
         --clean --if-exists --no-owner --no-privileges \
-        2>/tmp/pg_dump_err | gzip > "$PG_OUT"; then
+        2>/tmp/pg_dump_err | gzip > "$PG_OUT.part" \
+        && mv "$PG_OUT.part" "$PG_OUT" 2>/tmp/pg_dump_err; then
         PG_BYTES=$(stat -c%s "$PG_OUT" 2>/dev/null || stat -f%z "$PG_OUT")
         PG_OK=1
         echo "  OK ($PG_BYTES bytes -> $PG_OUT)"
     else
         PG_ERR="$(head -c 500 /tmp/pg_dump_err 2>/dev/null || echo 'pg_dump failed')"
-        rm -f "$PG_OUT"
+        rm -f "$PG_OUT.part"
         echo "  FAIL: $PG_ERR" >&2
     fi
 fi
@@ -134,11 +136,12 @@ else
         NEO_DUMP_OK=0
         if $COMPOSE run --rm --no-deps --entrypoint /bin/bash neo4j \
             -c "neo4j-admin database dump neo4j --to-stdout" \
-            > "$NEO_OUT" 2>/tmp/neo4j_err; then
+            > "$NEO_OUT.part" 2>/tmp/neo4j_err \
+            && mv "$NEO_OUT.part" "$NEO_OUT" 2>/tmp/neo4j_err; then
             NEO_DUMP_OK=1
         else
             NEO_ERR="$(head -c 500 /tmp/neo4j_err 2>/dev/null || echo 'neo4j-admin failed')"
-            rm -f "$NEO_OUT"
+            rm -f "$NEO_OUT.part"
         fi
         echo "  Starting neo4j back up..."
         if ! $COMPOSE start neo4j >/tmp/neo4j_start_err 2>&1; then
@@ -170,14 +173,15 @@ elif [[ ! -d "$CHR_SRC" ]]; then
     echo "  FAIL: $CHR_ERR" >&2
 else
     if tar --exclude='*.lock' --exclude='*-journal' \
-        -czf "$CHR_OUT" -C "${REPO_ROOT}/workspace" memory \
-        2>/tmp/chr_err; then
+        -czf "$CHR_OUT.part" -C "${REPO_ROOT}/workspace" memory \
+        2>/tmp/chr_err \
+        && mv "$CHR_OUT.part" "$CHR_OUT" 2>/tmp/chr_err; then
         CHR_BYTES=$(stat -c%s "$CHR_OUT" 2>/dev/null || stat -f%z "$CHR_OUT")
         CHR_OK=1
         echo "  OK ($CHR_BYTES bytes -> $CHR_OUT)"
     else
         CHR_ERR="$(head -c 500 /tmp/chr_err 2>/dev/null || echo 'tar failed')"
-        rm -f "$CHR_OUT"
+        rm -f "$CHR_OUT.part"
         echo "  FAIL: $CHR_ERR" >&2
     fi
 fi
@@ -262,7 +266,8 @@ PYEOF
 # --- Retention purge -----------------------------------------------------
 # While backups fail, the old copies are the only ones there are. So a
 # component keeps all of them unless this run made a new copy, and it always
-# keeps the newest MIN_COPIES, however old. Same rule as
+# keeps the newest MIN_COPIES, however old. A .part, of a run that is still
+# going on or was stopped, does not count as a copy. Same rule as
 # app/healing/db_backup.py:_purge_old_archives.
 RETENTION_DAYS="${DB_BACKUP_RETENTION_DAYS:-30}"
 MIN_COPIES=7
@@ -275,12 +280,13 @@ _purge_component() {
         echo "  $1: no new copy in this run, all old copies kept"
         return 0
     fi
+    find "$dir" -name '*.part' -mtime "+${RETENTION_DAYS}" -delete 2>/dev/null || true
     # Newest first; the names hold a timestamp and no spaces.
     while IFS= read -r f; do
         [[ -n "$f" && -f "$dir/$f" ]] || continue
         [[ -n "$(find "$dir/$f" -mtime "+${RETENTION_DAYS}" 2>/dev/null)" ]] || continue
         rm -f "$dir/$f" && PURGED=$((PURGED + 1))
-    done < <(ls -1t "$dir" 2>/dev/null | tail -n "+$((MIN_COPIES + 1))")
+    done < <(ls -1t "$dir" 2>/dev/null | grep -v '\.part$' | tail -n "+$((MIN_COPIES + 1))")
     return 0
 }
 

@@ -63,6 +63,8 @@ logger = logging.getLogger(__name__)
 _CHROMADB_MANAGER_PATH = "app/memory/chromadb_manager.py"
 # On a collection that was moved: the plan that did it.
 _MOVED_BY = "moved_by"
+# Between the name of a collection and the time in the name of its archive.
+_ARCHIVE = "__archive_"
 _PROPOSER_ID = "embedding_migration.cutover"
 
 
@@ -366,6 +368,14 @@ def _find(client: Any, name: str) -> Any | None:
         return None
 
 
+def _last_archive(client: Any, name: str) -> Any | None:
+    """The newest archive of the collection, or None if there is none."""
+    return max(
+        (collection for collection in client.list_collections()
+         if collection.name.startswith(f"{name}{_ARCHIVE}")),
+        key=lambda collection: collection.name, default=None)   # ends in a time
+
+
 def _copy(source: Any, destination: Any, batch: int = 500) -> int:
     """Copy all rows with their vectors. Returns how many."""
     copied = 0
@@ -450,11 +460,13 @@ def _swap(plan: plan_mod.MigrationPlan) -> CutoverApplyResult:
             # routing-correctness is ready for when the allowlist widens).
             client = chromadb_manager.get_kb_client(target.kb or "memory")
             shadow_name = shadow_collection_name(col_name, plan.plan_id)
-            archive_name = f"{col_name}__archive_{ts}"
+            archive_name = f"{col_name}{_ARCHIVE}{ts}"
 
             live = _find(client, col_name)
             shadow = _find(client, shadow_name)
-            labels = dict((live.metadata if live else None) or collection_options(
+            # Cut off after the live one was deleted: its archive has them too.
+            before = _last_archive(client, col_name) if live is None else live
+            labels = dict((before.metadata if before else None) or collection_options(
                 target.kb or "memory", col_name).get("metadata", {}))
             replaced = labels.get(_MOVED_BY) == plan.plan_id
 

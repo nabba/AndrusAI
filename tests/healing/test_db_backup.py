@@ -8,9 +8,12 @@ detection in the monitor are also exercised.
 from __future__ import annotations
 
 import json
+import os
+import sys
 import tarfile
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -103,6 +106,59 @@ def test_purge_keeps_the_newest_copies_however_old(isolated):
 
     assert summary["deleted"] == 3
     assert [c.exists() for c in copies] == [True] * 7 + [False] * 3
+
+
+def test_an_unfinished_copy_does_not_count_as_one(isolated):
+    """It can still fail, and then there would be fewer than seven."""
+    from app.healing import db_backup
+
+    folder = isolated / "backups" / "postgres"
+    _old_copies(folder, 12)
+    (folder / "of-another-run.sql.gz.part").write_bytes(b"x")
+    left_behind = folder / "stopped.sql.gz.part"
+    left_behind.write_bytes(b"x")
+    os.utime(left_behind, (time.time() - 40 * 24 * 3600,) * 2)
+
+    db_backup._purge_old_archives(30, ["postgres"])
+
+    names = [path.name for path in folder.iterdir()]
+    assert "of-another-run.sql.gz.part" in names and left_behind.name not in names
+    assert len([name for name in names if not name.endswith(".part")]) == 7
+
+
+@pytest.mark.parametrize("component, ending", [
+    ("postgres", ".sql.gz"), ("neo4j", ".dump"), ("chromadb", ".tar.gz")])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_copy_gets_its_name_once_it_is_whole(
+        isolated, monkeypatch, component, ending, fails):
+    from app.healing import db_backup
+
+    folder, seen = isolated / "backups" / component, []
+
+    def data():
+        seen.extend(path.name for path in folder.iterdir())
+        if fails:
+            raise OSError("connection lost")
+        yield b"data"
+
+    if component == "chromadb":
+        (isolated / "memory").mkdir()
+        monkeypatch.setattr(tarfile.TarFile, "add", lambda *_a, **_k: list(data()))
+    else:
+        api = SimpleNamespace(
+            exec_create=lambda *_a, **_k: "id", exec_start=lambda *_a, **_k: data(),
+            exec_inspect=lambda _id: {"ExitCode": 0})
+        monkeypatch.setitem(sys.modules, "docker", SimpleNamespace(
+            from_env=lambda **_k: SimpleNamespace(api=api)))
+        monkeypatch.setattr(db_backup, "_container_by_name_or_label",
+                            lambda *_a: SimpleNamespace(id="container"))
+
+    result = getattr(db_backup, f"_backup_{component}")("now")
+
+    assert seen == [f"{component}-now{ending}.part"]
+    assert result["ok"] is not fails
+    assert [path.name for path in folder.iterdir()] == (
+        [] if fails else [f"{component}-now{ending}"])
 
 
 def test_a_failed_backup_deletes_no_old_copies(isolated, monkeypatch):

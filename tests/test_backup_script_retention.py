@@ -22,7 +22,9 @@ DOCKER = """#!/bin/bash
 case "$*" in
   "compose version") ;;
   "compose ps -q "*) [ -e "$STATE/down" ] || echo container ;;
-  *pg_dump*|*"database dump"*) [ -e "$STATE/broken" ] && exit 1; echo data ;;
+  *pg_dump*|*"database dump"*)
+    ls workspace/backups/* >> "$STATE/seen"
+    [ -e "$STATE/broken" ] && exit 1; echo data ;;
   *) ;;
 esac
 """
@@ -62,7 +64,7 @@ def checkout(tmp_path) -> SimpleNamespace:
     def copies(component: str) -> list[str]:
         return sorted(path.name for path in (backups / component).iterdir())
 
-    return SimpleNamespace(run=run, copies=copies, state=tmp_path)
+    return SimpleNamespace(run=run, copies=copies, state=tmp_path, backups=backups)
 
 
 @pytest.mark.parametrize("trouble", ["down", "broken"])
@@ -83,6 +85,31 @@ def test_a_good_run_keeps_the_newest_seven(checkout):
         assert len(left) == 7
         assert [name for name in left if name.endswith("-old")] == [
             f"{component}-{age}-days-old" for age in range(40, 46)]
+
+
+def test_an_unfinished_copy_does_not_count_as_one(checkout):
+    """It can still fail, and then there would be fewer than seven."""
+    peer = checkout.backups / "postgres" / "postgres-of-another-run.sql.gz.part"
+    peer.write_text("x")
+    left_behind = checkout.backups / "postgres" / "postgres-stopped.sql.gz.part"
+    left_behind.write_text("x")
+    os.utime(left_behind, (time.time() - 40 * DAY,) * 2)
+
+    assert checkout.run() == 0
+
+    copies = checkout.copies("postgres")
+    assert peer.name in copies and left_behind.name not in copies
+    assert len([name for name in copies if not name.endswith(".part")]) == 7
+
+
+def test_a_copy_gets_its_name_once_it_is_whole(checkout):
+    assert checkout.run() == 0
+
+    seen = (checkout.state / "seen").read_text().split()
+    for component, ending in (("postgres", ".sql.gz"), ("neo4j", ".dump")):
+        assert any(name.endswith(f"{ending}.part") for name in seen)
+        new = [name for name in checkout.copies(component) if name.endswith(ending)]
+        assert len(new) == 1
 
 
 def test_recent_copies_stay_however_many_there_are(checkout):

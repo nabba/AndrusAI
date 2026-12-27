@@ -187,7 +187,8 @@ class SubIALifecycleHooks:
         )
 
         project = current_project()
-        # The lock can take a while, and the user may switch meanwhile.
+        # The lock can take a while, and the user may switch meanwhile. An
+        # unknown project ("") stays unknown too.
         with self._lock, project_scope(project):
             result = self.loop.pre_task(
                 agent_role=agent_role,
