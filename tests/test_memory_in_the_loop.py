@@ -16,6 +16,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from app.project_context import project_scope
 from app.subia.hooks import SubIALifecycleHooks
 from app.subia.kernel import Commitment, Prediction, SceneItem, SubjectivityKernel
 from app.subia.loop import SubIALoop
@@ -402,6 +403,32 @@ def test_the_hooks_keep_the_items_of_overlapping_tasks_apart(tiers, monkeypatch)
         hooks.post_task(agent, task, "done")
 
     assert received == [[TASK], [OTHER]]
+
+
+def test_an_episode_tells_of_its_own_scene_only(tiers, in_project, monkeypatch):
+    """The scene is shared: by the end of a task it can be that of another one,
+    in another project."""
+    monkeypatch.setattr("app.subia.memory.consolidator.compute_episode_significance",
+                        lambda *_a, **_k: 0.9)
+    _remember(tiers, project="clearance", task=OTHER)
+    loop = _loop(tiers)
+    started = []
+    for project, text in (("tickets", TASK), ("clearance", OTHER)):
+        in_project(project)
+        with project_scope(project):
+            started.append(loop.pre_task(
+                agent_role="researcher", task_description=text,
+                input_items=[WorkspaceItem(item_id=project, content=f"About {project}",
+                                           salience_score=0.9)]))
+
+    loop.post_task(agent_role="researcher", task_description=TASK,
+                   task_result={"summary": "done", "success": True, "project": "tickets"},
+                   episode_items=started[0].episode_items)
+
+    full, = tiers.full.search("")
+    assert full["scene_topics"] == ["About tickets"]
+    curated, = [e for e in tiers.curated.search("") if e["project"] == "tickets"]
+    assert [item["summary"] for item in curated["scene_snapshot"]] == ["About tickets"]
 
 
 def test_leftovers_do_not_make_an_episode_important(tiers):

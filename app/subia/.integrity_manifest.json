@@ -309,8 +309,8 @@
       "size": 83
     },
     "app/subia/memory/consolidator.py": {
-      "sha256": "5aea3f94987ae395b68e3666c7e5e2ab52fe4856cc73cbde17db01a72b33d584",
-      "size": 20140
+      "sha256": "f05b75bdaaf383ec624f265f60cb17c11dd75c6a3d8b699aeba49e3cc731c71e",
+      "size": 20400
     },
     "app/subia/memory/dual_tier.py": {
       "sha256": "7c29bf5d9d1560eb6b41a47ac5140210c1fde7d9dcf195796bbfcf4e4da7c8f4",

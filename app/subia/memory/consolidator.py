@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from app.subia.boundary.differential import consolidator_route_for
 from app.subia.config import SUBIA_CONFIG
 from app.subia.memory.episode_store import task_opening
 
@@ -109,11 +110,9 @@ def compute_episode_significance(
 
     # 1) scene salience — average focal salience
     try:
-        items = (getattr(kernel, "scene", []) if scene_items is None
-                 else scene_items) or []
         focal = [
             float(getattr(i, "salience_score", getattr(i, "salience", 0.0)))
-            for i in items[:5]
+            for i in _episode_scene(kernel, scene_items)[:5]
         ]
         if focal:
             signals["salience"] = sum(focal) / len(focal)
@@ -159,13 +158,21 @@ def compute_episode_significance(
     return max(0.0, min(1.0, score))
 
 
+def _episode_scene(kernel, scene_items: list | None) -> list:
+    """The items the episode brought into the scene, or without them the whole
+    scene. By now that can be the one of another task, in another project."""
+    return (getattr(kernel, "scene", []) if scene_items is None else scene_items) or []
+
+
 def build_lightweight_record(
     kernel, task_result: dict, agent_role: str,
     operation_type: str, significance: float,
+    scene_items: list | None = None,
 ) -> dict:
     """Per Amendment C.2 — ~200 tokens full-tier record.
 
     Cheap to write, cheap to store. Every experience gets one.
+    `scene_items` as in compute_episode_significance.
     """
     return {
         "type": "full_record",
@@ -178,7 +185,7 @@ def build_lightweight_record(
         "scene_topics": [
             str(getattr(i, "content",
                         getattr(i, "summary", "")))[:40]
-            for i in (getattr(kernel, "scene", []) or [])[:3]
+            for i in _episode_scene(kernel, scene_items)[:3]
         ],
         "homeostatic_snapshot": _homeostatic_digest(kernel),
         "prediction_error": _episode_prediction_error(kernel, task_result),
@@ -195,29 +202,22 @@ def build_lightweight_record(
 def build_enriched_episode(
     kernel, task_result: dict, agent_role: str,
     operation_type: str, significance: float,
+    scene_items: list | None = None,
 ) -> dict:
     """Per Amendment C.2 — ~500 tokens curated-tier record.
 
     Only significant experiences get this. Carries the full context
     needed for spontaneous surfacing and retrospective review.
+    `scene_items` as in compute_episode_significance.
 
     Phase 12 extension: each scene item in the snapshot carries its
     `processing_mode` (Boundary Sense) + its consolidator_route_for
     preference so retrospective inspection can tell introspective
-    from perceptual from imaginative content apart. The per-item
-    route comes from the six_proposals_bridges helper.
+    from perceptual from imaginative content apart.
     """
-    try:
-        from app.subia.connections.six_proposals_bridges import (
-            boundary_route_for_kernel,
-        )
-        routes = boundary_route_for_kernel(kernel) or {}
-    except Exception:
-        routes = {}
-
     scene_snapshot = []
-    for i in (getattr(kernel, "scene", []) or [])[:8]:
-        item_id = getattr(i, "id", "")
+    for i in _episode_scene(kernel, scene_items)[:8]:
+        mode = getattr(i, "processing_mode", None)
         scene_snapshot.append({
             "summary": str(getattr(i, "content",
                                    getattr(i, "summary", "")))[:80],
@@ -227,8 +227,8 @@ def build_enriched_episode(
             ), 2),
             "affect": str(getattr(i, "dominant_affect", "neutral")),
             "ownership": str(getattr(i, "ownership", "self")),
-            "processing_mode": getattr(i, "processing_mode", None),
-            "route": routes.get(item_id),
+            "processing_mode": mode,
+            "route": consolidator_route_for(mode) or None,
         })
 
     return {
@@ -325,8 +325,9 @@ def consolidate(
         neo4j_client:     relation client. None = skip.
         episode_threshold: override SUBIA_CONFIG default (0.5).
         relation_threshold: override SUBIA_CONFIG default (0.3).
-        scene_items:      the scene items this episode brought in; see
-                          compute_episode_significance.
+        scene_items:      the scene items this episode brought in; only
+                          they are weighed and recorded. None = the whole
+                          scene.
 
     Returns ConsolidationResult with flags for what was written.
     Never raises — individual backend failures are logged and the
@@ -350,7 +351,7 @@ def consolidate(
         try:
             full = build_lightweight_record(
                 kernel, task_result, agent_role, operation_type,
-                result.significance,
+                result.significance, scene_items,
             )
             full_id = _safe_add(mem0_full, full)
         except Exception:
@@ -370,7 +371,7 @@ def consolidate(
         try:
             enriched = build_enriched_episode(
                 kernel, task_result, agent_role, operation_type,
-                result.significance,
+                result.significance, scene_items,
             )
             cur_id = _safe_add(mem0_curated, enriched)
         except Exception:
