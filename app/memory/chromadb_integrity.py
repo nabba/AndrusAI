@@ -702,7 +702,7 @@ def _store_idempotent(chromadb_manager, collection_name: str, text: str,
             ids=[doc_id],
             documents=[text],
             embeddings=[embedding],
-            metadatas=[metadata or {}],
+            metadatas=[metadata or None],   # {} is refused
         )
         # Bust the manager's count cache so subsequent retrieve calls
         # see the new row.

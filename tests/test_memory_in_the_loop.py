@@ -251,6 +251,18 @@ def test_overlapping_tasks_keep_their_own_items(tiers):
     assert significance[TASK] > 0.5 > significance[OTHER]
 
 
+def test_a_short_task_keeps_its_items_out_of_the_one_it_interrupts(tiers):
+    loop = _loop(tiers)
+    first = loop.pre_task(agent_role="researcher", task_description=TASK)
+
+    second = loop.pre_task(
+        agent_role="researcher", task_description=OTHER, operation_type="routine_check",
+        input_items=[WorkspaceItem(item_id="i", content=OTHER, salience_score=0.95)])
+
+    assert second.loop_type == "compressed"
+    assert first.episode_items == []
+
+
 def test_the_hooks_keep_the_items_of_overlapping_tasks_apart(tiers, monkeypatch):
     loop = _loop(tiers)
     hooks, agent = SubIALifecycleHooks(loop), SimpleNamespace(role="researcher")

@@ -253,8 +253,7 @@ class SubIALoop:
             self._current_domain = f"{agent_role}:{operation_type}"
 
         # Step 1: PERCEIVE (deterministic)
-        if loop_type == "full":
-            self._episode_items = result.episode_items
+        self._episode_items = result.episode_items
         self._run(result, "1_perceive", lambda: self._step_perceive(
             input_items,
             # Amendment C.4: a full pass is reminded of similar episodes.

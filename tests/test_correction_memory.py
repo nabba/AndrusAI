@@ -303,6 +303,11 @@ def test_an_amount_is_the_same_however_it_is_written(
     "actually it was up €0.02",
     "actually it was between €0.50 and €0.70",
     "actually it's about €0.60",
+    "actually it was €0.595 or €0.71",
+    "actually it was €0.595, or maybe €0.71",
+    "actually it was €0.595/€0.71",
+    "actually it was €0.595 and €0.71",
+    "actually it was €0.595?",
 ])
 def test_not_every_amount_is_a_correction(beliefs, pipeline, message):
     _teach(pipeline, SAID, message)

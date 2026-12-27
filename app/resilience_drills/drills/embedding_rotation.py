@@ -186,7 +186,7 @@ def _replay_with_default_chroma_embedder(kb_name: str, scratch_dir: Path,
         try:
             ids = [r[0] for r in rows]
             docs = [r[1] for r in rows]
-            metas = [r[2] for r in rows]
+            metas = [r[2] or None for r in rows]   # {} is refused
             col.upsert(ids=ids, documents=docs, metadatas=metas)
             out["rows_upserted"] += len(rows)
         except Exception:

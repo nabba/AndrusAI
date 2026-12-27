@@ -157,7 +157,9 @@ def _stream_collection(col, batch: int = _EXPORT_BATCH) -> Iterator[dict]:
             "ids": list(ids),
             "documents": list(chunk.get("documents") or [None] * len(ids)),
             "metadatas": list(chunk.get("metadatas") or [None] * len(ids)),
-            "embeddings": list(chunk.get("embeddings") or [None] * len(ids)),
+            # Plain numbers: ChromaDB can give arrays, and the snapshot would
+            # hold those as shortened text.
+            "embeddings": [[float(x) for x in row] for row in chunk["embeddings"]],
         }
         offset += len(ids)
         if len(ids) < batch:
@@ -345,8 +347,8 @@ def rebuild(plan: RebuildPlan) -> RebuildSummary:
             embeddings = chunk["embeddings"]
             documents = chunk["documents"]
             metadatas = chunk["metadatas"]
-            # ChromaDB requires non-None metadata per row; substitute {}.
-            metadatas_clean = [m if isinstance(m, dict) else {} for m in metadatas]
+            # ChromaDB takes None for a row without labels, and refuses {}.
+            metadatas_clean = [m or None for m in metadatas]
             for start in range(0, len(ids), _IMPORT_BATCH):
                 end = start + _IMPORT_BATCH
                 try:
@@ -443,7 +445,7 @@ def restore_from_snapshot(
             col.add(
                 ids=[r["id"] for r in chunk],
                 documents=[r.get("document") for r in chunk],
-                metadatas=[r.get("metadata") if isinstance(r.get("metadata"), dict) else {} for r in chunk],
+                metadatas=[r.get("metadata") or None for r in chunk],
                 embeddings=[r["embedding"] for r in chunk],
             )
             rows_reimported += len(chunk)

@@ -240,7 +240,8 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     return Figure(*about, subject, day or today().isoformat())
 
 
-# "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70".
+# "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70",
+# "€0.60 or €0.70", "€0.60?".
 _INEXACT_BEFORE = re.compile(
     r"(?:\b(?:by|up|down|than|from|between|least|most|about|around|roughly"
     r"|approximately|nearly|almost|over|under|above|below|rose|fell|gained"
@@ -248,7 +249,8 @@ _INEXACT_BEFORE = re.compile(
 _INEXACT_AFTER = re.compile(
     r"\s*(?:(?:thousand|million|billion|trillion|mln|mio|mn|bn|[kmb])\b\s*)?"
     r"(?:(?:more|less|cheaper|higher|lower|extra|too|off|above|below|over|under"
-    r"|or\s+so)\b|per\s+(?!share)|(?:to|-|–)\s*[€$£¥\d])", re.IGNORECASE)
+    r")\b|per\s+(?!share)|(?:to|-|–|/)\s*[€$£¥\d]|and\s+[€$£¥]"
+    r"|[,.;]?\s*or\b|\?)", re.IGNORECASE)
 
 
 def is_exact_value(text: str, span: tuple[int, int]) -> bool:

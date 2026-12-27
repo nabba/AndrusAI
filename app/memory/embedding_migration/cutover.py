@@ -406,7 +406,7 @@ def post_apply_hook() -> CutoverApplyResult:
                 live_probe = client.get_collection(col_name)
                 sample = live_probe.peek(1)
                 embs = sample.get("embeddings") if sample else None
-                if embs and embs[0] and len(embs[0]) == plan.target.dim:
+                if embs is not None and len(embs) and len(embs[0]) == plan.target.dim:
                     skipped_already_swapped.append(col_name)
                     logger.info(
                         "cutover: collection %s already at target dim %d; skipping",
@@ -437,7 +437,7 @@ def post_apply_hook() -> CutoverApplyResult:
                     rows["ids"].extend(ids)
                     rows["documents"].extend(chunk.get("documents") or [None] * len(ids))
                     rows["metadatas"].extend(chunk.get("metadatas") or [None] * len(ids))
-                    rows["embeddings"].extend(chunk.get("embeddings") or [None] * len(ids))
+                    rows["embeddings"].extend(chunk["embeddings"])   # can be an array
                     if len(ids) < 500:
                         break
                     offset += len(ids)
@@ -456,10 +456,8 @@ def post_apply_hook() -> CutoverApplyResult:
                 new_live.add(
                     ids=shadow_rows["ids"],
                     documents=shadow_rows["documents"],
-                    metadatas=[
-                        m if isinstance(m, dict) else {}
-                        for m in shadow_rows["metadatas"]
-                    ],
+                    # ChromaDB takes None for a row without labels, not {}.
+                    metadatas=[m or None for m in shadow_rows["metadatas"]],
                     embeddings=shadow_rows["embeddings"],
                 )
                 rows_swapped += len(shadow_rows["ids"])
@@ -470,10 +468,7 @@ def post_apply_hook() -> CutoverApplyResult:
                 new_archive.add(
                     ids=src_rows["ids"],
                     documents=src_rows["documents"],
-                    metadatas=[
-                        m if isinstance(m, dict) else {}
-                        for m in src_rows["metadatas"]
-                    ],
+                    metadatas=[m or None for m in src_rows["metadatas"]],
                     embeddings=src_rows["embeddings"],
                 )
                 archived.append(archive_name)

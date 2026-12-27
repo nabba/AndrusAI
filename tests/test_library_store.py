@@ -316,6 +316,87 @@ def test_a_memory_without_labels_is_stored(workspace):
     assert workspace.manager.retrieve("team_shared", "labels") == ["no labels"]
 
 
+def _notes(workspace: SimpleNamespace) -> Any:
+    """Two memories in a collection: one with labels and one without."""
+    workspace.manager.store("notes", "with labels", {"k": "v"})
+    workspace.manager.store("notes", "without labels")
+    return workspace.manager.get_client()
+
+
+def _texts_and_labels(collection: Any) -> dict[str, dict | None]:
+    found = collection.get(include=["documents", "metadatas"])
+    return dict(zip(found["documents"], found["metadatas"]))
+
+
+NOTES = {"with labels": {"k": "v"}, "without labels": None}
+
+
+def test_a_rebuilt_collection_keeps_memories_without_labels(workspace, monkeypatch):
+    from app.memory import chromadb_rebuild as rebuild
+
+    client = _notes(workspace)
+    monkeypatch.setattr(rebuild, "_open_client", lambda _root: client)
+    done = rebuild.rebuild(rebuild.RebuildPlan(
+        kb="memory", collection="notes", workspace_root=workspace.root, dry_run=False))
+
+    assert done.ok and _texts_and_labels(client.get_collection("notes")) == NOTES
+
+    client.delete_collection("notes")
+    done = rebuild.restore_from_snapshot(
+        Path(done.snapshot_path), "memory", "notes", workspace.root)
+
+    assert done.ok and _texts_and_labels(client.get_collection("notes")) == NOTES
+
+
+def test_another_embedding_model_keeps_memories_without_labels(workspace, monkeypatch):
+    from app.memory.embedding_migration import cutover, dual_write, plan, state
+
+    planned = plan.MigrationPlan(
+        plan_id="p", source=plan.EmbeddingModel("ollama", "old", DIM),
+        target=plan.EmbeddingModel("ollama", "new", 4),
+        targets=[plan.MigrationTarget("chromadb", kb="memory", collection="notes")])
+    phase = SimpleNamespace(phase=state.PHASE_BACKFILLING, counters=SimpleNamespace())
+    monkeypatch.setattr(plan, "load_plan", lambda: planned)
+    monkeypatch.setattr(state, "get_state", lambda: phase)
+    for name in ("set_state", "transition", "increment_backfill"):
+        monkeypatch.setattr(state, name, lambda *_a, **_k: None)
+    for name in ("_emit_substrate_migration_event", "_publish_substrate_migration_to_gw",
+                 "_claim_restart_after_cutover"):
+        monkeypatch.setattr(cutover, name, lambda *_a: None)
+    monkeypatch.setattr(dual_write, "_embed_target", lambda *_a: [1.0, 0.0, 0.0, 0.0])
+    client = _notes(workspace)
+
+    assert dual_write.backfill_one_collection("notes")["rows_written"] == 2
+    phase.phase = state.PHASE_CUTOVER
+    done = cutover.post_apply_hook()
+
+    assert done.ok, done.error
+    for name in ("notes", *done.archived_collection_names):
+        assert _texts_and_labels(client.get_collection(name)) == NOTES
+    assert len(done.archived_collection_names) == 1
+
+
+@pytest.mark.parametrize("name, module, constant", [
+    ("literature_inspiration", "fiction_inspiration", "LITERATURE_COLLECTION_NAME"),
+    ("fiction_inspiration", "fiction_inspiration", "FICTION_COLLECTION_NAME"),
+    ("result_cache", "result_cache", "_COLLECTION_NAME"),
+    ("skill_records", "self_improvement.integrator", "_RECORDS_COLLECTION"),
+    ("team_shared", "", ""),
+])
+def test_rebuilt_main_memory_measures_distance_as_before(workspace, name, module, constant):
+    """Otherwise the same search finds other memories, or none."""
+    from app.memory.source_ledger import append_row, replay_kb
+
+    if module:
+        assert getattr(importlib.import_module(f"app.{module}"), constant) == name
+    append_row("memory", name, "a", "a text", {"k": "v"})
+
+    replay_kb("memory")
+
+    space = (workspace.manager.get_client().get_collection(name).metadata or {}).get("hnsw:space")
+    assert space == ("cosine" if module else None)
+
+
 # ── Uploading fiction again ──────────────────────────────────────────
 
 

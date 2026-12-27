@@ -107,6 +107,15 @@ APPEND_LOCK_FILENAME = ".source_ledger.append.lock"
 GENESIS_HASH = "0" * 64
 _REPLAY_BATCH = 32  # rows per chromadb upsert call during replay
 
+# Collections of the main memory that their owners create to be searched by
+# cosine. The ledger does not say so, and a rebuild has to.
+_COSINE_IN_MEMORY = frozenset({
+    "consolidation_proposals", "fiction_inspiration", "learning_gaps",
+    "literature_inspiration", "meta_agent_recipes", "result_cache",
+    "self_knowledge", "self_ref_exemplars", "skill_records", "tool_registry",
+    "trajectory_index",
+})
+
 
 # ── Per-KB append serialization ──────────────────────────────────────────
 #
@@ -1156,14 +1165,16 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     # A library is searched by cosine, set when its collection is created.
     # Rebuilt without it, relevant passages score too low.
-    options = {} if kb_name == "memory" else {"metadata": dict(COSINE)}
+    def options(collection: str) -> dict:
+        by_cosine = kb_name != "memory" or collection in _COSINE_IN_MEMORY
+        return {"metadata": dict(COSINE)} if by_cosine else {}
 
     # Now flush each collection in batches.
     for col_name, rows in by_col.items():
         if col_name not in result.collections_seen:
             result.collections_seen.append(col_name)
         try:
-            col = client.get_or_create_collection(col_name, **options)
+            col = client.get_or_create_collection(col_name, **options(col_name))
         except Exception as exc:
             logger.warning(
                 "source_ledger.replay_kb: collection %s open failed: %s",
@@ -1237,7 +1248,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     for col_name, gone in deleted.items() if live and since_ts is not None else ():
         try:
-            col = client.get_or_create_collection(col_name, **options)
+            col = client.get_or_create_collection(col_name, **options(col_name))
             with library_lock(kb_name):
                 changes.apply_to(current)
                 gone = [doc_id for doc_id in gone if as_read((col_name, doc_id))]
