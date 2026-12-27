@@ -64,6 +64,11 @@ class WorkspaceItem:
     consumed: bool = False
     metadata: dict = field(default_factory=dict)
 
+    @property
+    def id(self) -> str:
+        """Its name as a SceneItem has it: both kinds are in the scene."""
+        return self.item_id
+
     def to_dict(self) -> dict:
         return {
             "item_id": self.item_id,

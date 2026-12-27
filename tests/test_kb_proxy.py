@@ -42,9 +42,9 @@ def test_proxy_client_is_cached_per_kb():
 
 def _fake_ledger(monkeypatch, sink: dict):
     fake = types.SimpleNamespace(
-        hook_collection_add=lambda kb, col, ids, docs, metas=None: sink.update(add=(kb, col, ids, docs, metas)),
-        hook_collection_update=lambda kb, col, ids, docs=None, metas=None: sink.update(update=(kb, col, ids, docs, metas)),
-        hook_collection_delete=lambda kb, col, ids: sink.update(delete=(kb, col, ids)),
+        hook_collection_add=lambda kb, col, ids, docs, metas=None: sink.update(add=(kb, col, ids, docs, metas)) or len(ids),
+        hook_collection_update=lambda kb, col, ids, docs=None, metas=None: sink.update(update=(kb, col, ids, docs, metas)) or len(ids),
+        hook_collection_delete=lambda kb, col, ids: sink.update(delete=(kb, col, ids)) or len(ids),
         worker_write=lambda kb: contextlib.nullcontext(0.0),
     )
     monkeypatch.setitem(sys.modules, "app.memory.source_ledger", fake)

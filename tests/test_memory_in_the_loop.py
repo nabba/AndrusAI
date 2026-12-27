@@ -107,6 +107,33 @@ def test_the_reminder_is_about_the_task_and_not_its_reference_data(tiers):
     assert '"assignment": crew_task,' in commander.read_text()
 
 
+def test_what_expects_something_of_the_task_reads_the_reminder(tiers):
+    from app.subia.prediction.cache import _scene_topics
+    from app.subia.prediction.llm_predict import _scene_summary
+
+    _remember(tiers)
+    scenes: list[list] = []
+    loop = _loop(tiers)
+    predict = loop._predict_fn
+    loop._predict_fn = lambda ctx: scenes.append(ctx["scene"]) or predict(ctx)
+
+    _context(loop, TASK)
+
+    assert SIMILAR[:40] in _scene_summary(scenes[0])
+    assert any(SIMILAR[:20] in topic for topic in _scene_topics(scenes[0]))
+
+
+def test_after_a_reminder_time_still_moves_on(tiers):
+    _remember(tiers)
+    loop = _loop(tiers)
+    _context(loop, TASK)
+    moments = len(loop.kernel.specious_present.retention)
+
+    _context(loop, OTHER)
+
+    assert len(loop.kernel.specious_present.retention) == moments + 1
+
+
 def test_a_reminder_leaves_with_its_task(tiers):
     _remember(tiers)
     loop = _loop(tiers)

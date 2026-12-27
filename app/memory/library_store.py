@@ -231,14 +231,15 @@ def replace_passages(
                 metadatas=metadatas[part],
                 embeddings=embeddings[part],
             )
-            _note_added(kb, col.name, ids[part], passages[part], metadatas[part])
+            if not _notes_itself(col):
+                _note_added(kb, col.name, ids[part], passages[part], metadatas[part])
         delete_passages(kb, col, old_ids)
     return len(ids)
 
 
 def matching_ids(col: Any, where: dict) -> list[str]:
     """Ids of the passages whose labels match ``where``."""
-    if hasattr(col, "ids_where"):      # in a worker process
+    if _notes_itself(col):
         return col.ids_where(where)
     found = col.get(where=where, include=[]) or {}
     return list(found.get("ids") or [])
@@ -251,7 +252,8 @@ def delete_passages(kb: str, col: Any, ids: list[str]) -> int:
     if not ids:
         return 0
     with library_lock(kb):
-        _note_deleted(kb, col.name, ids)
+        if not _notes_itself(col):
+            _note_deleted(kb, col.name, ids)
         col.delete(ids=ids)
     return len(ids)
 
@@ -282,7 +284,8 @@ def update_labels(kb: str, col: Any, doc_ids: list[str], changes: dict) -> list[
                 continue
             labels = [{**(old or {}), **changes} for old in found["metadatas"]]
             col.update(ids=ids, metadatas=labels)
-            if hook_collection_update(kb, col.name, ids, metadatas=labels) < len(ids):
+            if not _notes_itself(col) and hook_collection_update(
+                    kb, col.name, ids, metadatas=labels) < len(ids):
                 logger.error("library_store: %s label change not in ledger", kb)
         updated += labels
     return updated
@@ -296,7 +299,7 @@ def empty_collection(kb: str, client: Any, col: Any) -> Any:
     """
     from app.memory.source_ledger import surviving_ids
 
-    if hasattr(col, "ids_where"):      # a worker process cannot drop it
+    if _notes_itself(col):      # a worker process cannot drop it
         delete_passages(kb, col, col.ids_where({}))
         return col
     name = col.name
@@ -308,6 +311,12 @@ def empty_collection(kb: str, client: Any, col: Any) -> Any:
         _note_deleted(kb, name, sorted(ids))
         client.delete_collection(name)
         return client.get_or_create_collection(name=name, metadata=dict(COSINE))
+
+
+def _notes_itself(col: Any) -> bool:
+    """Whether this is a worker process, whose writes all go to the ledger. A row
+    noted beside them would not be marked as waiting for the gateway."""
+    return hasattr(col, "ids_where")
 
 
 def _note_added(

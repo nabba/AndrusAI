@@ -169,10 +169,20 @@ class _ProxyCollection:
             return dict(_EMPTY_GET)
 
     # ── writes (ledger-first; local + durable; never silently drop) ───────
+    def _check_noted(self, noted: int, wanted: int) -> None:
+        """The ledger is all a worker writes to. What is not there is lost."""
+        if noted < wanted:
+            raise RuntimeError(
+                f"{self._kb}: the ledger took {noted} of {wanted} changes")
+
     def add(self, *, ids=None, documents=None, metadatas=None, embeddings=None, **_ignored):
         from app.memory import source_ledger
         with source_ledger.worker_write(self._kb) as since:
-            source_ledger.hook_collection_add(self._kb, self.name, _as_list(ids), _as_list(documents), metadatas)
+            ids, documents = _as_list(ids), _as_list(documents)
+            self._check_noted(
+                source_ledger.hook_collection_add(
+                    self._kb, self.name, ids, documents, metadatas),
+                sum(bool(text) for text in documents[:len(ids)]))  # it skips empty ones
         _trigger_replay(self._kb, since)
 
     def upsert(self, *, ids=None, documents=None, metadatas=None, embeddings=None, **_ignored):
@@ -184,7 +194,9 @@ class _ProxyCollection:
     def update(self, *, ids=None, documents=None, metadatas=None, **_ignored):
         from app.memory import source_ledger
         with source_ledger.worker_write(self._kb) as since:
-            source_ledger.hook_collection_update(self._kb, self.name, _as_list(ids), documents, metadatas)
+            ids = _as_list(ids)
+            self._check_noted(source_ledger.hook_collection_update(
+                self._kb, self.name, ids, documents, metadatas), len(ids))
         _trigger_replay(self._kb, since)
 
     def delete(self, *, ids=None, where: Optional[dict] = None, **_ignored):
@@ -198,7 +210,8 @@ class _ProxyCollection:
                 return  # nothing matched
         if target_ids:
             with source_ledger.worker_write(self._kb) as since:
-                source_ledger.hook_collection_delete(self._kb, self.name, target_ids)
+                self._check_noted(source_ledger.hook_collection_delete(
+                    self._kb, self.name, target_ids), len(target_ids))
             _trigger_replay(self._kb, since)
 
 

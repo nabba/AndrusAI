@@ -1521,6 +1521,43 @@ def test_a_worker_write_is_marked_as_waiting_on_the_disk_first(worker, monkeypat
     assert steps[:3] == ["file", "folder", "ledger"]
 
 
+@pytest.mark.parametrize("write", [
+    lambda col: col.add(ids=["p2"], documents=["two"], metadatas=[{"n": 2}]),
+    lambda col: col.upsert(ids=["p1"], documents=["new"], metadatas=[{"n": 2}]),
+    lambda col: col.update(ids=["p1"], metadatas=[{"n": 2}]),
+    lambda col: col.delete(ids=["p1"]),
+], ids=["add", "upsert", "update", "delete"])
+def test_a_worker_is_told_when_its_write_is_lost(worker, monkeypatch, write):
+    from app.memory import source_ledger
+    from app.memory.library_store import write_passages
+
+    write_passages("philosophy", worker.store._collection, ["p1"], ["one"], [{"n": 1}])
+    monkeypatch.setattr(source_ledger, "_safe_append", _disk_full)
+
+    with pytest.raises((OSError, RuntimeError)):
+        write(worker.collection)
+
+
+def test_all_a_worker_notes_of_a_text_is_marked_as_waiting(worker, monkeypatch):
+    """A row noted before the mark would be forgotten if the worker stopped."""
+    from app.memory import source_ledger
+    from app.memory.library_store import delete_passages, update_labels, write_passages
+
+    write_passages("philosophy", worker.store._collection, ["p1", "p2"],
+                   ["one", "two"], [{"n": 1}, {"n": 2}])
+    worker.gateway.replays = False
+    marks: list[int] = []
+    append = source_ledger._safe_append
+    monkeypatch.setattr(source_ledger, "_safe_append", lambda *args, **kwargs: (
+        marks.append(len(source_ledger.waiting_writes("philosophy"))), append(*args, **kwargs))[1])
+
+    delete_passages("philosophy", worker.collection, ["p1"])
+    update_labels("philosophy", worker.collection, ["p2"], {"n": 3})
+    write_passages("philosophy", worker.collection, ["p3"], ["three"], [{"n": 4}])
+
+    assert marks == [1, 2, 3]
+
+
 def test_when_the_waiting_writes_cannot_be_read_everything_is_replayed(worker):
     from app.memory import source_ledger as ledger
     from app.memory.library_store import write_passages

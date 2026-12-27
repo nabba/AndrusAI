@@ -150,6 +150,11 @@ def _values(beliefs: sqlite3.Connection) -> list[str]:
      "Tallinna Kaubamaja share price was €9.80 on April 14, 2022."),
     ("Deutsche Bank share price was €10.10 on April 14, 2022.", "actually it's €11.20",
      "Deutsche Telekom share price was €17.00 on April 14, 2022."),
+    # one name is the end or the beginning of the other
+    ("Bank of China share price was €0.40 on April 14, 2022.", "actually it's €0.45",
+     "Agricultural Bank of China share price was €0.38 on April 14, 2022."),
+    ("The share price of Bank of China was €0.40 on April 14, 2022.", "actually it's €0.45",
+     "The share price of Bank of the West was €9.80 on April 14, 2022."),
     # the name of the source is not the name of the company
     ("According to Nasdaq Baltic, Tallink share price was €0.65 on April 14, 2022.",
      CORRECTION,

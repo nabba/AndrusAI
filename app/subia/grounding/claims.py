@@ -133,6 +133,8 @@ _NOT_A_NAME = re.compile(
     )""",
     re.VERBOSE | re.IGNORECASE,
 )
+# "Bank of China", "Bank of the West", "Banco de Chile".
+_JOINS_NAMES = frozenset("of the de del della der den des di do du la van von für".split())
 # Words a company may be called with or without. Alone they name nobody.
 _COMPANY_WORDS = frozenset(
     "grupp group as asa ab oy oyj abp plc inc corp corporation ltd limited llc"
@@ -194,10 +196,17 @@ def _words(clause: str) -> list[str]:
 
 def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str:
     name: list[str] = []
+    joining: list[str] = []
     for word in words:
+        if name and word in _JOINS_NAMES:
+            joining.append(word)
+            continue
         if not word[0].isupper() or _NOT_A_NAME.fullmatch(word):
             break
-        name.append(word)
+        if joining == ["the"] or (joining and word.lower() in _COMPANY_WORDS):
+            break
+        name += [*joining, word]
+        joining = []
     if not name and loose and words and not _NOT_A_NAME.fullmatch(words[0]):
         name = words[:1]
     if backwards:

@@ -676,7 +676,7 @@ class SubIALoop:
         prediction = self._predict_fn({
             "agent_role": agent_role,
             "task_description": task_description,
-            "scene": list(self.kernel.scene),
+            "scene": [self._for_prediction(item) for item in self.kernel.scene],
             "self_state": self.kernel.self_state,
             "homeostasis": self.kernel.homeostasis,
             "prediction_history": list(self.kernel.predictions)[
@@ -688,6 +688,16 @@ class SubIALoop:
             "prediction_id": getattr(prediction, "id", ""),
             "confidence": getattr(prediction, "confidence", 0.5),
         }
+
+    def _for_prediction(self, item: object) -> object:
+        """A reminder as a SceneItem, which is all the prediction reads. In the
+        scene itself it stays what it is: as a SceneItem it would be felt."""
+        if getattr(item, "item_id", "") not in self._reminder_ids:
+            return item
+        return SceneItem(
+            id=item.item_id, source=item.source_channel,
+            content_ref=item.metadata["content_ref"], summary=item.content,
+            salience=item.salience_score, entered_at="")
 
     def _step_cascade(self) -> dict:
         """Step 5b: cascade tier modulation via subia.prediction.cascade.
