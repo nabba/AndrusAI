@@ -32,8 +32,10 @@ Output layout::
       neo4j/neo4j-YYYYMMDDTHHMMSSZ.dump             # host
       chromadb/chromadb-YYYYMMDDTHHMMSSZ.tar.gz     # gateway
 
-Retention: ``DB_BACKUP_RETENTION_DAYS`` (default 30). Manifest never
-deletes its history; only the actual archive files are purged.
+Retention: ``DB_BACKUP_RETENTION_DAYS`` (default 30). A component's old
+archives are purged only after a run that made a new one, and its newest
+seven always stay. Manifest never deletes its history; only the actual
+archive files are purged.
 
 The engine never raises — every step is guarded. A failed step
 records its error in the manifest and a partial run still yields
@@ -65,6 +67,8 @@ try:
 except Exception:
     _CHROMA_DATA_DIR = Path("/app/workspace/memory")  # contains chroma sub-dir
 _DEFAULT_RETENTION_DAYS = 30
+# The newest copies of each component stay, however old they are.
+_MIN_COPIES = 7
 
 
 def _retention_days() -> int:
@@ -300,18 +304,25 @@ def _backup_chromadb(now_ts: str) -> dict:
     return out
 
 
-def _purge_old_archives(retention_days: int) -> dict:
-    """Delete archive files older than retention_days. Manifest preserved."""
+def _purge_old_archives(retention_days: int, components: list[str]) -> dict:
+    """Delete archive files older than retention_days. Manifest preserved.
+
+    ``components`` are those with a new copy from this run. The others keep
+    all their files: while backups fail, the old copies are the only ones
+    there are. Same rule as deploy/scripts/backup.sh.
+    """
     summary = {"deleted": 0, "bytes_freed": 0, "errors": 0}
     cutoff = time.time() - retention_days * 24 * 3600
-    for sub in ("postgres", "neo4j", "chromadb"):
+    for sub in components:
         d = _BACKUP_ROOT / sub
         if not d.exists():
             continue
         try:
-            for f in d.iterdir():
-                if not f.is_file():
-                    continue
+            newest_first = sorted(
+                (f for f in d.iterdir() if f.is_file()),
+                key=lambda f: f.stat().st_mtime, reverse=True,
+            )
+            for f in newest_first[_MIN_COPIES:]:
                 try:
                     if f.stat().st_mtime > cutoff:
                         continue
@@ -359,7 +370,11 @@ def run_backup() -> dict:
     pg = _backup_postgres(now_ts)
     n4j = _backup_neo4j(now_ts)
     chr_ = _backup_chromadb(now_ts)
-    purge = _purge_old_archives(_retention_days())
+    purge = _purge_old_archives(_retention_days(), [
+        name
+        for name, part in (("postgres", pg), ("neo4j", n4j), ("chromadb", chr_))
+        if part["ok"] and not part.get("skipped")
+    ])
 
     completed = datetime.now(timezone.utc)
     entry = {

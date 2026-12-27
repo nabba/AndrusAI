@@ -1,0 +1,97 @@
+"""deploy/scripts/backup.sh must not delete the last good copies.
+
+It deleted every copy older than 30 days after each run, also when the run
+had made no new one. A month of failed backups would have removed them all.
+The script runs here in a temporary checkout with a stand-in for docker.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "scripts" / "backup.sh"
+DAY = 24 * 3600
+
+DOCKER = """#!/bin/bash
+case "$*" in
+  "compose version") ;;
+  "compose ps -q "*) [ -e "$STATE/down" ] || echo container ;;
+  *pg_dump*|*"database dump"*) [ -e "$STATE/broken" ] && exit 1; echo data ;;
+  *) ;;
+esac
+"""
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("python3") is None,
+    reason="needs bash and python3")
+
+
+@pytest.fixture
+def checkout(tmp_path) -> SimpleNamespace:
+    """A checkout with twenty old copies of each database."""
+    script = tmp_path / "deploy" / "scripts" / "backup.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text(SCRIPT.read_text().replace("/tmp/", f"{tmp_path}/"))
+    (tmp_path / "docker-compose.yml").write_text("services: {}\n")
+    docker = tmp_path / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text(DOCKER)
+    docker.chmod(0o755)
+
+    backups = tmp_path / "workspace" / "backups"
+    for component in ("postgres", "neo4j"):
+        (backups / component).mkdir(parents=True)
+        for age in range(40, 60):
+            copy = backups / component / f"{component}-{age}-days-old"
+            copy.write_text("x")
+            os.utime(copy, (time.time() - age * DAY,) * 2)
+
+    def run(**env: str) -> int:
+        return subprocess.run(
+            ["bash", str(script)], capture_output=True, timeout=60, check=False,
+            env={**os.environ, "PATH": f"{docker.parent}:{os.environ['PATH']}",
+                 "STATE": str(tmp_path), "BACKUP_SKIP_CHROMADB": "1", **env},
+        ).returncode
+
+    def copies(component: str) -> list[str]:
+        return sorted(path.name for path in (backups / component).iterdir())
+
+    return SimpleNamespace(run=run, copies=copies, state=tmp_path)
+
+
+@pytest.mark.parametrize("trouble", ["down", "broken"])
+def test_a_failed_run_deletes_nothing(checkout, trouble):
+    (checkout.state / trouble).touch()
+
+    assert checkout.run() == 1
+
+    assert len(checkout.copies("postgres")) == 20
+    assert len(checkout.copies("neo4j")) == 20
+
+
+def test_a_good_run_keeps_the_newest_seven(checkout):
+    assert checkout.run() == 0
+
+    for component in ("postgres", "neo4j"):
+        left = checkout.copies(component)
+        assert len(left) == 7
+        assert [name for name in left if name.endswith("-old")] == [
+            f"{component}-{age}-days-old" for age in range(40, 46)]
+
+
+def test_recent_copies_stay_however_many_there_are(checkout):
+    assert checkout.run(DB_BACKUP_RETENTION_DAYS="50") == 0
+    # 40 to 50 days old, and the new one.
+    assert len(checkout.copies("postgres")) == 12
+
+
+def test_a_skipped_database_keeps_its_copies(checkout):
+    assert checkout.run(BACKUP_SKIP_NEO4J="1") == 0
+    assert len(checkout.copies("neo4j")) == 20
+    assert len(checkout.copies("postgres")) == 7

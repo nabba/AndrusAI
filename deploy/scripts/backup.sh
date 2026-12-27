@@ -22,6 +22,9 @@
 # freshness monitor's per-component check treats them as deferred
 # rather than failed.
 #
+# Old copies of a component are deleted only when this run made a new one,
+# and the newest ones always stay (see the retention purge below).
+#
 # Exits non-zero if any non-skipped step fails. Manifest entry is
 # still written so the freshness monitor sees the partial run.
 
@@ -257,15 +260,34 @@ tmp.replace(manifest_path)
 PYEOF
 
 # --- Retention purge -----------------------------------------------------
+# While backups fail, the old copies are the only ones there are. So a
+# component keeps all of them unless this run made a new copy, and it always
+# keeps the newest MIN_COPIES, however old. Same rule as
+# app/healing/db_backup.py:_purge_old_archives.
 RETENTION_DAYS="${DB_BACKUP_RETENTION_DAYS:-30}"
-echo ">> Purging archives older than ${RETENTION_DAYS} days"
+MIN_COPIES=7
 PURGED=0
-for sub in postgres neo4j chromadb; do
+
+_purge_component() {
+    # $1=subdirectory $2=ok flag (0/1) $3=skipped flag (0/1)
+    local dir="${BACKUP_ROOT}/$1" f
+    if [[ "$2" -ne 1 || "$3" -eq 1 ]]; then
+        echo "  $1: no new copy in this run, all old copies kept"
+        return 0
+    fi
+    # Newest first; the names hold a timestamp and no spaces.
     while IFS= read -r f; do
-        [[ -z "$f" ]] && continue
-        rm -f "$f" && PURGED=$((PURGED + 1))
-    done < <(find "${BACKUP_ROOT}/${sub}" -type f -mtime +${RETENTION_DAYS} 2>/dev/null)
-done
+        [[ -n "$f" && -f "$dir/$f" ]] || continue
+        [[ -n "$(find "$dir/$f" -mtime "+${RETENTION_DAYS}" 2>/dev/null)" ]] || continue
+        rm -f "$dir/$f" && PURGED=$((PURGED + 1))
+    done < <(ls -1t "$dir" 2>/dev/null | tail -n "+$((MIN_COPIES + 1))")
+    return 0
+}
+
+echo ">> Purging archives older than ${RETENTION_DAYS} days"
+_purge_component postgres "$PG_OK" "$PG_SKIPPED"
+_purge_component neo4j "$NEO_OK" "$NEO_SKIPPED"
+_purge_component chromadb "$CHR_OK" "$CHR_SKIPPED"
 echo "  Purged: $PURGED file(s)"
 
 _status_label() {
