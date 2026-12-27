@@ -197,7 +197,9 @@ class TestCompressedPreTask:
             ],
         )
         step_names = [s.step for s in result.steps]
-        assert step_names == ["1_perceive", "2_feel", "3_attend"]
+        # The quick bind stands in for steps 4 to 6. With an item in the scene
+        # it used to fail without a word.
+        assert step_names == ["1_perceive", "2_feel", "3_attend", "3b_quick_bind"]
         assert result.loop_type == "compressed"
         assert result.context_for_agent["loop_type"] == "compressed"
 
