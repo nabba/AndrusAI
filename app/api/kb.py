@@ -101,6 +101,13 @@ async def kb_upload(
     Refuses duplicates by default — pass ``overwrite=true`` (form field
     or query param) to replace an existing copy.
     """
+    from app.api.kb_dedup import upload_turn
+    async with upload_turn("knowledge"):
+        return await _store_upload(file, category, overwrite)
+
+
+async def _store_upload(file: UploadFile, category: str, overwrite: bool) -> dict:
+    """Check and store one uploaded file. Call it in ``upload_turn``."""
     import tempfile
 
     from app.knowledge_base.vectorstore import UPLOAD_PREFIX, SeveralDocuments
@@ -159,6 +166,7 @@ async def kb_upload(
         result = await asyncio.to_thread(
             store.add_document, tmp_path, category=category,
             replaces=dup.existing_filename if dup else None,
+            uploaded=True,
         )
 
         if not result.success:

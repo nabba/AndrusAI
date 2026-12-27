@@ -47,7 +47,7 @@ async def _process_one_upload(
 
     # ── Duplicate check (2026-04-26) ─────────────────────────────────
     import asyncio as _asyncio_dup
-    from app.api.kb_dedup import find_duplicate, put_back
+    from app.api.kb_dedup import find_duplicate
     try:
         from app.episteme.vectorstore import get_store as _get_episteme_store
         col = getattr(_get_episteme_store(), "_collection", None)
@@ -81,11 +81,8 @@ async def _process_one_upload(
         )
         text = frontmatter + text
 
-    previous = dest.read_bytes() if dest.exists() else None
-    dest.write_text(text, encoding="utf-8")
-
     try:
-        # 2026-04-26: ingest_file is a SYNC operation (chunk + embed +
+        # 2026-04-26: ingest_content is a SYNC operation (chunk + embed +
         # ChromaDB write) that for a large research PDF takes 30-90s.
         # Calling it directly from an `async def` handler freezes the
         # asyncio event loop for the whole duration — every OTHER
@@ -94,13 +91,14 @@ async def _process_one_upload(
         # timeout" + cascading "Failed to load" cards across all KBs.
         # Philosophy + fiction handlers already use asyncio.to_thread;
         # this fix brings episteme into line.
-        from app.episteme.ingestion import ingest_file
+        from app.episteme.ingestion import ingest_content
         import asyncio as _asyncio
-        chunks = await _asyncio.to_thread(ingest_file, dest)
+        chunks = await _asyncio.to_thread(ingest_content, text, safe_name)
         if not chunks:
             raise ValueError("The text is too short to store.")
+        # Saved only now: a text that was not stored must not replace the old file.
+        dest.write_text(text, encoding="utf-8")
     except Exception as e:
-        put_back(dest, previous)
         logger.error("Ingestion failed for %s: %s", safe_name, e)
         return {"filename": safe_name, "error": str(e)[:200], "chunks_created": 0}
 
@@ -146,12 +144,14 @@ async def upload_texts(
     paper_type, etc.) apply as defaults — files with YAML frontmatter
     override them per-file. Duplicates are refused unless ``overwrite=true``.
     """
+    from app.api.kb_dedup import upload_turn
     results = []
     for f in file:
-        result = await _process_one_upload(
-            f, author, paper_type, domain, epistemic_status, date, title,
-            overwrite=overwrite,
-        )
+        async with upload_turn("episteme"):
+            result = await _process_one_upload(
+                f, author, paper_type, domain, epistemic_status, date, title,
+                overwrite=overwrite,
+            )
         results.append(result)
 
     total_chunks = sum(r.get("chunks_created", 0) for r in results)

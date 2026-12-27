@@ -2,7 +2,8 @@
 
 A stored figure may only call another one wrong when both are certainly about
 the same day and certainly differ. So a day that cannot be read is ``VAGUE``,
-not missing, and an amount that can be read in two ways keeps both readings.
+not missing, and an amount that may be read in another way is never held against
+the other reading.
 
 Infrastructure-level. Not agent-modifiable.
 """
@@ -141,16 +142,24 @@ def currency_of(amount: str) -> str:
     return _SYMBOLS.get(sign, sign.upper())
 
 
-def _readings(amount: str) -> set[float]:
-    """The numbers an amount can mean. "1.250" is 1.25 or 1250."""
+def _readings(amount: str) -> tuple[set[float], set[float]]:
+    """The numbers an amount means, and those it could mean instead.
+
+    "1.250" is 1.25 or 1250. "14 250" is one number, but the 14 can belong to
+    the words before it. Not in "€14 250", and not in "1 000": nobody writes a
+    number "000".
+    """
     match = AMOUNT.search(amount)
     if match is None:
-        return set()
+        return set(), set()
     scale = _SCALES.get((match["word"] or match["letter"] or "").lower(), 1.0)
     groups = re.split(_SPACE, match["number"])
-    # "14 250" is one number, unless the 14 belongs to the words before it.
-    numbers = {"".join(groups), groups[-1]}
-    return {value * scale for number in numbers for value in _read(number)}
+    shorter = "" if match["before"] else "".join(groups[1:])
+    return (
+        {value * scale for value in _read("".join(groups))},
+        {value * scale for value in _read(shorter)}
+        if shorter and shorter[0] != "0" else set(),
+    )
 
 
 def _read(number: str) -> set[float]:
@@ -170,12 +179,18 @@ def _read(number: str) -> set[float]:
 
 
 def same_amount(one: str, other: str) -> bool | None:
-    """Whether two amounts are equal (within 1%). None when they cannot be
-    compared: unreadable, or in different currencies."""
+    """Whether two amounts are equal (within 1%). None when that cannot be
+    said: unreadable, in different currencies, or equal in one reading only."""
     currencies = {currency_of(one), currency_of(other)} - {""}
-    left, right = _readings(one), _readings(other)
+    (left, left_too), (right, right_too) = _readings(one), _readings(other)
     if len(currencies) > 1 or not left or not right:
         return None
+    if _any_equal(left, right):
+        return True
+    return None if _any_equal(left | left_too, right | right_too) else False
+
+
+def _any_equal(left: set[float], right: set[float]) -> bool:
     return any(
         a == b or abs(a - b) / max(abs(a), abs(b)) < 0.01
         for a in left for b in right

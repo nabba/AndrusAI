@@ -16,6 +16,7 @@ import pytest
 import app.control_plane.db as db
 from app.subia.belief.store import BeliefStore
 from app.subia.grounding.belief_adapter import Phase2BeliefAdapter
+from app.subia.grounding.notation import same_amount
 from app.subia.grounding.pipeline import GroundingPipeline, GroundingPipelineConfig
 from app.subia.grounding.rewriter import GroundingDecision
 from app.subia.grounding.source_registry import SourceRegistry
@@ -198,6 +199,31 @@ def test_a_day_is_the_same_day_however_it_is_written(beliefs, pipeline, day):
 
     assert pipeline().check_egress(SAID).decision == GroundingDecision.BLOCK
     assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+
+
+@pytest.mark.parametrize("one, other, same", [
+    ("€1 000 million", "€0 million", False),
+    ("1 000 million", "0 million", False),
+    ("€14 250", "€250", False),
+    ("€14 250", "€14,250", True),
+    ("1 250 million", "€1.25 billion", True),
+    # "on April 14 250 million EUR": the 14 can be the end of a day
+    ("14 250 million EUR", "250 million EUR", None),
+    ("14 250 000 EUR", "250 000 EUR", None),
+    ("€5", "$5", None),
+])
+def test_an_unclear_amount_neither_confirms_nor_contradicts(one, other, same):
+    assert same_amount(one, other) is same
+    assert same_amount(other, one) is same
+
+
+def test_a_billion_does_not_confirm_zero(beliefs, pipeline):
+    said = "Tallink revenue was €700 million in Q3 2024."
+    _teach(pipeline, said, "actually it's €1 000 million")
+
+    for wrong in ("€0 million", "€0"):
+        result = pipeline().check_egress(said.replace("€700 million", wrong))
+        assert result.decision == GroundingDecision.BLOCK
 
 
 @pytest.mark.parametrize("corrected, repeated", [

@@ -81,8 +81,9 @@ def warn_on_mismatch(col: Any, name: str) -> tuple[int, int] | None:
         return None
     logger.error(
         "ChromaDB: dimension mismatch in '%s' (stored=%d, model=%d). The "
-        "collection is kept, but cannot be searched or added to until it is "
-        "rebuilt with the current model (python -m app.memory.chromadb_rebuild).",
+        "collection is kept, but cannot be searched or added to. Set the "
+        "embedding model back, or rebuild the library from its ledger: "
+        "docs/MEMORY_ARCHITECTURE.md 3.6.",
         name, *mismatch,
     )
     return mismatch

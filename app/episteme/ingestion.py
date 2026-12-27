@@ -117,32 +117,41 @@ def ingest_file(
     store: EpistemeStore | None = None,
 ) -> int:
     """Ingest a single .md file into the episteme vector store."""
+    return ingest_content(
+        filepath.read_text(encoding="utf-8"), filepath.name, store)
+
+
+def ingest_content(
+    content: str,
+    filename: str,
+    store: EpistemeStore | None = None,
+) -> int:
+    """Ingest the content of a .md file, with its frontmatter if it has any."""
     if store is None:
         store = get_store()
 
-    logger.info("Episteme ingestion: processing %s", filepath.name)
+    logger.info("Episteme ingestion: processing %s", filename)
 
-    content = filepath.read_text(encoding="utf-8")
     if not content.strip():
-        logger.warning("Skipping empty file: %s", filepath.name)
+        logger.warning("Skipping empty file: %s", filename)
         return 0
 
     metadata, body = extract_frontmatter(content)
 
     base_meta = {
-        "source_file": filepath.name,
+        "source_file": filename,
         "author": str(metadata.get("author", "Unknown")),
         "paper_type": str(metadata.get("paper_type", "unknown")),
         "domain": str(metadata.get("domain", "general")),
         "epistemic_status": str(metadata.get("epistemic_status", "theoretical")),
         "date": str(metadata.get("date", "")),
         "title": str(metadata.get("title",
-                     filepath.stem.replace("_", " ").replace("-", " ").title())),
+                     Path(filename).stem.replace("_", " ").replace("-", " ").title())),
     }
 
     raw_chunks = chunk_text(body)
     if not raw_chunks:
-        logger.warning("No chunks produced from: %s", filepath.name)
+        logger.warning("No chunks produced from: %s", filename)
         return 0
 
     chunks = []
@@ -154,11 +163,11 @@ def ingest_file(
         metadatas.append(chunk_meta)
 
     added = store.replace_source(
-        filepath.name, chunks=chunks, metadatas=metadatas,
+        filename, chunks=chunks, metadatas=metadatas,
     )
     logger.info(
         "  -> %d chunks from %s (%s, %s)",
-        added, filepath.name, base_meta["author"], base_meta["paper_type"],
+        added, filename, base_meta["author"], base_meta["paper_type"],
     )
     return added
 

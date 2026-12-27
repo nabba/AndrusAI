@@ -9,7 +9,9 @@ import asyncio
 import hashlib
 import importlib
 import logging
+import tempfile
 import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -469,22 +471,41 @@ def test_a_name_that_several_documents_share_removes_none(workspace):
     with pytest.raises(SeveralDocuments, match="Name one by its path"):
         store.remove_document("readme.txt")
     with pytest.raises(SeveralDocuments):
-        store.add_document(upload, replaces="readme.txt")
+        store.add_document(upload, replaces="readme.txt", uploaded=True)
     assert _texts(store) == before
 
     assert store.remove_document(first) > 0
     assert all("pears" in text for text in _texts(store))
 
 
-def test_uploads_under_one_name_are_versions_of_one_document(workspace):
+def test_uploads_under_one_name_are_versions_of_one_document(workspace, monkeypatch):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(workspace.root))
     store = _open("knowledge", workspace.root)
-    for folder, topic in (("kb_upload_1", "apples"), ("kb_upload_2", "pears")):
-        store.add_document(_document(workspace.root / folder, "readme.txt", topic))
+    # Stored before uploads were labelled: known by the folder mkdtemp makes.
+    store.add_document(
+        _document(workspace.root / "kb_upload_ab1_9xyz", "readme.txt", "apples"))
+    store.add_document(
+        _document(workspace.root / "second", "readme.txt", "pears"), uploaded=True)
 
-    newest = _document(workspace.root / "kb_upload_3", "readme.txt", "plums")
-    assert store.add_document(newest, replaces="readme.txt").success
+    newest = _document(workspace.root / "third", "readme.txt", "plums")
+    assert store.add_document(newest, replaces="readme.txt", uploaded=True).success
 
     assert all("plums" in text for text in _texts(store))
+
+
+def test_a_folder_that_is_called_like_an_upload_is_not_one(workspace, monkeypatch):
+    from app.knowledge_base.vectorstore import SeveralDocuments
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(workspace.root / "tmp"))
+    store = _open("knowledge", workspace.root)
+    for folder, topic in (("kb_upload_2024", "apples"), ("kb_upload_archives", "pears")):
+        store.add_document(_document(workspace.root / folder, "readme.txt", topic))
+    before = _texts(store)
+
+    with pytest.raises(SeveralDocuments):
+        store.remove_document("readme.txt")
+
+    assert _texts(store) == before
 
 
 def test_a_new_version_does_not_overwrite_the_old_one_before_it_is_complete(
@@ -522,16 +543,90 @@ def test_a_document_without_text_replaces_nothing(workspace):
     assert _texts(store) == before
 
 
-def test_an_upload_that_was_not_stored_leaves_the_file_as_it_was(tmp_path):
-    from app.api.kb_dedup import put_back
+@pytest.fixture
+def upload(workspace, monkeypatch) -> Callable[..., Awaitable[dict]]:
+    """Sends a text to the upload route of a library."""
+    pytest.importorskip("fastapi")
+    from app import fiction_inspiration
+    from app.api import fiction, kb
+    from app.episteme import api as episteme
+    from app.philosophy import api as philosophy
 
-    old, new = tmp_path / "old.md", tmp_path / "new.md"
-    old.write_text("replacement")
-    new.write_text("first upload")
-    put_back(old, b"original")
-    put_back(new, None)
-    assert old.read_text() == "original"
-    assert not new.exists()
+    for route in (episteme, philosophy):
+        library = route.__name__.split(".")[1]
+        monkeypatch.setattr(route.config, "TEXTS_DIR", str(workspace.root / f"{library}_texts"))
+        vectorstore = importlib.import_module(f"app.{library}.vectorstore")
+        ingestion = importlib.import_module(f"app.{library}.ingestion")
+        store = _open(library, workspace.root)
+        for module in (vectorstore, ingestion):
+            monkeypatch.setattr(module, "get_store", lambda store=store: store)
+    monkeypatch.setattr(episteme, "_report_async", lambda: None)
+    monkeypatch.setattr(philosophy, "_report_stats_async", lambda: None)
+    knowledge = _open("knowledge", workspace.root)
+    monkeypatch.setattr(kb, "_get_kb_store", lambda: knowledge)
+
+    books = workspace.manager.get_client().get_or_create_collection("fiction_inspiration")
+
+    def ingest_book(path: Path, _concepts: bool) -> dict:
+        text = path.read_text()
+        books.upsert(ids=["p1"], documents=[text], embeddings=[workspace.manager.embed(text)],
+                     metadatas=[{"source_file": path.name, "ingested_at": text}])
+        return {"ingested": 1}
+
+    monkeypatch.setattr(fiction_inspiration, "_get_collection", lambda: books)
+    monkeypatch.setattr(fiction_inspiration, "ingest_book", ingest_book)
+    monkeypatch.setattr(fiction_inspiration, "_report_fiction_status", lambda: None,
+                        raising=False)
+    monkeypatch.setattr(fiction, "FICTION_LIBRARY_DIR", workspace.root)
+    monkeypatch.setattr(fiction, "FICTION_TEXTS_DIR", workspace.root / "fiction_texts")
+
+    async def send(library: str, topic: str, overwrite: bool = False) -> dict:
+        async def read() -> bytes:
+            return (f"The {topic} text says something about {topic}. " * 40).encode()
+
+        file = SimpleNamespace(filename="guide.md", read=read)
+        if library == "episteme":
+            return await episteme.upload_texts(
+                [file], "Unknown", "unknown", "general", "theoretical", "", "", overwrite)
+        if library == "philosophy":
+            return await philosophy.upload_philosophy_text(file, "", "", "", "", overwrite)
+        if library == "fiction":
+            return await fiction.upload_fiction_text(file, "", "", "", overwrite)
+        return await kb.kb_upload(file, "general", overwrite)
+
+    return send
+
+
+@pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction"])
+def test_an_upload_that_is_not_stored_touches_no_file(workspace, upload, library):
+    from fastapi import HTTPException
+
+    file = workspace.root / f"{library}_texts" / "guide.md"
+    asyncio.run(upload(library, "apples"))
+    saved = file.read_text()
+    assert "apples" in saved
+
+    workspace.break_embedding()
+    with pytest.raises(HTTPException):
+        asyncio.run(upload(library, "pears", overwrite=True))
+
+    assert file.read_text() == saved
+
+
+@pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction", "knowledge"])
+def test_of_two_first_uploads_under_one_name_the_second_is_refused(
+        workspace, upload, library):
+    """Otherwise the file of one could stand beside the passages of the other."""
+    from fastapi import HTTPException
+
+    async def both() -> list:
+        return await asyncio.gather(
+            upload(library, "apples"), upload(library, "pears"), return_exceptions=True)
+
+    first, second = asyncio.run(both())
+
+    assert first["chunks_created"] >= 1
+    assert isinstance(second, HTTPException) and second.status_code == 409
 
 
 def test_the_ledger_has_the_new_text_of_an_overwritten_passage(workspace):

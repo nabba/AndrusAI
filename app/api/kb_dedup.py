@@ -32,6 +32,7 @@ checks work even when filenames change.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from dataclasses import dataclass, asdict
@@ -86,15 +87,21 @@ class DuplicateMatch:
         }
 
 
+# ── One upload at a time ──────────────────────────────────────────────────
+
+_TURNS: dict[str, asyncio.Lock] = {}
+
+
+def upload_turn(library: str) -> asyncio.Lock:
+    """Let one upload at a time into a library.
+
+    From the duplicate check until the file is saved. Two uploads under one
+    name could otherwise leave the file of one and the passages of the other.
+    """
+    return _TURNS.setdefault(library, asyncio.Lock())
+
+
 # ── Duplicate lookup ──────────────────────────────────────────────────────
-
-def put_back(path: Path, previous: bytes | None) -> None:
-    """Undo saving an upload that could not be stored in the library."""
-    if previous is None:
-        path.unlink(missing_ok=True)
-    else:
-        path.write_bytes(previous)
-
 
 def find_duplicate(
     *,

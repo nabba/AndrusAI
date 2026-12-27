@@ -77,7 +77,7 @@ class TestUploadHandlersDoNotBlockLoop:
     """
 
     @pytest.mark.parametrize("path,blocking_calls", [
-        ("app/episteme/api.py",      ["ingest_file"]),
+        ("app/episteme/api.py",      ["ingest_content"]),
         ("app/aesthetics/api.py",    ["add_pattern"]),
         ("app/tensions/api.py",      ["add_tension"]),
         ("app/experiential/api.py",  ["add_entry"]),
@@ -116,9 +116,9 @@ class TestUploadHandlersDoNotBlockLoop:
     def test_episteme_upload_uses_to_thread_explicitly(self):
         """The exact line that caused the regression — pin it specifically."""
         text = (REPO / "app" / "episteme" / "api.py").read_text()
-        assert "await _asyncio.to_thread(ingest_file" in text or \
-               "await asyncio.to_thread(ingest_file" in text, (
-            "episteme/api.py:_process_one_upload must wrap ingest_file "
+        assert "await _asyncio.to_thread(ingest_content" in text or \
+               "await asyncio.to_thread(ingest_content" in text, (
+            "episteme/api.py:_process_one_upload must wrap ingest_content "
             "in asyncio.to_thread. Direct sync call freezes the event "
             "loop for the whole 30-90s embed+store and triggers 504s."
         )

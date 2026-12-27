@@ -33,6 +33,23 @@ def _texts_dir() -> Path:
     return p
 
 
+async def _store_text(text: str, safe_name: str, **labels: str) -> int:
+    """Store a text's passages and then its file. Call it in ``upload_turn``."""
+    from app.philosophy.ingestion import ingest_text
+    try:
+        chunks_added = await asyncio.to_thread(
+            ingest_text, text=text, filename=safe_name, **labels,
+        )
+    except Exception as exc:
+        logger.error(f"Philosophy ingestion failed: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
+    if not chunks_added:
+        raise HTTPException(status_code=422, detail="The text is too short to store.")
+    # Saved only now: a text that was not stored must not replace the old file.
+    (_texts_dir() / safe_name).write_text(text, encoding="utf-8")
+    return chunks_added
+
+
 @philosophy_router.post("/upload")
 async def upload_philosophy_text(
     file: UploadFile = File(...),
@@ -73,67 +90,54 @@ async def upload_philosophy_text(
     if len(contents) == 0:
         raise HTTPException(status_code=400, detail="Empty file")
 
-    # ── Duplicate check (2026-04-26) ─────────────────────────────────
-    from app.api.kb_dedup import find_duplicate
-    texts_dir_path = _texts_dir()
-    try:
-        from app.philosophy.vectorstore import get_store
-        col = getattr(get_store(), "_collection", None)
-    except Exception:
-        col = None
-    dup = await asyncio.to_thread(
-        find_duplicate,
-        new_content=contents,
-        new_filename=safe_name,
-        existing_files_dir=texts_dir_path,
-        collection=col,
-        filename_meta_key="source_file",
-    )
-    if dup and not overwrite:
-        raise HTTPException(status_code=409, detail=dup.as_detail())
-    text = contents.decode("utf-8", errors="replace")
+    from app.api.kb_dedup import find_duplicate, upload_turn
+    async with upload_turn("philosophy"):
+        # ── Duplicate check (2026-04-26) ───────────────────────────────
+        texts_dir_path = _texts_dir()
+        try:
+            from app.philosophy.vectorstore import get_store
+            col = getattr(get_store(), "_collection", None)
+        except Exception:
+            col = None
+        dup = await asyncio.to_thread(
+            find_duplicate,
+            new_content=contents,
+            new_filename=safe_name,
+            existing_files_dir=texts_dir_path,
+            collection=col,
+            filename_meta_key="source_file",
+        )
+        if dup and not overwrite:
+            raise HTTPException(status_code=409, detail=dup.as_detail())
+        text = contents.decode("utf-8", errors="replace")
 
-    # If no frontmatter in the file and form fields provided, prepend it
-    if not text.lstrip().startswith("---") and any([author, tradition, era, title]):
-        frontmatter_lines = ["---"]
-        if author:
-            frontmatter_lines.append(f"author: {author}")
-        if tradition:
-            frontmatter_lines.append(f"tradition: {tradition}")
-        if era:
-            frontmatter_lines.append(f"era: {era}")
-        if title:
-            frontmatter_lines.append(f"title: {title}")
-        frontmatter_lines.append("---\n")
-        text = "\n".join(frontmatter_lines) + text
+        # If no frontmatter in the file and form fields provided, prepend it
+        if not text.lstrip().startswith("---") and any([author, tradition, era, title]):
+            frontmatter_lines = ["---"]
+            if author:
+                frontmatter_lines.append(f"author: {author}")
+            if tradition:
+                frontmatter_lines.append(f"tradition: {tradition}")
+            if era:
+                frontmatter_lines.append(f"era: {era}")
+            if title:
+                frontmatter_lines.append(f"title: {title}")
+            frontmatter_lines.append("---\n")
+            text = "\n".join(frontmatter_lines) + text
 
-    try:
-        from app.philosophy.ingestion import ingest_text
-        chunks_added = await asyncio.to_thread(
-            ingest_text,
-            text=text,
-            filename=safe_name,
-            author=author or "Unknown",
-            tradition=tradition or "Unknown",
-            era=era or "Unknown",
+        chunks_added = await _store_text(
+            text, safe_name, author=author or "Unknown",
+            tradition=tradition or "Unknown", era=era or "Unknown",
             title=title or filename,
         )
-    except Exception as exc:
-        logger.exception("Philosophy ingestion failed")
-        logger.error(f"API error: {exc}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal server error")
-    if not chunks_added:
-        raise HTTPException(status_code=422, detail="The text is too short to store.")
-    # Saved only now: a text that was not stored must not replace the old file.
-    (_texts_dir() / safe_name).write_text(text, encoding="utf-8")
 
-    # Ingesting replaced the passages of a text with the same name. A copy of
-    # this text under another name goes only now that the new one is stored.
-    if dup and dup.existing_filename != safe_name:
-        await asyncio.to_thread(
-            get_store().remove_by_source, dup.existing_filename,
-        )
-        (texts_dir_path / dup.existing_filename).unlink(missing_ok=True)
+        # Ingesting replaced the passages of a text with the same name. A copy of
+        # this text under another name goes only now that the new one is stored.
+        if dup and dup.existing_filename != safe_name:
+            await asyncio.to_thread(
+                get_store().remove_by_source, dup.existing_filename,
+            )
+            (texts_dir_path / dup.existing_filename).unlink(missing_ok=True)
 
     # Report stats to Firebase
     try:
@@ -168,25 +172,12 @@ async def upload_philosophy_raw_text(
     if not safe_name.endswith((".md", ".txt")):
         safe_name += ".md"
 
-    try:
-        from app.philosophy.ingestion import ingest_text
-        chunks_added = await asyncio.to_thread(
-            ingest_text,
-            text=text,
-            filename=safe_name,
-            author=author,
-            tradition=tradition,
-            era=era,
+    from app.api.kb_dedup import upload_turn
+    async with upload_turn("philosophy"):
+        chunks_added = await _store_text(
+            text, safe_name, author=author, tradition=tradition, era=era,
             title=title,
         )
-    except Exception as exc:
-        logger.exception("Philosophy text ingestion failed")
-        logger.error(f"API error: {exc}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal server error")
-    if not chunks_added:
-        raise HTTPException(status_code=422, detail="The text is too short to store.")
-    # Saved only now: a text that was not stored must not replace the old file.
-    (_texts_dir() / safe_name).write_text(text, encoding="utf-8")
 
     try:
         _report_stats_async()

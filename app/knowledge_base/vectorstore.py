@@ -7,6 +7,8 @@ All data stored on disk and survives process restarts.
 
 import json
 import logging
+import re
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +39,22 @@ class SeveralDocuments(ValueError):
             f"Several documents are called '{name}'. Name one by its path: "
             + ", ".join(paths)
         )
+
+
+def _is_upload(labels: dict) -> bool:
+    """Whether a passage came from an upload, going by its labels.
+
+    Uploads stored before they were labelled are known by their folder: one
+    that ``mkdtemp`` made in the system's temporary folder, with eight random
+    characters. A folder of the owner's that is only called alike is not one.
+    """
+    if labels.get("uploaded"):
+        return True
+    folder = Path(labels.get("source_path", "")).parent
+    return (
+        folder.parent == Path(tempfile.gettempdir())
+        and re.fullmatch(UPLOAD_PREFIX + "[a-z0-9_]{8}", folder.name) is not None
+    )
 
 
 class KnowledgeStore:
@@ -101,11 +119,14 @@ class KnowledgeStore:
         chunk_size: int = config.CHUNK_SIZE,
         chunk_overlap: int = config.CHUNK_OVERLAP,
         replaces: str | None = None,
+        uploaded: bool = False,
     ) -> IngestionResult:
         """Ingest a document and add its chunks to the knowledge base.
 
         An earlier copy from the same ``source``, and the document named
         ``replaces`` if given, is removed once the new copy is stored.
+        ``uploaded`` says that ``source`` is only a temporary copy, so that the
+        document is known by its file name.
         """
         self._ensure_collection()
         if replaces:
@@ -120,6 +141,9 @@ class KnowledgeStore:
 
         if not result.success or not chunks:
             return result
+        if uploaded:
+            for chunk in chunks:
+                chunk.metadata["uploaded"] = True
 
         from app.memory.library_store import matching_ids, replace_passages
 
@@ -226,12 +250,14 @@ class KnowledgeStore:
         So all uploads under one name are versions of the same document.
         """
         found = self._collection.get(where={"source": name}, include=["metadatas"])
-        paths = {(labels or {}).get("source_path", "") for labels in found["metadatas"]}
-        uploads = {
-            path for path in paths if Path(path).parent.name.startswith(UPLOAD_PREFIX)
+        labels = [entry or {} for entry in found["metadatas"]]
+        documents = {
+            None if _is_upload(entry) else entry.get("source_path", "")
+            for entry in labels
         }
-        if len(paths - uploads) + bool(uploads) > 1:
-            raise SeveralDocuments(name, sorted(paths))
+        if len(documents) > 1:
+            raise SeveralDocuments(
+                name, sorted({entry.get("source_path", "") for entry in labels}))
         return list(found["ids"])
 
     # ─────────────────────────────────────────────

@@ -10,6 +10,8 @@ Mounted in main.py as: app.include_router(fiction_router)
 import asyncio
 import logging
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -84,8 +86,19 @@ async def upload_fiction_text(
     if not content.strip():
         raise HTTPException(400, "File is empty.")
 
+    from app.api.kb_dedup import upload_turn
+    async with upload_turn("fiction"):
+        return await _store_upload(
+            safe_name, content, author, title, theme, overwrite)
+
+
+async def _store_upload(
+    safe_name: str, content: bytes, author: str, title: str, theme: str,
+    overwrite: bool,
+) -> dict[str, Any]:
+    """Store one book and then its file. Call it in ``upload_turn``."""
     # ── Duplicate check (2026-04-26) ─────────────────────────────────
-    from app.api.kb_dedup import find_duplicate, put_back
+    from app.api.kb_dedup import find_duplicate
     try:
         from app.fiction_inspiration import _get_collection
         col = await asyncio.to_thread(_get_collection)
@@ -122,23 +135,23 @@ async def upload_fiction_text(
         fm_lines.append("---")
         text = "\n".join(fm_lines) + "\n\n" + text
 
-    # Save to fiction library
-    dest = FICTION_TEXTS_DIR / safe_name
-    previous = dest.read_bytes() if dest.exists() else None
-    dest.write_text(text, encoding="utf-8")
-
-    # Ingest into ChromaDB
-    try:
-        from app.fiction_inspiration import ingest_book
-        result = await asyncio.to_thread(ingest_book, dest, False)
-        chunks = result.get("ingested", 0)
-    except Exception as e:
-        put_back(dest, previous)
-        logger.error(f"Fiction ingestion failed for {safe_name}: {e}")
-        raise HTTPException(500, f"Ingestion failed: {str(e)[:200]}")
-    if not chunks:
-        put_back(dest, previous)
-        raise HTTPException(422, "The text is too short to store.")
+    # Ingest into ChromaDB from a draft. It becomes the file in the library
+    # only once it is stored: a failed upload must not replace the old file.
+    with tempfile.TemporaryDirectory(prefix="fiction_upload_") as folder:
+        draft = Path(folder) / safe_name
+        draft.write_text(text, encoding="utf-8")
+        try:
+            from app.fiction_inspiration import ingest_book
+            result = await asyncio.to_thread(ingest_book, draft, False)
+            chunks = result.get("ingested", 0)
+        except Exception as e:
+            logger.error(f"Fiction ingestion failed for {safe_name}: {e}")
+            raise HTTPException(500, f"Ingestion failed: {str(e)[:200]}")
+        if not chunks:
+            raise HTTPException(422, "The text is too short to store.")
+        # Moved, not written again: ingest_book adds what it found out about
+        # the book to the file.
+        shutil.move(draft, FICTION_TEXTS_DIR / safe_name)
 
     if replaced:
         await asyncio.to_thread(_drop_replaced, col, replaced, before)
