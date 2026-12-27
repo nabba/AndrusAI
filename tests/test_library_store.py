@@ -910,8 +910,12 @@ def test_a_name_that_several_documents_share_removes_none(workspace):
         store.add_document(upload, replaces="readme.txt", uploaded=True)
     assert _texts(store) == before
 
-    assert store.remove_document(first) > 0
-    assert all("pears" in text for text in _texts(store))
+    # Named by its path, that one goes and the other stays.
+    store.add_document(upload, replaces=first, uploaded=True)
+    assert {word for word in ("apples", "pears", "plums")
+            if any(word in text for text in _texts(store))} == {"pears", "plums"}
+    assert store.remove_document(second) > 0
+    assert all("plums" in text for text in _texts(store))
 
 
 def test_uploads_under_one_name_are_versions_of_one_document(workspace, monkeypatch):
@@ -1262,6 +1266,17 @@ def queue(workspace, upload, monkeypatch) -> Callable[..., dict]:
         return answer
 
     return handle
+
+
+@pytest.mark.parametrize("name", ["guide.md", "texts/guide.md"])
+def test_a_book_and_its_file_are_removed_together_or_not_at_all(workspace, queue, name):
+    from app.api.fiction import remove_book
+
+    queue("fiction", "apples")
+
+    removed = remove_book(name)
+
+    assert bool(removed) != (workspace.root / "fiction_texts" / "guide.md").exists()
 
 
 UPLOADED = ["episteme", "philosophy", "fiction"]

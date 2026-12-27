@@ -267,10 +267,14 @@ def is_per_share(text: str, span: tuple[int, int]) -> bool:
     return bool(_PER_SHARE.match(text, span[1]))
 
 
+def measures_a_share(measure: str) -> bool:
+    """Whether the measure itself is one of a share: "profit per share"."""
+    return measure.endswith(("eps", "per_share"))
+
+
 def for_one_share(figure: Figure) -> Figure:
     """What "profit" is in "profit was €0.20 per share". A price is that anyway."""
-    if figure.topic == "share_price" or figure.measure == "eps" \
-            or figure.measure.endswith("per_share"):
+    if figure.topic == "share_price" or measures_a_share(figure.measure):
         return figure
     return replace(figure, measure=f"{figure.measure}_per_share")
 

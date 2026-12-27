@@ -54,9 +54,14 @@ def _drop_replaced(col: Any, filename: str, before: dict[str, str]) -> None:
 
 
 def _book_files(filename: str) -> list[Path]:
-    """Where a book's file can be: uploads from the queue used to go elsewhere."""
-    name = Path(filename).name
-    return [FICTION_TEXTS_DIR / name, FICTION_LIBRARY_DIR / name]
+    """Where a book's file can be: uploads from the queue used to go elsewhere.
+
+    Nowhere for a name with a folder in it. What is stored of a book is not
+    found by that either, and has to stay together with its file.
+    """
+    if Path(filename).name != filename:
+        return []
+    return [FICTION_TEXTS_DIR / filename, FICTION_LIBRARY_DIR / filename]
 
 
 def save_book(text: str, filename: str, replaces: str | None = None) -> int:

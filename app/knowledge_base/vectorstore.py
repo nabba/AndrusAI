@@ -123,14 +123,15 @@ class KnowledgeStore:
     ) -> IngestionResult:
         """Ingest a document and add its chunks to the knowledge base.
 
-        An earlier copy from the same ``source``, and the document named
-        ``replaces`` if given, is removed once the new copy is stored.
+        An earlier copy from the same ``source``, and the document that
+        ``replaces`` names by path or by file name if given, is removed once
+        the new copy is stored.
         ``uploaded`` says that ``source`` is only a temporary copy, so that the
         document is known by its file name.
         """
         self._ensure_collection()
         if replaces:
-            self._ids_by_name(replaces)  # refuse an ambiguous name before the work
+            self._ids_of(replaces)      # refuse an ambiguous name before the work
         chunks, result = ingest_document(
             source=source,
             category=category,
@@ -150,7 +151,7 @@ class KnowledgeStore:
         def old_ids() -> list[str]:
             ids = matching_ids("knowledge", self._collection, {"source_path": source})
             if replaces:
-                ids += self._ids_by_name(replaces)
+                ids += self._ids_of(replaces)
             if ids:
                 logger.info(f"Source '{replaces or source}' already exists. Replacing.")
             return ids
@@ -227,21 +228,26 @@ class KnowledgeStore:
     def remove_document(self, source: str) -> int:
         """Remove all chunks of a document, named by path or by file name.
 
-        Lists show the file name only, so a name that is no known path is
-        looked up as a file name. Raises ``SeveralDocuments`` if more than one
-        document has that name.
+        Raises ``SeveralDocuments`` if more than one document has that name.
         """
-        from app.memory.library_store import delete_passages, matching_ids
+        from app.memory.library_store import delete_passages
 
         self._ensure_collection()
-        ids = (
-            matching_ids("knowledge", self._collection, {"source_path": source})
-            or self._ids_by_name(source)
-        )
-        removed = delete_passages("knowledge", self._collection, ids)
+        removed = delete_passages("knowledge", self._collection, self._ids_of(source))
         if removed:
             logger.info(f"Removed {removed} chunks from '{source}'")
         return removed
+
+    def _ids_of(self, source: str) -> list[str]:
+        """Passages of the document with this path or file name.
+
+        Lists show the file name only, so a name that is no known path is
+        looked up as a file name.
+        """
+        from app.memory.library_store import matching_ids
+
+        return (matching_ids("knowledge", self._collection, {"source_path": source})
+                or self._ids_by_name(source))
 
     def _ids_by_name(self, name: str) -> list[str]:
         """Passages of the one document with this file name.

@@ -239,6 +239,14 @@ def same_amount(one: str, other: str) -> bool | None:
     return None if _any_equal(left | left_too, right | right_too) else False
 
 
+def far_apart(one: str, other: str) -> bool:
+    """Whether one amount is more than a thousand times the other. They are
+    then no two values of one figure: a total and the profit per share, or
+    "€12" for "€12 million"."""
+    return any(max(a, b) > 1000 * min(a, b) > 0
+               for a in _readings(one)[0] for b in _readings(other)[0])
+
+
 def _any_equal(left: set[float], right: set[float]) -> bool:
     return any(
         a == b or abs(a - b) / max(abs(a), abs(b)) < 0.01

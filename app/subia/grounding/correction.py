@@ -22,8 +22,8 @@ from typing import Optional
 from .belief_adapter import BeliefAdapter
 from .claims import Figure
 from .notation import (
-    ABOUT, CODES, SCALE, amount_at, amounts_in, days_in, days_written, same_amount,
-    split_days, whole_amount)
+    ABOUT, CODES, SCALE, amount_at, amounts_in, days_in, days_written, far_apart,
+    same_amount, split_days, whole_amount)
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -218,27 +218,40 @@ def _figure_corrected(
 
 
 _SCALED = re.compile(rf"\d\s*(?:{SCALE}|[kmb])\b", re.IGNORECASE)
+_AS_A_TOTAL = re.compile(r"\b(?:total|overall|altogether|in\s+all)\b", re.IGNORECASE)
 
 
 def _in_the_unit_meant(
     figure: Figure, message: str, value: re.Match, prior_response: str,
 ) -> Optional[Figure]:
     """The figure as a total or for one share. "Actually it was €0.20" has the
-    unit of the answer. None if that is not clear: "€10 million" is no profit
-    per share."""
-    from .claims import _sentence_at, for_one_share, is_per_share, topics_in
+    unit of the answer. None if that is not clear: "€10,000,000" is no profit
+    per share, and "total profit was €0.20" may be one."""
+    from .claims import (
+        _sentence_at, for_one_share, is_per_share, measures_a_share, topics_in)
+    if figure.topic == "share_price":
+        return figure
     amount = whole_amount(message, value.span(1))
     answers = amounts_in(prior_response)
-    units = {is_per_share(message, amount)}
-    if units == {False}:
-        units = {is_per_share(prior_response, said.span()) for said in answers
-                 if len(answers) == 1 or (figure.topic, figure.measure)
-                 in topics_in(_sentence_at(prior_response, said.start()))}
-    if len(units) > 1:
-        return None
-    if True in units:
+    total = _AS_A_TOTAL.search(message)
+    per_share = is_per_share(message, amount)
+    if not per_share:
+        before = [said for said in answers
+                  if len(answers) == 1 or (figure.topic, figure.measure)
+                  in topics_in(_sentence_at(prior_response, said.start()))]
+        units = {is_per_share(prior_response, said.span()) for said in before}
+        if len(units) > 1:
+            return None
+        per_share = True in units and not total
+        # Two values of one figure are of one size, a total and a share are not.
+        other_size = all(
+            far_apart(message[slice(*amount)], said[0]) for said in before)
+        if before and other_size == (per_share in units):
+            return None
+    if per_share:
         figure = for_one_share(figure)
-    if figure.measure.endswith("per_share") and _SCALED.search(message[slice(*amount)]):
+    if measures_a_share(figure.measure) and (
+            total or _SCALED.search(message[slice(*amount)])):
         return None
     return figure
 

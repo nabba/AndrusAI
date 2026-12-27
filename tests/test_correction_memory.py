@@ -431,6 +431,7 @@ TOTAL = "Tallink profit was €10 million in Q3 2024."
 
 @pytest.mark.parametrize("said, correction", [
     (TOTAL, "actually it was €0.20 per share"),
+    ("Tallink profit per share was €0.30 in Q3 2024.", "actually it was €0.20"),
     ("Tallink profit was €0.30 per share in Q3 2024.", "actually it was €0.20"),
     ("Tallink profit was €0.30 a share in Q3 2024.", "actually it was €0.20/share"),
 ])
@@ -448,7 +449,31 @@ def test_an_amount_per_share_is_not_the_total(beliefs, pipeline, said, correctio
 def test_a_total_after_an_amount_per_share_is_not_saved(beliefs, pipeline):
     said = "Tallink profit was €0.30 per share in Q3 2024."
 
-    assert "NOT SAVED" in _teach(pipeline, said, "actually it was €10 million")[0]
+    for total in ("€10 million", "€10,000,000", "€250,000"):
+        assert "NOT SAVED" in _teach(pipeline, said, f"actually it was {total}")[0]
+    assert "NOT SAVED" in _teach(
+        pipeline, "Tallink profit per share was €0.30 in Q3 2024.",
+        "actually the total was €200")[0]
+    # As much as before, and yet a total: one of the two is wrong.
+    assert "NOT SAVED" in _teach(pipeline, said, "actually total profit was €0.20")[0]
+
+
+@pytest.mark.parametrize("said, correction", [
+    ("Tallink profit was €0.30 per share in Q3 2024.",
+     "actually total profit was €10,000,000"),
+    ("Tallink profit was €9,000,000 in Q3 2024.", "actually total profit was €10,000,000"),
+])
+def test_a_total_that_is_called_one_is_saved_as_a_total(beliefs, pipeline, said, correction):
+    assert "NOT SAVED" not in _teach(pipeline, said, correction)[0]
+
+    assert pipeline().check_egress(TOTAL).decision == GroundingDecision.ALLOW
+    assert pipeline().check_egress(
+        "Tallink profit was €0.20 per share in Q3 2024."
+    ).decision == GroundingDecision.ESCALATE
+
+
+def test_an_amount_that_lost_its_million_is_not_saved(beliefs, pipeline):
+    assert "NOT SAVED" in _teach(pipeline, TOTAL, "actually it was €12")[0]
 
 
 @pytest.mark.parametrize("forecast", [
