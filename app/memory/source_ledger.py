@@ -191,13 +191,21 @@ def _append_lock(kb_name: str, path: Path) -> Iterator[None]:
     rewrite.
 
     Reentrant: an outer hold may legitimately wrap inner appends (e.g.
-    compaction's final tail-stab + atomic-rename block). The RLock
-    handles thread-level recursion; the fcntl flock is acquired ONLY
+    compaction's final tail-stab + atomic-rename block).
+    """
+    with one_at_a_time(_get_kb_lock(kb_name), path.parent / APPEND_LOCK_FILENAME):
+        yield
+
+
+@contextlib.contextmanager
+def one_at_a_time(thread_lock: "threading.RLock", lock_path: Path) -> Iterator[None]:
+    """Hold ``thread_lock``, and ``lock_path`` against other processes.
+
+    The RLock handles thread-level recursion; the fcntl flock is acquired ONLY
     on the outermost frame because flock(2) on the same file via
     different open() calls within the same process treats those as
     independent locks and would self-deadlock.
     """
-    thread_lock = _get_kb_lock(kb_name)
     # Check before acquire: if this thread already owns the RLock,
     # we're a nested call and the flock is already held one frame up.
     already_held = False
@@ -213,8 +221,7 @@ def _append_lock(kb_name: str, path: Path) -> Iterator[None]:
         if not already_held:
             try:
                 import fcntl  # POSIX-only
-                path.parent.mkdir(parents=True, exist_ok=True)
-                lock_path = path.parent / APPEND_LOCK_FILENAME
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
                 flock_handle = lock_path.open("w")
                 fcntl.flock(flock_handle.fileno(), fcntl.LOCK_EX)
             except (ImportError, OSError):
@@ -1106,7 +1113,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     try:
         from app.memory import chromadb_manager  # late import
-        from app.memory.library_store import COSINE, library_lock
+        from app.memory.library_store import COSINE, replay_lock
     except Exception as exc:
         result.error = f"chromadb_manager_import: {exc}"
         return result
@@ -1230,7 +1237,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                     continue
                 # Changes hold the same lock until they are in the ledger, so
                 # none can come between looking them up and storing.
-                with library_lock(kb_name) if live else contextlib.nullcontext():
+                with replay_lock(kb_name) if live else contextlib.nullcontext():
                     if changes is not None:
                         changes.apply_to(current)
                         keep = [(i, e) for i, e in keep if as_read((col_name, ids[i]))]
@@ -1261,7 +1268,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
     for col_name, gone in deleted.items() if live and since_ts is not None else ():
         try:
             col = client.get_or_create_collection(col_name, **collection_options(kb_name, col_name))
-            with library_lock(kb_name):
+            with replay_lock(kb_name):
                 changes.apply_to(current)
                 gone = [doc_id for doc_id in gone if as_read((col_name, doc_id))]
                 stored = list(col.get(ids=gone, include=[]).get("ids") or []) if gone else []

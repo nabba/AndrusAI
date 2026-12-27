@@ -73,7 +73,8 @@ class TestUploadHandlersDoNotBlockLoop:
     Done by static analysis: walk the upload-handler files, find every
     call to a blocking ingestion API (ingest_file, store.add_pattern,
     etc.) inside an async function, and assert the call is wrapped in
-    ``asyncio.to_thread``.
+    ``asyncio.to_thread`` or ``kb_dedup.read_again``, which has threads of
+    its own.
     """
 
     @pytest.mark.parametrize("path,blocking_calls", [
@@ -101,8 +102,8 @@ class TestUploadHandlersDoNotBlockLoop:
                                         "logger.")):
                     continue
                 # The actual invocation (e.g. ingest_file(dest)) — must
-                # be wrapped in asyncio.to_thread on the same line.
-                if "(" in stripped and "to_thread" not in stripped:
+                # be wrapped on the same line.
+                if "(" in stripped and not re.search(r"\b(to_thread|read_again)\b", stripped):
                     pytest.fail(
                         f"{path}: blocking call {call_name!r} on line:\n"
                         f"  {stripped}\n"

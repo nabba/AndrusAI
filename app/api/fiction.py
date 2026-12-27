@@ -295,8 +295,9 @@ async def fiction_status():
 async def reingest_fiction():
     """Re-ingest all fiction books."""
     try:
+        from app.api.kb_dedup import read_again
         from app.fiction_inspiration import ingest_library
-        result = await asyncio.to_thread(ingest_library)
+        result = await read_again(ingest_library)
         return {"status": "ok", **result}
     except Exception as e:
         raise HTTPException(500, str(e)[:200])

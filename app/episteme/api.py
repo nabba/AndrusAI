@@ -221,8 +221,7 @@ async def list_texts():
 
 @episteme_router.post("/reingest")
 async def reingest():
-    import asyncio as _asyncio
+    from app.api.kb_dedup import read_again
     from app.episteme.ingestion import ingest_directory
-    # In a thread: it waits for its turn, which a route may hold meanwhile.
-    total = await _asyncio.to_thread(ingest_directory)
+    total = await read_again(ingest_directory)
     return {"status": "ok", "total_chunks": total}

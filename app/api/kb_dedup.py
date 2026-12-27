@@ -33,9 +33,11 @@ checks work even when filenames change.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,6 +124,20 @@ async def in_turn(
     _UNDER_WAY.add(task)      # the event loop itself does not keep it
     task.add_done_callback(_UNDER_WAY.discard)
     return await asyncio.shield(task)
+
+
+_READERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="kb-read-again")
+
+
+async def read_again(work: Callable[..., _T], *args: Any) -> _T:
+    """Read a folder again with ``work``, which waits for its turn for each text.
+
+    It waits in threads of its own. In the usual ones, enough of them waiting
+    would leave none for the upload whose turn it is.
+    """
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _READERS, lambda: context.run(work, *args))
 
 
 # ── Duplicate lookup ──────────────────────────────────────────────────────

@@ -68,28 +68,24 @@ class ExperientialStore:
         metadata.setdefault("epistemic_status", "subjective/phenomenological")
 
         from app.memory.chromadb_manager import embed
+        from app.memory.library_store import library_lock, write_passages
+        ids, texts, labels = [entry_id], [text], [metadata]
         try:
-            embedding = embed(text)
-            # Some writers name an entry by the second. ChromaDB ignores an
-            # add under a name in use, so another text gets its own.
-            stored = self._collection.get(ids=[entry_id], include=["documents"])
-            if any(kept != text for kept in stored.get("documents") or []):
-                entry_id = f"{entry_id}_{uuid.uuid4().hex[:8]}"
-            self._collection.add(
-                documents=[text],
-                metadatas=[metadata],
-                embeddings=[embedding],
-                ids=[entry_id],
-            )
-            # PROGRAM §56 — source ledger dual-write.
-            try:
-                from app.memory.source_ledger import hook_collection_add
-                hook_collection_add(
-                    "experiential", self.collection_name,
-                    [entry_id], [text], [metadata],
-                )
-            except Exception:
-                logger.debug("ExperientialStore: source_ledger hook failed", exc_info=True)
+            embed(text)  # can take a while: once kept there, not in the lock
+            with library_lock("experiential"):
+                # Some writers name an entry by the second, and save a file of
+                # that name next. An earlier entry that has it gets another.
+                earlier = self._collection.get(
+                    ids=[entry_id], include=["documents", "metadatas"])
+                if any(kept != text for kept in earlier.get("documents") or []):
+                    ids.append(f"{entry_id}_{uuid.uuid4().hex[:8]}")
+                    texts += earlier["documents"]
+                    labels += earlier["metadatas"]
+                write_passages("experiential", self._collection, ids, texts, labels)
+                for name in ids[1:]:
+                    file = Path(config.ENTRIES_DIR) / f"{entry_id}.md"
+                    if file.exists():
+                        file.replace(file.with_name(f"{name}.md"))
             return True
         except Exception as e:
             logger.error("Failed to add journal entry: %s", e)

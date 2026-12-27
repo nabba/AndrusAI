@@ -292,8 +292,9 @@ async def reingest_all():
     try:
         store = await asyncio.to_thread(_get_store)
 
+        from app.api.kb_dedup import read_again
         from app.philosophy.ingestion import ingest_directory
-        summary = await asyncio.to_thread(ingest_directory, _texts_dir(), store)
+        summary = await read_again(ingest_directory, _texts_dir(), store)
     except Exception as exc:
         logger.exception("Philosophy re-ingestion failed")
         logger.error(f"API error: {exc}", exc_info=True)

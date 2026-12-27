@@ -6,6 +6,7 @@ ChromaDB in a temporary directory and a stand-in for the embedding model.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import importlib
 import logging
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -546,6 +548,25 @@ def test_two_entries_of_the_same_second_are_both_kept(workspace, monkeypatch, li
 
     kept = " ".join(_texts(store))
     assert "The first one" in kept and "The second one" in kept
+
+
+@pytest.mark.parametrize("write", [_episode, _chapter])
+def test_an_entry_and_its_file_have_the_same_name(workspace, monkeypatch, write):
+    """These writers name an entry by the second and save a file of that name."""
+    from app.experiential import config, vectorstore
+
+    folder = workspace.root / "files"
+    monkeypatch.setattr(config, "ENTRIES_DIR", str(folder))
+    store = _open("experiential", workspace.root)
+    monkeypatch.setattr(vectorstore, "get_store", lambda: store)
+
+    for text in ("The first one", "The second one"):
+        write(text)
+
+    stored = store._collection.get()
+    files = {file.stem: file.read_text() for file in folder.glob("*.md")}
+    assert len(files) == 2 and files.keys() == set(stored["ids"])
+    assert all(text in files[name] for name, text in zip(stored["ids"], stored["documents"]))
 
 
 @pytest.mark.parametrize("name, module, constant", [
@@ -1186,6 +1207,43 @@ def test_a_text_deleted_through_the_queue_does_not_come_back(workspace, queue, l
     assert _replayed(kb, name) == set()
 
 
+@pytest.mark.parametrize("library, route", [
+    ("episteme", "app.episteme.api.reingest"),
+    ("philosophy", "app.philosophy.api.reingest_all"),
+    ("fiction", "app.api.fiction.reingest_fiction"),
+])
+def test_reading_folders_again_leaves_an_upload_the_thread_it_needs(
+        workspace, upload, monkeypatch, library, route):
+    from app import fiction_inspiration
+    from app.memory.library_store import text_turn
+
+    def ingest_library() -> dict:
+        with text_turn("fiction"):
+            return {"books_ingested": 0}
+
+    monkeypatch.setattr(fiction_inspiration, "ingest_library", ingest_library)
+    if library != "fiction":
+        folder = workspace.root / f"{library}_texts"
+        folder.mkdir()
+        (folder / "a.md").write_text("A text. " * 40)
+    module, name = route.rsplit(".", 1)
+    read_again = getattr(importlib.import_module(module), name)
+
+    async def go() -> None:
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+        turn = text_turn(library)
+        turn.acquire()   # an upload has it
+        try:
+            waiting = [asyncio.create_task(read_again()) for _ in range(8)]
+            await asyncio.sleep(0.2)
+            await asyncio.wait_for(asyncio.to_thread(int), timeout=3)
+        finally:
+            turn.release()
+        assert all(done["status"] == "ok" for done in await asyncio.gather(*waiting))
+
+    asyncio.run(go())
+
+
 @pytest.mark.parametrize("library", ["episteme", "philosophy"])
 def test_reading_a_folder_again_skips_a_text_deleted_meanwhile(
         workspace, queue, library, monkeypatch, caplog):
@@ -1593,6 +1651,60 @@ def test_a_worker_replaces_a_text_twice_before_the_gateway_has_the_first(worker)
     _daily_pass()
 
     assert _texts(worker.store) == {"second"}
+
+
+def test_a_replay_does_not_wait_for_a_worker(worker):
+    """Its replays would take every thread the gateway answers it with."""
+    import fcntl
+    from app.memory import source_ledger as ledger
+
+    ledger.append_row("philosophy", worker.collection.name, "a", "a text", {"k": "v"})
+    lock = ledger.ledger_path("philosophy").with_name(".library.lock")
+    with lock.open("w") as held:   # as another process would
+        fcntl.flock(held, fcntl.LOCK_EX)
+        replay = threading.Thread(
+            target=ledger.replay_kb, args=("philosophy",), kwargs={"since_ts": 0.0})
+        replay.start()
+        replay.join(timeout=5)
+        waited = replay.is_alive()
+    replay.join(timeout=5)
+
+    assert not waited
+    assert _texts(worker.store) == {"a text"}
+
+
+def test_two_workers_replace_a_text_at_the_same_time(worker, monkeypatch):
+    from app.memory import library_store
+    from app.memory.library_store import matching_ids, replace_passages
+
+    class PerWorker(dict):
+        """A lock of one process is not known to another."""
+        def setdefault(self, kb: str, lock: Any) -> Any:
+            return super().setdefault((threading.get_ident(), kb), lock)
+
+    monkeypatch.setattr(library_store, "_LOCKS", PerWorker())
+    monkeypatch.setattr(library_store, "_CHANGES", PerWorker())
+    where = {"source_file": "a.md"}
+    both_looked = threading.Barrier(2)
+
+    def find_old() -> list[str]:
+        found = matching_ids(worker.collection, where)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_looked.wait(timeout=0.3)
+        return found
+
+    workers = [
+        threading.Thread(target=replace_passages, args=(
+            "philosophy", worker.collection, find_old, [f"id-{version}"], [version], [where]))
+        for version in ("one", "other")]
+    for each in workers:
+        each.start()
+    for each in workers:
+        each.join(timeout=10)
+    worker.settle()
+    _daily_pass()
+
+    assert len(_texts(worker.store)) == 1
 
 
 def test_a_worker_empties_a_library(worker):

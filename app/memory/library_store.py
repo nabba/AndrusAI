@@ -37,6 +37,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _LOCKS: dict[str, threading.RLock] = {}
+_CHANGES: dict[str, threading.RLock] = {}
 _TURNS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -121,11 +122,29 @@ def passage_ids(prefix: str, source: str, passages: list[str]) -> list[str]:
     ]
 
 
-def library_lock(kb: str) -> threading.RLock:
-    """The lock that lets one change at a time into a library.
+@contextmanager
+def library_lock(kb: str) -> Iterator[None]:
+    """Let one change at a time into a library, from any process.
 
     Two uploads of one text at the same time would otherwise keep both
     versions, or delete each other's.
+    """
+    from app.memory.source_ledger import ledger_path, one_at_a_time
+
+    with _LOCKS_GUARD:
+        change = _CHANGES.setdefault(kb, threading.RLock())
+    # In this order: whoever waits for another process must not hold up a replay.
+    with one_at_a_time(change, ledger_path(kb).with_name(".library.lock")), replay_lock(kb):
+        yield
+
+
+def replay_lock(kb: str) -> threading.RLock:
+    """The part of ``library_lock`` that a replay takes, and that is only known
+    to this process.
+
+    A replay must not wait for a worker process. A worker that writes a long
+    text asks for many, and they would take every thread that the gateway
+    needs to answer the worker.
     """
     with _LOCKS_GUARD:
         return _LOCKS.setdefault(kb, threading.RLock())
@@ -139,8 +158,8 @@ def text_turn(library: str) -> threading.Lock:
     passages of another.
 
     Not to be taken on the event loop, which would then wait for itself:
-    routes use ``app.api.kb_dedup.in_turn``. Taken before ``library_lock``,
-    never after it, and not twice by one caller.
+    routes use ``in_turn`` or ``read_again`` of ``app.api.kb_dedup``. Taken
+    before ``library_lock``, never after it, and not twice by one caller.
     """
     with _LOCKS_GUARD:
         return _TURNS.setdefault(library, threading.Lock())
