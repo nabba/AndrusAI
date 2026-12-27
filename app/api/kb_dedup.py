@@ -88,6 +88,14 @@ class DuplicateMatch:
 
 # ── Duplicate lookup ──────────────────────────────────────────────────────
 
+def put_back(path: Path, previous: bytes | None) -> None:
+    """Undo saving an upload that could not be stored in the library."""
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(previous)
+
+
 def find_duplicate(
     *,
     new_content: bytes,

@@ -25,6 +25,20 @@ from app.knowledge_base.ingestion import (
 
 logger = logging.getLogger(__name__)
 
+# The temporary folder of an uploaded file starts with this.
+UPLOAD_PREFIX = "kb_upload_"
+
+
+class SeveralDocuments(ValueError):
+    """A file name that several documents share, where one was meant."""
+
+    def __init__(self, name: str, paths: list[str]) -> None:
+        super().__init__(
+            f"Several documents are called '{name}'. Name one by its path: "
+            + ", ".join(paths)
+        )
+
+
 class KnowledgeStore:
     """
     Persistent enterprise knowledge base backed by ChromaDB.
@@ -53,44 +67,10 @@ class KnowledgeStore:
         from app.memory.chromadb_manager import get_client_for_path
         self._client = get_client_for_path(persist_dir)
 
-        col = self._client.get_or_create_collection(
-            name=collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
-
-        # Handle embedding dimension mismatch (e.g. stale collection from a
-        # prior model). If mismatch: delete and recreate — documents must be
-        # re-ingested. All embeddings are now pinned to 768-dim (nomic-embed-text).
-        from app.memory.chromadb_manager import get_embed_dim
-        try:
-            if col.count() > 0:
-                sample = col.peek(1)  # returns embeddings by default in chromadb 1.x
-                embs = sample.get("embeddings") if sample else None
-                if embs is not None and len(embs) > 0 and embs[0] is not None and len(embs[0]) > 0:
-                    existing_dim = len(embs[0])
-                    current_dim = get_embed_dim()
-                    if existing_dim != current_dim:
-                        logger.warning(
-                            f"KnowledgeStore: collection '{collection_name}' has "
-                            f"{existing_dim}-dim embeddings but current model produces "
-                            f"{current_dim}-dim — recreating (documents must be re-ingested)"
-                        )
-                        self._client.delete_collection(collection_name)
-                        col = self._client.get_or_create_collection(
-                            name=collection_name,
-                            metadata={"hnsw:space": "cosine"},
-                        )
-        except Exception as e:
-            if "dimension" in str(e).lower():
-                logger.warning(f"KnowledgeStore: dimension error on init — recreating: {e}")
-                try:
-                    self._client.delete_collection(collection_name)
-                    col = self._client.get_or_create_collection(
-                        name=collection_name,
-                        metadata={"hnsw:space": "cosine"},
-                    )
-                except Exception:
-                    pass
+        # A vector length (dimension) mismatch is logged there, never "fixed"
+        # by deleting the collection.
+        from app.memory.library_store import open_collection
+        col = open_collection(self._client, collection_name)
 
         self._collection = col
         self._collection_name = collection_name
@@ -120,9 +100,16 @@ class KnowledgeStore:
         tags: list[str] | None = None,
         chunk_size: int = config.CHUNK_SIZE,
         chunk_overlap: int = config.CHUNK_OVERLAP,
+        replaces: str | None = None,
     ) -> IngestionResult:
-        """Ingest a document and add its chunks to the knowledge base."""
+        """Ingest a document and add its chunks to the knowledge base.
+
+        An earlier copy from the same ``source``, and the document named
+        ``replaces`` if given, is removed once the new copy is stored.
+        """
         self._ensure_collection()
+        if replaces:
+            self._ids_by_name(replaces)  # refuse an ambiguous name before the work
         chunks, result = ingest_document(
             source=source,
             category=category,
@@ -134,37 +121,22 @@ class KnowledgeStore:
         if not result.success or not chunks:
             return result
 
-        # Replace if source already exists
-        try:
-            existing = self._collection.get(
-                where={"source_path": source},
-                limit=1,
-            )
-            if existing and existing["ids"]:
-                logger.info(f"Source '{source}' already exists. Replacing.")
-                self.remove_document(source)
-        except Exception:
-            pass  # where clause may fail if no docs exist yet
+        from app.memory.library_store import matching_ids, replace_passages
 
-        from app.memory.chromadb_manager import embed
-        chunk_ids = [c.chunk_id for c in chunks]
-        chunk_docs = [c.text for c in chunks]
-        chunk_metas = [c.metadata for c in chunks]
-        self._collection.add(
-            ids=chunk_ids,
-            documents=chunk_docs,
-            embeddings=[embed(t) for t in chunk_docs],
-            metadatas=chunk_metas,
+        def old_ids() -> list[str]:
+            ids = matching_ids(self._collection, {"source_path": source})
+            if replaces:
+                ids += self._ids_by_name(replaces)
+            if ids:
+                logger.info(f"Source '{replaces or source}' already exists. Replacing.")
+            return ids
+
+        replace_passages(
+            "knowledge", self._collection, old_ids,
+            [c.chunk_id for c in chunks],
+            [c.text for c in chunks],
+            [c.metadata for c in chunks],
         )
-        # PROGRAM §56 — source ledger dual-write.
-        try:
-            from app.memory.source_ledger import hook_collection_add
-            hook_collection_add(
-                "knowledge", self._collection.name,
-                chunk_ids, chunk_docs, chunk_metas,
-            )
-        except Exception:
-            logger.debug("KnowledgeBase: source_ledger hook failed", exc_info=True)
 
         logger.info(f"Added {len(chunks)} chunks from '{result.source}'")
         return result
@@ -176,7 +148,10 @@ class KnowledgeStore:
         category: str = "general",
         tags: list[str] | None = None,
     ) -> IngestionResult:
-        """Add raw text directly to the knowledge base (no file needed)."""
+        """Add raw text directly to the knowledge base (no file needed).
+
+        A second text under the same ``source_name`` replaces the first.
+        """
         tags = tags or []
         now = datetime.now(timezone.utc).isoformat()
 
@@ -206,25 +181,16 @@ class KnowledgeStore:
             }
             chunks.append(DocumentChunk(text=chunk_content, metadata=metadata))
 
-        from app.memory.chromadb_manager import embed
-        chunk_ids = [c.chunk_id for c in chunks]
-        chunk_docs = [c.text for c in chunks]
-        chunk_metas = [c.metadata for c in chunks]
-        self._collection.add(
-            ids=chunk_ids,
-            documents=chunk_docs,
-            embeddings=[embed(t) for t in chunk_docs],
-            metadatas=chunk_metas,
+        from app.memory.library_store import matching_ids, replace_passages
+        self._ensure_collection()
+        replace_passages(
+            "knowledge", self._collection,
+            lambda: matching_ids(
+                self._collection, {"source_path": f"manual://{source_name}"}),
+            [c.chunk_id for c in chunks],
+            [c.text for c in chunks],
+            [c.metadata for c in chunks],
         )
-        # PROGRAM §56 — source ledger dual-write.
-        try:
-            from app.memory.source_ledger import hook_collection_add
-            hook_collection_add(
-                "knowledge", self._collection.name,
-                chunk_ids, chunk_docs, chunk_metas,
-            )
-        except Exception:
-            logger.debug("KnowledgeBase.add_text: source_ledger hook failed", exc_info=True)
 
         return IngestionResult(
             source=source_name,
@@ -234,26 +200,39 @@ class KnowledgeStore:
             success=True,
         )
 
-    def remove_document(self, source_path: str) -> int:
-        """Remove all chunks from a specific source."""
-        try:
-            existing = self._collection.get(where={"source_path": source_path})
-            if existing and existing["ids"]:
-                self._collection.delete(ids=existing["ids"])
-                count = len(existing["ids"])
-                # PROGRAM §56 iter-2 — ledger tombstone
-                try:
-                    from app.memory.source_ledger import hook_collection_delete
-                    hook_collection_delete(
-                        "knowledge", self._collection.name, list(existing["ids"]),
-                    )
-                except Exception:
-                    pass
-                logger.info(f"Removed {count} chunks from '{source_path}'")
-                return count
-        except Exception as e:
-            logger.error(f"Failed to remove document '{source_path}': {e}")
-        return 0
+    def remove_document(self, source: str) -> int:
+        """Remove all chunks of a document, named by path or by file name.
+
+        Lists show the file name only, so a name that is no known path is
+        looked up as a file name. Raises ``SeveralDocuments`` if more than one
+        document has that name.
+        """
+        from app.memory.library_store import delete_passages, matching_ids
+
+        self._ensure_collection()
+        ids = (
+            matching_ids(self._collection, {"source_path": source})
+            or self._ids_by_name(source)
+        )
+        removed = delete_passages("knowledge", self._collection, ids)
+        if removed:
+            logger.info(f"Removed {removed} chunks from '{source}'")
+        return removed
+
+    def _ids_by_name(self, name: str) -> list[str]:
+        """Passages of the one document with this file name.
+
+        An upload is known by its name only: its path is a temporary folder.
+        So all uploads under one name are versions of the same document.
+        """
+        found = self._collection.get(where={"source": name}, include=["metadatas"])
+        paths = {(labels or {}).get("source_path", "") for labels in found["metadatas"]}
+        uploads = {
+            path for path in paths if Path(path).parent.name.startswith(UPLOAD_PREFIX)
+        }
+        if len(paths - uploads) + bool(uploads) > 1:
+            raise SeveralDocuments(name, sorted(paths))
+        return list(found["ids"])
 
     # ─────────────────────────────────────────────
     # Retrieval
@@ -400,9 +379,6 @@ class KnowledgeStore:
     def reset(self) -> None:
         """Delete all data from the knowledge base."""
         self._ensure_collection()
-        self._client.delete_collection(self._collection.name)
-        self._collection = self._client.get_or_create_collection(
-            name=self._collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
+        from app.memory.library_store import empty_collection
+        self._collection = empty_collection("knowledge", self._client, self._collection)
         logger.warning("Knowledge base has been reset.")

@@ -436,52 +436,46 @@ def _safe_close(client) -> bool:
 def _get_col(name: str):
     """Get a ChromaDB collection, caching the object for reuse.
 
-    If the collection's embedding dimension doesn't match the current model,
-    recreate it (operational data is ephemeral — skill files and Mem0 persist).
+    A collection whose vectors have another length than the current model's is
+    reported and left as it is. It holds memories, so nothing here deletes it.
     """
     if name not in _collections:
-        client = get_client()
-        col = client.get_or_create_collection(name)
-        # Check dimension compatibility if collection has data
-        try:
-            if col.count() > 0:
-                sample = col.peek(1)  # returns embeddings by default in chromadb 1.x
-                embs = sample.get("embeddings") if sample else None
-                if embs is not None and len(embs) > 0 and embs[0] is not None and len(embs[0]) > 0:
-                    existing_dim = len(sample["embeddings"][0])
-                    current_dim = get_embed_dim()
-                    if existing_dim != current_dim:
-                        logger.warning(
-                            f"ChromaDB: dimension mismatch in '{name}' "
-                            f"(stored={existing_dim}, model={current_dim}). Recreating."
-                        )
-                        try:
-                            from app.self_awareness.journal import get_journal, JournalEntry, JournalEntryType
-                            get_journal().write(JournalEntry(
-                                entry_type=JournalEntryType.ERROR,
-                                summary=f"ChromaDB '{name}' recreated: dims {existing_dim}→{current_dim}",
-                                outcome="degraded",
-                            ))
-                        except Exception:
-                            pass
-                        client.delete_collection(name)
-                        col = client.get_or_create_collection(name)
-        except Exception as e:
-            # If peek fails with dimension error, recreate the collection
-            if "dimension" in str(e).lower():
-                logger.warning(f"Collection '{name}' dimension error — recreating: {e}")
-                try:
-                    client.delete_collection(name)
-                    col = client.get_or_create_collection(name)
-                except Exception:
-                    pass
+        from app.memory.library_store import warn_on_mismatch
+        col = get_client().get_or_create_collection(name)
+        mismatch = warn_on_mismatch(col, name)
+        if mismatch:
+            _journal_mismatch(name, *mismatch)
         _collections[name] = col
     return _collections[name]
 
 
+def _journal_mismatch(name: str, stored: int, expected: int) -> None:
+    """Note an unsearchable collection in the self-awareness journal."""
+    try:
+        from app.self_awareness.journal import get_journal, JournalEntry, JournalEntryType
+        get_journal().write(JournalEntry(
+            entry_type=JournalEntryType.ERROR,
+            summary=(
+                f"ChromaDB '{name}' kept but not searchable: "
+                f"dims {stored}, model {expected}"
+            ),
+            outcome="degraded",
+        ))
+    except Exception:
+        logger.debug("chromadb_manager: journal entry failed", exc_info=True)
+
+
+def _is_dimension_error(exc: Exception) -> bool:
+    return "dimension" in str(exc).lower()
+
+
 def _get_count(col, name: str) -> int:
-    """Get collection count, using cached value when available."""
-    if name not in _count_cache:
+    """Get collection count, using cached value when available.
+
+    Zero is counted again: others fill collections without going through
+    `store`, and an empty one would stay unsearched until a restart.
+    """
+    if not _count_cache.get(name):
         _count_cache[name] = col.count()
     return _count_cache[name]
 
@@ -508,28 +502,18 @@ def store(collection_name: str, text: str, metadata: dict = None):
         col.add(
             documents=[text],
             embeddings=[embedding],
-            metadatas=[metadata or {}],
+            # ChromaDB refuses an empty set of labels.
+            metadatas=[metadata] if metadata else None,
             ids=[doc_id],
         )
     except Exception as e:
-        # Dimension mismatch: collection has 384-dim but model produces 768-dim
-        # Recreate the collection and retry (operational data is ephemeral)
-        if "dimension" in str(e).lower():
-            logger.warning(f"Dimension mismatch in '{collection_name}' — recreating and retrying")
-            _collections.pop(collection_name, None)
-            _count_cache.pop(collection_name, None)
-            client = get_client()
-            client.delete_collection(collection_name)
-            col = client.get_or_create_collection(collection_name)
-            _collections[collection_name] = col
-            col.add(
-                documents=[text],
-                embeddings=[embedding],
-                metadatas=[metadata or {}],
-                ids=[doc_id],
+        if _is_dimension_error(e):
+            logger.error(
+                "ChromaDB: nothing stored in '%s', its vectors have another "
+                "length than the model's. Existing memories are kept: %s",
+                collection_name, e,
             )
-        else:
-            raise
+        raise
     _count_cache.pop(collection_name, None)
     # PROGRAM §40 Item 12 — best-effort shadow write. Hook is a no-op
     # unless the migration master switch is on AND the state machine
@@ -567,16 +551,12 @@ def retrieve(collection_name: str, query: str, n: int = 5) -> list[str]:
             query_embeddings=[embedding], n_results=min(n, cnt)
         )
     except Exception as e:
-        if "dimension" in str(e).lower():
-            logger.warning(
-                f"Dimension mismatch in '{collection_name}' during retrieve — "
-                f"recreating collection (old data lost): {e}"
+        if _is_dimension_error(e):
+            logger.error(
+                "ChromaDB: '%s' cannot be searched, its vectors have another "
+                "length than the model's. Existing memories are kept: %s",
+                collection_name, e,
             )
-            _collections.pop(collection_name, None)
-            _count_cache.pop(collection_name, None)
-            client = get_client()
-            client.delete_collection(collection_name)
-            client.get_or_create_collection(collection_name)
             return []
         raise
     # PROGRAM §40 Item 12 — best-effort shadow-read divergence sample.
@@ -604,9 +584,12 @@ def retrieve_team(query: str, n: int = 5) -> list[str]:
 
 
 def retrieve_with_metadata(
-    collection_name: str, query: str, n: int = 5
+    collection_name: str, query: str, n: int = 5, where: dict | None = None,
 ) -> list[dict]:
-    """Retrieve documents with their metadata and distances."""
+    """Retrieve documents with their metadata and distances.
+
+    With ``where``, only documents whose metadata match it.
+    """
     n = min(max(1, n), 50)
     col = _get_col(collection_name)
     cnt = _get_count(col, collection_name)
@@ -618,18 +601,15 @@ def retrieve_with_metadata(
             query_embeddings=[embedding],
             n_results=min(n, cnt),
             include=["documents", "metadatas", "distances"],
+            **({"where": where} if where else {}),
         )
     except Exception as e:
-        if "dimension" in str(e).lower():
-            logger.warning(
-                f"Dimension mismatch in '{collection_name}' during retrieve — "
-                f"recreating collection (old data lost): {e}"
+        if _is_dimension_error(e):
+            logger.error(
+                "ChromaDB: '%s' cannot be searched, its vectors have another "
+                "length than the model's. Existing memories are kept: %s",
+                collection_name, e,
             )
-            _collections.pop(collection_name, None)
-            _count_cache.pop(collection_name, None)
-            client = get_client()
-            client.delete_collection(collection_name)
-            client.get_or_create_collection(collection_name)
             return []
         raise
     items = []
@@ -644,19 +624,18 @@ def retrieve_with_metadata(
 def retrieve_filtered(
     collection_name: str, query: str, where: dict, n: int = 5
 ) -> list[str]:
-    """Retrieve documents filtered by a ChromaDB 'where' clause."""
-    n = min(max(1, n), 50)
-    col = _get_col(collection_name)
-    cnt = _get_count(col, collection_name)
-    if cnt == 0:
-        return []
-    embedding = embed(query)
+    """Retrieve documents filtered by a ChromaDB 'where' clause.
+
+    If the filtered search fails, the result is empty. Unfiltered documents
+    are never passed off as matches: the filter may be what keeps private or
+    rejected material out.
+    """
     try:
-        results = col.query(
-            query_embeddings=[embedding],
-            n_results=min(n, cnt),
-            where=where,
-        )
-        return results["documents"][0] if results["documents"] else []
+        items = retrieve_with_metadata(collection_name, query, n, where=where)
     except Exception:
-        return retrieve(collection_name, query, n)
+        logger.warning(
+            "ChromaDB: filtered search in '%s' failed, returning nothing",
+            collection_name, exc_info=True,
+        )
+        return []
+    return [item["document"] for item in items]

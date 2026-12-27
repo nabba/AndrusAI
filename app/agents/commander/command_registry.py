@@ -262,8 +262,9 @@ SIGNAL_COMMANDS: tuple[SignalCommand, ...] = (
     SignalCommand("kb search", (), "kb search <query>",
                   "Semantic search over the default KB.",
                   "Knowledge bases"),
-    SignalCommand("kb reset", (), "kb reset",
-                  "Wipe and re-ingest the default KB. Destructive.",
+    SignalCommand("kb reset", (), "kb reset [confirm]",
+                  "Delete every document in the default KB. Shows what would go; "
+                  "'kb reset confirm' does it. Cannot be undone.",
                   "Knowledge bases"),
 
     # ── Tools & integrations ─────────────────────────────────────

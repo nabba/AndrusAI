@@ -68,9 +68,14 @@ def _get_driver():
         return None
 
 
+# Arguments are stored with the first part of a passage, searches find the
+# whole passage. Both must give the same id, or no argument is ever found.
+CLAIM_CHARS = 1000
+
+
 def _node_id(text: str) -> str:
-    """Deterministic short hash for a text passage."""
-    return hashlib.sha256(text.encode()).hexdigest()[:16]
+    """Deterministic short hash for a text passage, from its first part."""
+    return hashlib.sha256(text[:CLAIM_CHARS].encode()).hexdigest()[:16]
 
 
 # ── Public API ──────────────────────────────────────────────────────────────

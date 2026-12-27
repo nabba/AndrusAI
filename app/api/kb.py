@@ -103,6 +103,8 @@ async def kb_upload(
     """
     import tempfile
 
+    from app.knowledge_base.vectorstore import UPLOAD_PREFIX, SeveralDocuments
+
     filename = file.filename or "upload"
     ext = os.path.splitext(filename)[1].lower()
     if ext not in ALLOWED_EXTENSIONS:
@@ -143,23 +145,24 @@ async def kb_upload(
         )
         if dup and not overwrite:
             raise HTTPException(status_code=409, detail=dup.as_detail())
-        if dup and overwrite:
-            try:
-                await asyncio.to_thread(store.remove_document, dup.existing_filename)
-            except Exception:
-                logger.debug("KB upload: pre-overwrite remove failed", exc_info=True)
 
         # Write to a temp directory but PRESERVE the user's filename so
         # the chunk metadata's ``source`` field carries something a
         # human can recognize (and so subsequent dedup checks can match
         # by filename — without this trick every upload looked like a
         # new document with a random tmpfile name).
-        tmp_dir = tempfile.mkdtemp(prefix="kb_upload_")
+        tmp_dir = tempfile.mkdtemp(prefix=UPLOAD_PREFIX)
         tmp_path = str(_Path(tmp_dir) / sanitized_name)
         with open(tmp_path, "wb") as tmp_file:
             tmp_file.write(contents)
 
-        result = await asyncio.to_thread(store.add_document, tmp_path, category=category)
+        result = await asyncio.to_thread(
+            store.add_document, tmp_path, category=category,
+            replaces=dup.existing_filename if dup else None,
+        )
+
+        if not result.success:
+            raise HTTPException(status_code=422, detail=result.error or "Ingestion failed")
 
         # Stamp content_hash onto every chunk we just added so future
         # uploads can match by hash even if the filename changes.
@@ -170,9 +173,6 @@ async def kb_upload(
             )
         except Exception:
             logger.debug("KB upload: hash stamp failed (non-fatal)", exc_info=True)
-
-        if not result.success:
-            raise HTTPException(status_code=422, detail=result.error or "Ingestion failed")
 
         return {
             "status": "ok",
@@ -185,6 +185,8 @@ async def kb_upload(
         }
     except HTTPException:
         raise
+    except SeveralDocuments as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         logger.error(f"KB upload error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -198,7 +200,7 @@ async def kb_upload(
             # the directory behind even after we delete the file).
             try:
                 parent = os.path.dirname(tmp_path)
-                if parent and parent.startswith("/tmp") and "kb_upload_" in parent:
+                if parent and parent.startswith("/tmp") and UPLOAD_PREFIX in parent:
                     os.rmdir(parent)
             except OSError:
                 pass
@@ -268,6 +270,7 @@ async def kb_documents():
 @router.post("/remove")
 async def kb_remove(request: Request):
     """Remove a document by source_path."""
+    from app.knowledge_base.vectorstore import SeveralDocuments
     try:
         body = await request.json()
         source_path = body.get("source_path", "")
@@ -283,14 +286,29 @@ async def kb_remove(request: Request):
         return {"status": "ok", "removed": count, "source_path": source_path}
     except HTTPException:
         raise
+    except SeveralDocuments as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         logger.error(f"KB remove error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+# Emptying a library cannot be undone, so the caller has to send this phrase.
+RESET_PHRASE = "EMPTY KNOWLEDGE BASE"
+
+
+def _require_reset_phrase(confirm: str) -> None:
+    if confirm != RESET_PHRASE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This deletes all documents. Send confirm={RESET_PHRASE!r} to proceed.",
+        )
+
+
 @router.post("/reset")
-async def kb_reset_endpoint():
-    """Reset the entire knowledge base."""
+async def kb_reset_endpoint(confirm: str = ""):
+    """Reset the entire knowledge base. Needs ``?confirm=`` RESET_PHRASE."""
+    _require_reset_phrase(confirm)
     try:
         store = await asyncio.to_thread(_get_kb_store)
         await asyncio.to_thread(store.reset)
@@ -379,6 +397,8 @@ async def business_kb_upload(
         result = await asyncio.to_thread(
             store.add_document, tmp_path, category,
         )
+        if not result.success:
+            raise HTTPException(status_code=422, detail=result.error or "Ingestion failed")
 
         # Report to Firebase.
         try:
@@ -396,6 +416,8 @@ async def business_kb_upload(
             "total_characters": result.total_characters,
             "category": category,
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error(f"Business KB upload error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -409,6 +431,7 @@ async def business_kb_upload(
 @router.post("/business/{business_id}/remove")
 async def business_kb_remove(business_id: str, request: Request):
     """Remove a document from a business knowledge base."""
+    from app.knowledge_base.vectorstore import SeveralDocuments
     try:
         body = await request.json()
         source_path = body.get("source_path", "")
@@ -428,14 +451,20 @@ async def business_kb_remove(business_id: str, request: Request):
         return {"status": "ok", "removed": removed, "source_path": source_path}
     except HTTPException:
         raise
+    except SeveralDocuments as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         logger.error(f"Business KB remove error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @router.post("/business/{business_id}/reset")
-async def business_kb_reset(business_id: str):
-    """Reset a business knowledge base (delete all documents)."""
+async def business_kb_reset(business_id: str, confirm: str = ""):
+    """Reset a business knowledge base (delete all documents).
+
+    Needs ``?confirm=`` RESET_PHRASE.
+    """
+    _require_reset_phrase(confirm)
     try:
         from app.knowledge_base.business_store import get_registry
         store = get_registry().get_or_create(business_id)

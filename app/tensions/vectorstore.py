@@ -5,6 +5,7 @@ tensions/vectorstore.py — ChromaDB vector store for unresolved tensions.
 from __future__ import annotations
 
 import logging
+import uuid
 from pathlib import Path
 
 import chromadb
@@ -37,35 +38,10 @@ class TensionStore:
         # path (§83 leak fix). Mirrors knowledge_base (migrated 2026-06-01).
         from app.memory.chromadb_manager import get_client_for_path
         self._client = get_client_for_path(str(self.persist_dir))
-        col = self._client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
-
-        from app.memory.chromadb_manager import get_embed_dim
-        try:
-            if col.count() > 0:
-                sample = col.peek(1)  # returns embeddings by default in chromadb 1.x
-                embs = sample.get("embeddings") if sample else None
-                if embs is not None and len(embs) > 0 and embs[0] is not None and len(embs[0]) > 0:
-                    if len(embs[0]) != get_embed_dim():
-                        logger.warning("TensionStore: dimension mismatch — recreating")
-                        self._client.delete_collection(self.collection_name)
-                        col = self._client.get_or_create_collection(
-                            name=self.collection_name,
-                            metadata={"hnsw:space": "cosine"},
-                        )
-        except Exception as e:
-            if "dimension" in str(e).lower():
-                logger.warning("TensionStore: dimension error — recreating: %s", e)
-                try:
-                    self._client.delete_collection(self.collection_name)
-                    col = self._client.get_or_create_collection(
-                        name=self.collection_name,
-                        metadata={"hnsw:space": "cosine"},
-                    )
-                except Exception:
-                    pass
+        # A vector length (dimension) mismatch is logged there, never "fixed"
+        # by deleting the collection.
+        from app.memory.library_store import open_collection
+        col = open_collection(self._client, self.collection_name)
 
         self._collection = col
         logger.info(
@@ -83,8 +59,7 @@ class TensionStore:
             return False
 
         if tension_id is None:
-            existing = self._collection.count()
-            tension_id = f"ten_{existing:06d}"
+            tension_id = f"ten_{uuid.uuid4().hex}"
 
         metadata.setdefault("epistemic_status", "unresolved/dialectical")
         metadata.setdefault("resolution_status", "unresolved")
@@ -203,11 +178,8 @@ class TensionStore:
         }
 
     def reset_collection(self) -> None:
-        self._client.delete_collection(self.collection_name)
-        self._collection = self._client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
+        from app.memory.library_store import empty_collection
+        self._collection = empty_collection("tensions", self._client, self._collection)
 
 
 _store: TensionStore | None = None

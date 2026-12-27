@@ -996,11 +996,13 @@ class TestAuditFixes:
         assert "business_id" in block, "Delete action ignores business_id"
 
     def test_vectorstores_log_dimension_errors(self):
-        """Aesthetic/tension vectorstores must log dimension mismatches."""
-        for f in ["aesthetics/vectorstore.py", "tensions/vectorstore.py"]:
-            src = _read_src(f)
-            assert "logger.warning" in src, f"{f} has silent error handling"
-            assert "dimension" in src.lower()
+        """Every library opens through library_store, which logs a mismatch."""
+        for library in ["aesthetics", "tensions", "philosophy", "episteme",
+                        "experiential", "knowledge_base"]:
+            src = _read_src(f"{library}/vectorstore.py")
+            assert "open_collection" in src, f"{library} opens on its own"
+        src = _read_src("memory/library_store.py")
+        assert "dimension mismatch" in src
 
 
 if __name__ == "__main__":

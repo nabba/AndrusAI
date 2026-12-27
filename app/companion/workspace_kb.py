@@ -22,7 +22,7 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 DEFAULT_KB_TOP_K = 6
-DEFAULT_KB_COLLECTIONS = ("episteme", "experiential")
+DEFAULT_KB_COLLECTIONS = ("episteme_research", "experiential_journal")
 COMPANION_SOURCES_COLLECTION = "companion_sources"
 
 

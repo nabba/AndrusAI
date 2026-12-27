@@ -91,7 +91,12 @@ def chunk_text(
         if chunk:
             chunks.append((chunk, start))
 
-        start = max(start + 1, end - overlap_chars)
+        if end >= len(text):
+            break
+        # Step back for the overlap, but not to where this passage began: that
+        # would cut nearly the same passage again.
+        overlap_start = end - overlap_chars
+        start = overlap_start if overlap_start > start else end
 
     return chunks
 
@@ -140,8 +145,6 @@ def ingest_file(
         logger.warning("No chunks produced from: %s", filepath.name)
         return 0
 
-    store.remove_by_source(filepath.name)
-
     chunks = []
     metadatas = []
     for chunk_content, char_position in raw_chunks:
@@ -150,7 +153,9 @@ def ingest_file(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    added = store.add_documents(chunks=chunks, metadatas=metadatas)
+    added = store.replace_source(
+        filepath.name, chunks=chunks, metadatas=metadatas,
+    )
     logger.info(
         "  -> %d chunks from %s (%s, %s)",
         added, filepath.name, base_meta["author"], base_meta["paper_type"],
@@ -190,8 +195,6 @@ def ingest_text(
     if not raw_chunks:
         return 0
 
-    store.remove_by_source(filename)
-
     chunks = []
     metadatas = []
     for chunk_content, char_position in raw_chunks:
@@ -200,7 +203,7 @@ def ingest_text(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    return store.add_documents(chunks=chunks, metadatas=metadatas)
+    return store.replace_source(filename, chunks=chunks, metadatas=metadatas)
 
 
 def ingest_directory(

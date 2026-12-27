@@ -135,10 +135,12 @@ def retrieve_findings(
         query = "research findings"  # default query for broad retrieval
 
     if confidence_filter:
-        # retrieve_filtered returns list[str]; wrap as list[dict] for consistency
-        raw = retrieve_filtered(scope, query, where={"confidence": confidence_filter}, n=n)
-        return [{"text": t, "metadata": {"confidence": confidence_filter}} for t in raw]
-    return retrieve_with_metadata(scope, query, n=n)
+        items = retrieve_with_metadata(
+            scope, query, n=n, where={"confidence": confidence_filter},
+        )
+    else:
+        items = retrieve_with_metadata(scope, query, n=n)
+    return [{**item, "text": item["document"]} for item in items]
 
 
 def promote_to_knowledge_base(task_id: str, project: str = "system") -> int:
@@ -152,7 +154,7 @@ def promote_to_knowledge_base(task_id: str, project: str = "system") -> int:
     for f in findings:
         meta = f.get("metadata", {})
         if meta.get("verification_status") == "verified":
-            text = f.get("document", f.get("text", ""))
+            text = f["text"]
             if text:
                 store_project_memory(project, text, importance="high")
                 promoted += 1

@@ -1,0 +1,591 @@
+"""No library may lose, mix up or bring back text without saying so.
+
+Regression tests for the memory review of December 2026. They use a real
+ChromaDB in a temporary directory and a stand-in for the embedding model.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import importlib
+import logging
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+pytest.importorskip("chromadb")
+
+DIM = 768
+LIBRARIES = {
+    "philosophy": "PhilosophyStore",
+    "episteme": "EpistemeStore",
+    "experiential": "ExperientialStore",
+    "aesthetics": "AestheticStore",
+    "tensions": "TensionStore",
+    "knowledge": "KnowledgeStore",
+}
+
+
+def _fake_embed(text: str) -> list[float]:
+    """Texts that share words get similar vectors."""
+    vector = [0.0] * DIM
+    for word in text.lower().split():
+        vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % DIM] += 1.0
+    return vector if any(vector) else [1.0] + [0.0] * (DIM - 1)
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch) -> SimpleNamespace:
+    """A private workspace: ledgers, databases and embeddings."""
+    from app import paths
+    from app.memory import chromadb_manager as manager
+
+    monkeypatch.setattr(paths, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(paths, "CHROMA_DATA_ROOT", tmp_path)
+    monkeypatch.setattr(manager, "PERSIST_DIR", tmp_path / "memory")
+    monkeypatch.setattr(manager, "_client", None)
+    for cache in ("_kb_clients", "_clients_by_path", "_collections", "_count_cache"):
+        monkeypatch.setattr(manager, cache, {})
+    monkeypatch.setattr(manager, "embed", _fake_embed)
+    monkeypatch.setattr(manager, "get_embed_dim", lambda: DIM)
+
+    def outage(_text: str) -> list[float]:
+        raise RuntimeError("embedding model is down")
+
+    return SimpleNamespace(
+        root=tmp_path,
+        manager=manager,
+        break_embedding=lambda: monkeypatch.setattr(manager, "embed", outage),
+    )
+
+
+def _open(library: str, root: Path) -> Any:
+    package = "knowledge_base" if library == "knowledge" else library
+    module = importlib.import_module(f"app.{package}.vectorstore")
+    return getattr(module, LIBRARIES[library])(persist_dir=root / library)
+
+
+def _texts(store: Any) -> set[str]:
+    return set(store._collection.get(include=["documents"])["documents"])
+
+
+def _replayed(library: str, collection: str) -> set[str]:
+    """Ids that a rebuild from the source ledger would bring back."""
+    from app.memory.source_ledger import surviving_ids
+
+    return set(surviving_ids(library, collection))
+
+
+# ── Vectors of an unexpected length ──────────────────────────────────
+
+
+@pytest.mark.parametrize("library", LIBRARIES)
+def test_opening_a_library_with_other_vectors_keeps_it(workspace, caplog, library):
+    first = _open(library, workspace.root)
+    first._client.delete_collection(first._collection.name)
+    old = first._client.get_or_create_collection(first._collection.name)
+    old.add(ids=["a"], documents=["kept"], embeddings=[[0.1] * 384])
+
+    with caplog.at_level(logging.ERROR):
+        again = _open(library, workspace.root)
+
+    assert _texts(again) == {"kept"}
+    assert "dimension mismatch" in caplog.text
+
+
+def test_main_memory_with_other_vectors_is_kept(workspace):
+    manager = workspace.manager
+    col = manager.get_client().get_or_create_collection("team_shared")
+    col.add(ids=["a"], documents=["kept"], embeddings=[[0.1] * 384])
+
+    assert manager.retrieve("team_shared", "anything") == []
+    assert manager.retrieve_with_metadata("team_shared", "anything") == []
+    with pytest.raises(Exception, match="dimension"):
+        manager.store("team_shared", "new")
+
+    assert manager.get_client().get_collection("team_shared").count() == 1
+
+
+# ── Filters ──────────────────────────────────────────────────────────
+
+
+def test_a_filter_is_never_dropped(workspace, monkeypatch):
+    manager = workspace.manager
+    manager.store("notes", "public text", {"scope": "public"})
+    manager.store("notes", "private text", {"scope": "private"})
+
+    assert manager.retrieve_filtered("notes", "text", {"scope": "public"}) == ["public text"]
+
+    # A filter the database refuses must not turn into a search without one.
+    assert manager.retrieve_filtered("notes", "text", {"scope": {"$nonsense": 1}}) == []
+
+
+# ── Ids ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("library, add", [
+    ("experiential", lambda s, text: s.add_entry(text, {"entry_type": "x"})),
+    ("aesthetics", lambda s, text: s.add_pattern(text, {"pattern_type": "x"})),
+    ("tensions", lambda s, text: s.add_tension(text, {"tension_type": "x"})),
+])
+def test_new_text_is_stored_after_a_deletion(workspace, library, add):
+    """Numbering from count() gave new text the number of a stored one, and
+    ChromaDB ignores an add of an existing id."""
+    from app.memory.library_store import delete_passages
+
+    store = _open(library, workspace.root)
+    for text in ("one", "two", "three"):
+        assert add(store, text)
+    first = store._collection.get(where_document={"$contains": "one"})["ids"]
+    delete_passages(library, store._collection, first)
+
+    assert add(store, "four")
+
+    assert _texts(store) == {"two", "three", "four"}
+
+
+# ── Replacing ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("library", ["philosophy", "episteme"])
+def test_replacing_a_text(workspace, library):
+    store = _open(library, workspace.root)
+    labels = {"source_file": "a.md"}
+    store.replace_source("a.md", ["same", "old"], [labels, labels])
+    store.replace_source("b.md", ["other"], [{"source_file": "b.md"}])
+
+    store.replace_source("a.md", ["same", "new"], [labels, labels])
+
+    assert _texts(store) == {"same", "new", "other"}
+    assert _replayed(library, store._collection.name) == set(
+        store._collection.get()["ids"])
+
+
+@pytest.mark.parametrize("library", ["philosophy", "episteme"])
+def test_a_failed_replacement_keeps_the_old_text(workspace, library):
+    store = _open(library, workspace.root)
+    labels = {"source_file": "a.md"}
+    store.replace_source("a.md", ["old"], [labels])
+    workspace.break_embedding()
+
+    with pytest.raises(RuntimeError):
+        store.replace_source("a.md", ["new"], [labels])
+
+    assert _texts(store) == {"old"}
+
+
+def _document(root: Path, name: str, topic: str) -> str:
+    path = root / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"The {topic} document says something about {topic}. " * 5)
+    return str(path)
+
+
+def test_replacing_a_document_in_the_knowledge_base(workspace):
+    store = _open("knowledge", workspace.root)
+    store.add_document(_document(workspace.root, "first.txt", "apples"))
+
+    store.add_document(_document(workspace.root, "second.txt", "pears"),
+                       replaces="first.txt")
+
+    assert _texts(store) and all("pears" in text for text in _texts(store))
+
+
+def test_a_document_that_cannot_be_embedded_replaces_nothing(workspace):
+    store = _open("knowledge", workspace.root)
+    path = _document(workspace.root, "first.txt", "apples")
+    store.add_document(path)
+    _document(workspace.root, "first.txt", "pears")
+    workspace.break_embedding()
+
+    try:
+        result = store.add_document(path)
+    except RuntimeError:
+        pass
+    else:
+        assert not result.success
+
+    assert _texts(store) and all("apples" in text for text in _texts(store))
+
+
+def test_a_document_can_be_removed_by_its_file_name(workspace):
+    store = _open("knowledge", workspace.root)
+    store.add_document(_document(workspace.root, "first.txt", "apples"))
+
+    assert store.remove_document("first.txt") > 0
+    assert _texts(store) == set()
+
+
+# ── Emptying and deleting ────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("library", LIBRARIES)
+def test_an_emptied_library_stays_empty_after_a_rebuild(workspace, library):
+    from app.memory.library_store import write_passages
+    from app.memory.source_ledger import append_row
+
+    store = _open(library, workspace.root)
+    name = store._collection.name
+    write_passages(library, store._collection, ["a"], ["text"], [{"k": "v"}])
+    append_row(library, name, "only-in-ledger", "older text", {"k": "v"})
+
+    if library == "knowledge":
+        store.reset()
+    else:
+        store.reset_collection()
+
+    assert store._collection.count() == 0
+    assert _replayed(library, name) == set()
+
+
+def test_a_settled_tension_keeps_its_other_labels(workspace):
+    from app.memory.library_store import update_labels
+    from app.memory.source_ledger import read_all
+
+    store = _open("tensions", workspace.root)
+    store.add_tension("speed against care", {
+        "tension_type": "value", "resolution_status": "unresolved"}, "ten_1")
+
+    labels = update_labels("tensions", store._collection, "ten_1",
+                           {"resolution_status": "resolved"})
+
+    assert labels["tension_type"] == "value"
+    assert labels["resolution_status"] == "resolved"
+    # A rebuild takes the labels of the last update as the complete set.
+    assert list(read_all("tensions"))[-1].metadata == labels
+    assert update_labels("tensions", store._collection, "unknown", {"a": 1}) is None
+
+
+def test_deletions_do_not_look_like_lost_data(workspace):
+    from app.memory.library_store import delete_passages, write_passages
+    from app.memory.source_ledger import check_drift
+
+    store = _open("episteme", workspace.root)
+    ids = [f"p{n}" for n in range(10)]
+    write_passages("episteme", store._collection, ids, ids, [{"k": "v"}] * 10)
+    delete_passages("episteme", store._collection, ids[:5])
+
+    drift = check_drift("episteme")
+
+    assert drift.ledger_rows == 5
+    assert not drift.needs_replay
+
+
+def test_emptying_the_knowledge_base_needs_the_phrase(monkeypatch):
+    fastapi = pytest.importorskip("fastapi")
+    from app.api import kb
+
+    def not_reached() -> None:
+        raise AssertionError("the store was opened without confirmation")
+
+    monkeypatch.setattr(kb, "_get_kb_store", not_reached)
+    with pytest.raises(fastapi.HTTPException) as refused:
+        asyncio.run(kb.kb_reset_endpoint())
+    assert refused.value.status_code == 400
+    with pytest.raises(fastapi.HTTPException):
+        asyncio.run(kb.business_kb_reset("some-business", confirm="yes"))
+
+
+def test_a_rebuilt_library_is_complete_and_searched_the_same_way(workspace):
+    from app.memory.library_store import write_passages
+    from app.memory.source_ledger import append_row, replay_kb
+
+    store = _open("philosophy", workspace.root)
+    name = store._collection.name
+    write_passages("philosophy", store._collection, ["a"], ["virtue"], [{"k": "v"}])
+    append_row("philosophy", name, "no-labels", "habit", {})
+    store._client.delete_collection(name)
+
+    result = replay_kb("philosophy")
+
+    rebuilt = workspace.manager.get_kb_client("philosophy").get_collection(name)
+    assert result.rows_upserted == 2 and rebuilt.count() == 2
+    assert rebuilt.metadata == {"hnsw:space": "cosine"}
+
+
+def test_a_memory_without_labels_is_stored(workspace):
+    workspace.manager.store("team_shared", "no labels")
+    assert workspace.manager.retrieve("team_shared", "labels") == ["no labels"]
+
+
+# ── Uploading fiction again ──────────────────────────────────────────
+
+
+def test_only_passages_the_new_book_did_not_renew_are_dropped(workspace):
+    pytest.importorskip("fastapi")
+    from app.api.fiction import _drop_replaced, _ingest_times
+
+    col = workspace.manager.get_client().get_or_create_collection("fiction_inspiration")
+
+    def put(doc_id: str, day: str) -> None:
+        col.upsert(ids=[doc_id], documents=[f"{doc_id} {day}"],
+                   embeddings=[_fake_embed(doc_id)],
+                   metadatas=[{"source_file": "book.md", "ingested_at": day}])
+
+    for doc_id in ("start", "middle", "end"):
+        put(doc_id, "monday")
+    before = _ingest_times(col, "book.md")
+    put("start", "tuesday")   # the new version is shorter
+    put("extra", "tuesday")
+
+    _drop_replaced(col, "book.md", before)
+
+    assert set(col.get()["ids"]) == {"start", "extra"}
+
+
+# ── Searching ────────────────────────────────────────────────────────
+
+
+def test_shared_search_looks_in_the_right_library(workspace, monkeypatch):
+    import app.philosophy.vectorstore as philosophy
+    from app.retrieval.orchestrator import RetrievalOrchestrator
+
+    store = _open("philosophy", workspace.root)
+    monkeypatch.setattr(philosophy, "_store", store)
+    store.replace_source("stoic.md", ["virtue is enough"], [
+        {"source_file": "stoic.md", "tradition": "stoic"}])
+    store.replace_source("other.md", ["virtue is habit"], [
+        {"source_file": "other.md", "tradition": "aristotelian"}])
+
+    hits = RetrievalOrchestrator._retrieve_one(
+        "virtue is", store._collection.name, 5, {"tradition": "stoic"}, 0.0)
+
+    assert [hit["text"] for hit in hits] == ["virtue is enough"]
+    # It used to create an empty namesake in the main store and search that.
+    names = {c.name for c in workspace.manager.get_client().list_collections()}
+    assert store._collection.name not in names
+
+
+def test_every_library_is_found_by_its_collection_name():
+    from app.companion.workspace_kb import DEFAULT_KB_COLLECTIONS
+
+    known = {
+        importlib.import_module(f"app.{library}.config").COLLECTION_NAME
+        for library in LIBRARIES if library != "knowledge"
+    }
+    assert set(DEFAULT_KB_COLLECTIONS) <= known
+
+
+def test_cutting_a_research_text_does_not_repeat_its_end():
+    from app.episteme.ingestion import chunk_text
+
+    text = " ".join(f"word{n}" for n in range(3000))
+    chunks = [chunk for chunk, _position in chunk_text(text)]
+
+    assert len(chunks) > 1
+    assert chunks[-1].split()[-1] == "word2999"
+    assert not any(
+        later in earlier
+        for i, earlier in enumerate(chunks) for later in chunks[i + 1:]
+    )
+
+
+def test_an_argument_is_found_by_its_whole_passage():
+    """Arguments are stored with the first part of a passage."""
+    from app.philosophy.dialectics import CLAIM_CHARS, _node_id
+
+    passage = "Virtue is the only good. " * 100
+    assert len(passage) > CLAIM_CHARS
+    assert _node_id(passage) == _node_id(passage[:CLAIM_CHARS])
+    assert _node_id(passage) != _node_id("Pleasure is the only good. " * 100)
+
+
+# ── Found by the review of this repair ───────────────────────────────
+
+
+def test_two_uploads_of_one_text_at_the_same_time_leave_one_version(workspace, monkeypatch):
+    """The slower upload must see what the faster one has stored meanwhile."""
+    store = _open("philosophy", workspace.root)
+    store.replace_source("a.md", ["first version"], [{"source_file": "a.md"}])
+
+    def embed_while_another_upload_finishes(text: str) -> list[float]:
+        monkeypatch.setattr(workspace.manager, "embed", _fake_embed)
+        store.replace_source("a.md", ["second version"], [{"source_file": "a.md"}])
+        return _fake_embed(text)
+
+    monkeypatch.setattr(workspace.manager, "embed", embed_while_another_upload_finishes)
+    store.replace_source("a.md", ["third version"], [{"source_file": "a.md"}])
+
+    assert _texts(store) == {"third version"}
+
+
+def test_only_one_change_at_a_time(workspace):
+    """A change waits while another thread is in the middle of one."""
+    from app.memory.library_store import library_lock
+
+    store = _open("philosophy", workspace.root)
+    writer = threading.Thread(target=store.replace_source, args=(
+        "a.md", ["text"], [{"source_file": "a.md"}]))
+    with library_lock("philosophy"):
+        writer.start()
+        writer.join(timeout=0.3)
+        assert _texts(store) == set()
+    writer.join(timeout=10)
+    assert _texts(store) == {"text"}
+
+
+def test_nothing_is_deleted_if_the_ledger_cannot_note_it(workspace, monkeypatch):
+    from app.memory import source_ledger
+
+    store = _open("episteme", workspace.root)
+    store.replace_source("a.md", ["kept"], [{"source_file": "a.md"}])
+    monkeypatch.setattr(source_ledger, "_safe_append", _disk_full)
+
+    with pytest.raises(RuntimeError, match="nothing was deleted"):
+        store.remove_by_source("a.md")
+    with pytest.raises(RuntimeError, match="nothing was deleted"):
+        store.reset_collection()
+
+    assert _texts(store) == {"kept"}
+
+
+def test_a_text_missing_from_the_ledger_is_reported(workspace, monkeypatch, caplog):
+    from app.memory import source_ledger
+
+    monkeypatch.setattr(source_ledger, "_safe_append", _disk_full)
+    _open("episteme", workspace.root).replace_source(
+        "a.md", ["stored"], [{"source_file": "a.md"}])
+    assert "1 of 1 episteme passages not in ledger" in caplog.text
+
+
+def _disk_full(*_args: Any) -> None:
+    raise OSError("no space left on device")
+
+
+def test_a_name_that_several_documents_share_removes_none(workspace):
+    from app.knowledge_base.vectorstore import SeveralDocuments
+
+    store = _open("knowledge", workspace.root)
+    first = _document(workspace.root / "one", "readme.txt", "apples")
+    second = _document(workspace.root / "two", "readme.txt", "pears")
+    upload = _document(workspace.root / "kb_upload_x", "readme.txt", "plums")
+    store.add_document(first)
+    store.add_document(second)
+    before = _texts(store)
+
+    with pytest.raises(SeveralDocuments, match="Name one by its path"):
+        store.remove_document("readme.txt")
+    with pytest.raises(SeveralDocuments):
+        store.add_document(upload, replaces="readme.txt")
+    assert _texts(store) == before
+
+    assert store.remove_document(first) > 0
+    assert all("pears" in text for text in _texts(store))
+
+
+def test_uploads_under_one_name_are_versions_of_one_document(workspace):
+    store = _open("knowledge", workspace.root)
+    for folder, topic in (("kb_upload_1", "apples"), ("kb_upload_2", "pears")):
+        store.add_document(_document(workspace.root / folder, "readme.txt", topic))
+
+    newest = _document(workspace.root / "kb_upload_3", "readme.txt", "plums")
+    assert store.add_document(newest, replaces="readme.txt").success
+
+    assert all("plums" in text for text in _texts(store))
+
+
+def test_a_new_version_does_not_overwrite_the_old_one_before_it_is_complete(
+    workspace, monkeypatch,
+):
+    from app.memory import library_store
+
+    store = _open("knowledge", workspace.root)
+    path = _document(workspace.root, "guide.txt", "apples")
+    store.add_document(path)
+    before = _texts(store)
+    _document(workspace.root, "guide.txt", "pears")
+
+    # The first passage is stored, then the disk is full.
+    noted = iter([None])
+    monkeypatch.setattr(library_store, "_BATCH", 1)
+    monkeypatch.setattr(
+        library_store, "_note_added", lambda *_: next(noted, None) or _disk_full())
+    with pytest.raises(OSError):
+        store.add_document(path)
+
+    assert before <= _texts(store)
+
+
+def test_a_document_without_text_replaces_nothing(workspace):
+    store = _open("knowledge", workspace.root)
+    path = _document(workspace.root, "guide.txt", "apples")
+    store.add_document(path)
+    before = _texts(store)
+    Path(path).write_text("too short")
+
+    result = store.add_document(path)
+
+    assert not result.success and "short" in result.error
+    assert _texts(store) == before
+
+
+def test_an_upload_that_was_not_stored_leaves_the_file_as_it_was(tmp_path):
+    from app.api.kb_dedup import put_back
+
+    old, new = tmp_path / "old.md", tmp_path / "new.md"
+    old.write_text("replacement")
+    new.write_text("first upload")
+    put_back(old, b"original")
+    put_back(new, None)
+    assert old.read_text() == "original"
+    assert not new.exists()
+
+
+def test_the_ledger_has_the_new_text_of_an_overwritten_passage(workspace):
+    from app.memory.library_store import note_stored
+    from app.memory.source_ledger import read_all
+
+    col = workspace.manager.get_client().get_or_create_collection("fiction_inspiration")
+    for text in ("old text", "new text"):
+        col.upsert(ids=["p1"], documents=[text], embeddings=[_fake_embed(text)],
+                   metadatas=[{"source_file": "book.md"}])
+        note_stored("memory", col, {"source_file": "book.md"})
+    assert [row.text for row in read_all("memory")][-1] == "new text"
+
+
+def test_the_rebuild_drill_counts_documents_not_ledger_rows(workspace):
+    from app.memory.source_ledger import count_rows, count_surviving
+    from app.resilience_drills.drills import embedding_rotation, source_ledger_replay
+
+    store = _open("philosophy", workspace.root)
+    for version in range(40):
+        store.replace_source("a.md", [f"version {version}"], [{"source_file": "a.md"}])
+
+    assert count_rows("philosophy") == 79
+    assert count_surviving("philosophy") == 1
+    assert count_surviving("philosophy", max_rows=1) == 1
+    assert embedding_rotation._pick_kb() is None
+    assert source_ledger_replay._run().status.value == "pass"
+
+    store.reset_collection()
+    assert source_ledger_replay._pick_kb() is None
+
+
+def test_the_dashboard_reset_button_sends_the_phrase():
+    from app.api.kb import RESET_PHRASE
+
+    page = Path(__file__).resolve().parents[1] / "dashboard" / "public" / "index.html"
+    button = page.read_text().split("window.resetKB")[1].split("\n};")[0]
+    assert f'encodeURIComponent("{RESET_PHRASE}")' in button
+    assert 'sendCmd("kb reset confirm")' in button
+
+
+def test_a_text_without_labels_reaches_the_copy_for_a_new_model(workspace, monkeypatch):
+    """While the embedding model is being changed, every text is stored twice."""
+    from app.memory.embedding_migration import dual_write
+
+    plan = SimpleNamespace(plan_id="p1", target=None, targets=[
+        SimpleNamespace(kind="chromadb", collection="team_shared", kb="memory")])
+    monkeypatch.setattr(dual_write.state_mod, "dual_write_enabled", lambda: True)
+    monkeypatch.setattr(dual_write.state_mod, "increment_shadow_write", lambda _n: None)
+    monkeypatch.setattr(dual_write.plan_mod, "load_plan", lambda: plan)
+    monkeypatch.setattr(dual_write, "_embed_target", lambda *_: _fake_embed("a text"))
+
+    dual_write.maybe_dual_write("team_shared", "1", "a text", None)
+
+    copy = workspace.manager.get_kb_client("memory").get_collection(
+        dual_write.shadow_collection_name("team_shared", "p1"))
+    assert copy.get(ids=["1"])["documents"] == ["a text"]

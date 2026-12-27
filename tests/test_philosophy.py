@@ -487,11 +487,11 @@ class TestAPIRoutes:
         )
         assert "remove_by_source" in src
 
-    def test_reingest_resets_collection(self):
+    def test_reingest_keeps_the_library_while_reading(self):
         src = inspect.getsource(
             __import__("app.philosophy.api", fromlist=["reingest_all"]).reingest_all
         )
-        assert "reset_collection" in src
+        assert "reset_collection" not in src
         assert "ingest_directory" in src
 
 

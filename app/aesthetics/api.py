@@ -111,9 +111,10 @@ async def upload_pattern(
 @aesthetics_router.delete("/patterns/{pattern_id}")
 async def delete_pattern(pattern_id: str):
     from app.aesthetics.vectorstore import get_store
+    from app.memory.library_store import delete_passages
     store = get_store()
     try:
-        store._collection.delete(ids=[pattern_id])
+        delete_passages("aesthetics", store._collection, [pattern_id])
         _report_async()
         return {"status": "ok", "deleted": pattern_id}
     except Exception as e:

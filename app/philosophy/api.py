@@ -91,17 +91,6 @@ async def upload_philosophy_text(
     )
     if dup and not overwrite:
         raise HTTPException(status_code=409, detail=dup.as_detail())
-    if dup and overwrite:
-        # Remove the old file + chunks before re-ingesting fresh.
-        try:
-            (texts_dir_path / dup.existing_filename).unlink(missing_ok=True)
-            if col is not None:
-                await asyncio.to_thread(
-                    get_store().remove_by_source, dup.existing_filename,
-                )
-        except Exception:
-            logger.debug("philosophy: pre-overwrite cleanup failed", exc_info=True)
-
     text = contents.decode("utf-8", errors="replace")
 
     # If no frontmatter in the file and form fields provided, prepend it
@@ -118,11 +107,6 @@ async def upload_philosophy_text(
         frontmatter_lines.append("---\n")
         text = "\n".join(frontmatter_lines) + text
 
-    # Save to texts directory
-    dest = _texts_dir() / safe_name
-    dest.write_text(text, encoding="utf-8")
-
-    # Ingest
     try:
         from app.philosophy.ingestion import ingest_text
         chunks_added = await asyncio.to_thread(
@@ -138,6 +122,18 @@ async def upload_philosophy_text(
         logger.exception("Philosophy ingestion failed")
         logger.error(f"API error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
+    if not chunks_added:
+        raise HTTPException(status_code=422, detail="The text is too short to store.")
+    # Saved only now: a text that was not stored must not replace the old file.
+    (_texts_dir() / safe_name).write_text(text, encoding="utf-8")
+
+    # Ingesting replaced the passages of a text with the same name. A copy of
+    # this text under another name goes only now that the new one is stored.
+    if dup and dup.existing_filename != safe_name:
+        await asyncio.to_thread(
+            get_store().remove_by_source, dup.existing_filename,
+        )
+        (texts_dir_path / dup.existing_filename).unlink(missing_ok=True)
 
     # Report stats to Firebase
     try:
@@ -172,10 +168,6 @@ async def upload_philosophy_raw_text(
     if not safe_name.endswith((".md", ".txt")):
         safe_name += ".md"
 
-    # Save
-    dest = _texts_dir() / safe_name
-    dest.write_text(text, encoding="utf-8")
-
     try:
         from app.philosophy.ingestion import ingest_text
         chunks_added = await asyncio.to_thread(
@@ -191,6 +183,10 @@ async def upload_philosophy_raw_text(
         logger.exception("Philosophy text ingestion failed")
         logger.error(f"API error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
+    if not chunks_added:
+        raise HTTPException(status_code=422, detail="The text is too short to store.")
+    # Saved only now: a text that was not stored must not replace the old file.
+    (_texts_dir() / safe_name).write_text(text, encoding="utf-8")
 
     try:
         _report_stats_async()
@@ -296,13 +292,13 @@ async def delete_philosophy_text(filename: str):
 
 @philosophy_router.post("/reingest")
 async def reingest_all():
-    """Re-ingest all texts from the texts directory.
+    """Read all texts from the texts directory again.
 
-    Useful after changing embedding models.
+    Each text keeps its old passages until its new ones are stored, so a
+    failure part-way loses nothing. Texts without a file are left alone.
     """
     try:
         store = await asyncio.to_thread(_get_store)
-        await asyncio.to_thread(store.reset_collection)
 
         from app.philosophy.ingestion import ingest_directory
         summary = await asyncio.to_thread(ingest_directory, _texts_dir(), store)

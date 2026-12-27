@@ -1,0 +1,255 @@
+"""
+library_store.py — loss-safe operations shared by every ChromaDB library.
+
+The per-library stores (knowledge, episteme, philosophy, experiential,
+aesthetics, tensions) each had their own copy of "open, add, replace, empty".
+The copies shared four faults, all of which lose text without saying so:
+
+  * a collection whose vectors had an unexpected length was deleted on open;
+  * new passages were numbered from ``count()``, so after any deletion they
+    took numbers still in use, and ChromaDB silently ignores an ``add`` of an
+    existing id;
+  * replacing a text removed the old copy before the new one was embedded, so
+    an embedding outage in between lost the text;
+  * emptying a collection left no deletions in the source ledger, so the next
+    ledger replay brought everything back.
+
+Rules kept here: opening and searching never delete; a replacement is in place
+before the old copy goes; a deletion is recorded in the source ledger before it
+happens; one change at a time per library.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import logging
+import threading
+from collections.abc import Callable
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+COSINE: dict[str, str] = {"hnsw:space": "cosine"}
+_BATCH = 50
+
+# Libraries that keep their own ChromaDB directory. Everything else is a
+# collection in the main memory store.
+_LIBRARIES: tuple[str, ...] = (
+    "episteme", "experiential", "philosophy", "aesthetics", "tensions",
+)
+
+
+def store_for_collection(name: str) -> Any | None:
+    """Return the library store that holds collection ``name``.
+
+    None means the collection is in the main memory store. Asking the main
+    store for a library's collection finds nothing and leaves an empty
+    collection behind.
+    """
+    for library in _LIBRARIES:
+        config = importlib.import_module(f"app.{library}.config")
+        if config.COLLECTION_NAME == name:
+            return importlib.import_module(f"app.{library}.vectorstore").get_store()
+    return None
+
+
+def dimension_mismatch(col: Any) -> tuple[int, int] | None:
+    """Return ``(stored, expected)`` vector lengths when they differ."""
+    from app.memory.chromadb_manager import get_embed_dim
+
+    try:
+        if col.count() == 0:
+            return None
+        sample = col.peek(1) or {}
+        embeddings = sample.get("embeddings")
+        if embeddings is None or len(embeddings) == 0 or embeddings[0] is None:
+            return None
+        stored, expected = len(embeddings[0]), int(get_embed_dim())
+    except Exception:
+        logger.debug("library_store: vector length check failed", exc_info=True)
+        return None
+    return (stored, expected) if stored and stored != expected else None
+
+
+def warn_on_mismatch(col: Any, name: str) -> tuple[int, int] | None:
+    """Log and return a vector length mismatch. The collection is left as is."""
+    mismatch = dimension_mismatch(col)
+    if mismatch is None:
+        return None
+    logger.error(
+        "ChromaDB: dimension mismatch in '%s' (stored=%d, model=%d). The "
+        "collection is kept, but cannot be searched or added to until it is "
+        "rebuilt with the current model (python -m app.memory.chromadb_rebuild).",
+        name, *mismatch,
+    )
+    return mismatch
+
+
+def open_collection(client: Any, name: str) -> Any:
+    """Open or create a cosine collection. Never deletes existing data."""
+    col = client.get_or_create_collection(name=name, metadata=dict(COSINE))
+    warn_on_mismatch(col, name)
+    return col
+
+
+def passage_ids(prefix: str, source: str, passages: list[str]) -> list[str]:
+    """Ids that stay the same for the same text at the same place."""
+    return [
+        f"{prefix}_" + hashlib.sha256(
+            f"{source}\x1f{index}\x1f{passage}".encode()
+        ).hexdigest()[:24]
+        for index, passage in enumerate(passages)
+    ]
+
+
+def library_lock(kb: str) -> threading.RLock:
+    """The lock that lets one change at a time into a library.
+
+    Two uploads of one text at the same time would otherwise keep both
+    versions, or delete each other's.
+    """
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(kb, threading.RLock())
+
+
+def write_passages(
+    kb: str,
+    col: Any,
+    ids: list[str],
+    passages: list[str],
+    metadatas: list[dict],
+) -> int:
+    """Embed all passages, then store them and note them in the ledger.
+
+    Embedding comes first for the whole text: if it fails, it raises before
+    anything has been written.
+    """
+    return replace_passages(kb, col, list, ids, passages, metadatas)
+
+
+def replace_passages(
+    kb: str,
+    col: Any,
+    find_old: Callable[[], list[str]],
+    ids: list[str],
+    passages: list[str],
+    metadatas: list[dict],
+) -> int:
+    """Store the new passages, and only then remove the old ones.
+
+    ``find_old`` returns the ids to replace. It is called after the embedding,
+    which can take minutes, so that it sees what another upload has stored.
+    """
+    from app.memory.chromadb_manager import embed
+
+    if not (len(ids) == len(passages) == len(metadatas)):
+        raise ValueError(
+            f"ids ({len(ids)}), passages ({len(passages)}) and metadatas "
+            f"({len(metadatas)}) must match"
+        )
+    embeddings = [embed(passage) for passage in passages]
+    with library_lock(kb):
+        kept = set(ids)
+        old_ids = [old for old in find_old() if old not in kept]
+        for start in range(0, len(ids), _BATCH):
+            part = slice(start, start + _BATCH)
+            col.upsert(
+                ids=ids[part],
+                documents=passages[part],
+                metadatas=metadatas[part],
+                embeddings=embeddings[part],
+            )
+            _note_added(kb, col.name, ids[part], passages[part], metadatas[part])
+        delete_passages(kb, col, old_ids)
+    return len(ids)
+
+
+def matching_ids(col: Any, where: dict) -> list[str]:
+    """Ids of the passages whose labels match ``where``."""
+    found = col.get(where=where, include=[]) or {}
+    return list(found.get("ids") or [])
+
+
+def delete_passages(kb: str, col: Any, ids: list[str]) -> int:
+    """Delete passages. Raises, and deletes nothing, if the ledger cannot
+    note it: the next replay would bring them back."""
+    ids = list(ids)
+    if not ids:
+        return 0
+    with library_lock(kb):
+        _note_deleted(kb, col.name, ids)
+        col.delete(ids=ids)
+    return len(ids)
+
+
+def note_stored(kb: str, col: Any, where: dict) -> None:
+    """Note passages in the ledger that were stored without it."""
+    found = col.get(where=where, include=["documents", "metadatas"]) or {}
+    ids = list(found.get("ids") or [])
+    _note_added(kb, col.name, ids, found.get("documents") or [],
+                found.get("metadatas") or [])
+
+
+def update_labels(kb: str, col: Any, doc_id: str, changes: dict) -> dict | None:
+    """Change some labels of one passage. Returns all its labels, or None if
+    there is no such passage.
+
+    A ledger replay takes the labels of an update as the complete set, so the
+    complete set is what gets stored, not only the changed ones.
+    """
+    found = col.get(ids=[doc_id], include=["metadatas"]) or {}
+    if not found.get("ids"):
+        return None
+    current = (found.get("metadatas") or [None])[0] or {}
+    labels = {**current, **changes}
+    col.update(ids=[doc_id], metadatas=[labels])
+    from app.memory.source_ledger import hook_collection_update
+
+    if not hook_collection_update(kb, col.name, [doc_id], metadatas=[labels]):
+        logger.error("library_store: %s label change not in ledger", kb)
+    return labels
+
+
+def empty_collection(kb: str, client: Any, col: Any) -> Any:
+    """Empty a collection on the owner's request and return the new, empty one.
+
+    Rows that are only in the ledger are marked deleted too, or the next
+    replay would bring them back.
+    """
+    from app.memory.source_ledger import surviving_ids
+
+    name = col.name
+    with library_lock(kb):
+        ids = set((col.get(include=[]) or {}).get("ids") or [])
+        ids.update(surviving_ids(kb, name))
+        # Noted first: cut off in the middle, the texts are still there and
+        # can be deleted again. The other way round they would come back.
+        _note_deleted(kb, name, sorted(ids))
+        client.delete_collection(name)
+        return client.get_or_create_collection(name=name, metadata=dict(COSINE))
+
+
+def _note_added(
+    kb: str, name: str, ids: list[str], passages: list[str], metadatas: list[dict],
+) -> None:
+    """Note stored passages. A gap is filled by the daily ledger bootstrap."""
+    from app.memory.source_ledger import hook_collection_add
+
+    noted = hook_collection_add(kb, name, ids, passages, metadatas)
+    if noted < len(ids):
+        logger.error("library_store: %d of %d %s passages not in ledger",
+                     len(ids) - noted, len(ids), kb)
+
+
+def _note_deleted(kb: str, name: str, ids: list[str]) -> None:
+    from app.memory.source_ledger import hook_collection_delete
+
+    noted = hook_collection_delete(kb, name, ids)
+    if noted < len(ids):
+        raise RuntimeError(
+            f"{kb}: nothing was deleted, because the ledger could not be "
+            f"written ({noted} of {len(ids)} deletions noted)"
+        )

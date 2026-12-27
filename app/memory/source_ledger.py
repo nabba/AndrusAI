@@ -950,6 +950,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     try:
         from app.memory import chromadb_manager  # late import
+        from app.memory.library_store import COSINE
     except Exception as exc:
         result.error = f"chromadb_manager_import: {exc}"
         return result
@@ -1031,7 +1032,12 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
         if col_name not in result.collections_seen:
             result.collections_seen.append(col_name)
         try:
-            col = client.get_or_create_collection(col_name)
+            # A library is searched by cosine, set when its collection is
+            # created. Rebuilt without it, relevant passages score too low.
+            col = client.get_or_create_collection(
+                col_name,
+                **({} if kb_name == "memory" else {"metadata": dict(COSINE)}),
+            )
         except Exception as exc:
             logger.warning(
                 "source_ledger.replay_kb: collection %s open failed: %s",
@@ -1047,7 +1053,9 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
             try:
                 ids = [r.doc_id for r in batch]
                 docs = [r.text for r in batch]
-                metas = [r.metadata or {} for r in batch]
+                # None, not {}: ChromaDB refuses an empty set of labels, and
+                # with it the whole batch.
+                metas = [r.metadata or None for r in batch]
                 # Compute embeddings in a single pass using the live
                 # backend. We could let chromadb auto-embed but the
                 # gateway has a curated embed function with metal
@@ -1237,12 +1245,16 @@ def check_drift(kb_name: str) -> DriftResult:
     lost). Ledger-short is repaired by bootstrap, not replay.
     """
     result = DriftResult(kb_name=kb_name)
-    result.ledger_rows = count_rows(kb_name)
 
-    # Per-collection ledger counts.
-    for row in read_all(kb_name):
-        result.ledger_rows_by_collection[row.collection] = (
-            result.ledger_rows_by_collection.get(row.collection, 0) + 1
+    # Count the documents the ledger says should exist, not its rows: updates
+    # and deletions are rows too, and would look like lost data.
+    state, _ = _fold_ledger_from(ledger_path(kb_name), 0)
+    for (collection, _doc_id), row in state.items():
+        if row is None:
+            continue
+        result.ledger_rows += 1
+        result.ledger_rows_by_collection[collection] = (
+            result.ledger_rows_by_collection.get(collection, 0) + 1
         )
 
     try:
@@ -1409,6 +1421,26 @@ def _fold_ledger_from(ledger: Path, start_offset: int,
     except OSError:
         pass
     return state, rows
+
+
+def count_surviving(kb_name: str, max_rows: Optional[int] = None) -> int:
+    """How many documents a replay of (the first ``max_rows`` rows of) the
+    ledger brings back. Updates and deletions are rows, but not documents."""
+    state: dict = {}
+    for seen, row in enumerate(read_all(kb_name)):
+        if max_rows is not None and seen >= max_rows:
+            break
+        _apply_row_to_state(state, row)
+    return sum(1 for row in state.values() if row is not None)
+
+
+def surviving_ids(kb_name: str, collection: str) -> list[str]:
+    """Doc ids a full replay would bring back into ``collection``."""
+    state, _ = _fold_ledger_from(ledger_path(kb_name), 0)
+    return [
+        doc_id for (name, doc_id), row in state.items()
+        if name == collection and row is not None
+    ]
 
 
 def compact_ledger(kb_name: str, force: bool = False) -> CompactionResult:

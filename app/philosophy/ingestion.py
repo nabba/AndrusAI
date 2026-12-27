@@ -145,9 +145,6 @@ def ingest_file(
         logger.warning(f"No chunks produced from: {filepath.name}")
         return 0
 
-    # Remove existing chunks from this source before re-ingesting
-    store.remove_by_source(filepath.name)
-
     chunks = []
     metadatas = []
     for chunk_content, char_position in raw_chunks:
@@ -156,7 +153,9 @@ def ingest_file(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    added = store.add_documents(chunks=chunks, metadatas=metadatas)
+    added = store.replace_source(
+        filepath.name, chunks=chunks, metadatas=metadatas,
+    )
     logger.info(
         f"  → {added} chunks from {filepath.name} "
         f"({base_meta['author']}, {base_meta['tradition']})"
@@ -190,7 +189,7 @@ def _detect_dialectics(
     a Claim → CounterClaim relationship.
     """
     try:
-        from app.philosophy.dialectics import get_graph
+        from app.philosophy.dialectics import CLAIM_CHARS, get_graph
         graph = get_graph()
     except Exception:
         return
@@ -204,8 +203,8 @@ def _detect_dialectics(
         first_200 = chunk_b[:200]
         if _COUNTER_PATTERNS.search(first_200):
             graph.store_argument(
-                claim_text=chunks[i][:1000],
-                counter_claim_text=chunk_b[:1000],
+                claim_text=chunks[i][:CLAIM_CHARS],
+                counter_claim_text=chunk_b[:CLAIM_CHARS],
                 source=source,
                 tradition_a=tradition,
                 tradition_b=tradition,
@@ -242,8 +241,6 @@ def ingest_text(
     if not raw_chunks:
         return 0
 
-    store.remove_by_source(filename)
-
     chunks = []
     metadatas = []
     for chunk_content, char_position in raw_chunks:
@@ -252,7 +249,9 @@ def ingest_text(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    return store.add_documents(chunks=chunks, metadatas=metadatas)
+    added = store.replace_source(filename, chunks=chunks, metadatas=metadatas)
+    _detect_dialectics(chunks, metadatas, base_meta)
+    return added
 
 def ingest_directory(
     texts_dir: Path | None = None,

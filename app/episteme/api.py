@@ -47,7 +47,7 @@ async def _process_one_upload(
 
     # ── Duplicate check (2026-04-26) ─────────────────────────────────
     import asyncio as _asyncio_dup
-    from app.api.kb_dedup import find_duplicate
+    from app.api.kb_dedup import find_duplicate, put_back
     try:
         from app.episteme.vectorstore import get_store as _get_episteme_store
         col = getattr(_get_episteme_store(), "_collection", None)
@@ -68,15 +68,6 @@ async def _process_one_upload(
             "duplicate": dup.as_detail(),
             "chunks_created": 0,
         }
-    if dup and overwrite:
-        try:
-            (texts_dir / dup.existing_filename).unlink(missing_ok=True)
-            if col is not None and hasattr(_get_episteme_store(), "remove_by_source"):
-                await _asyncio_dup.to_thread(
-                    _get_episteme_store().remove_by_source, dup.existing_filename,
-                )
-        except Exception:
-            logger.debug("episteme: pre-overwrite cleanup failed", exc_info=True)
 
     dest = texts_dir / safe_name
     text = content.decode("utf-8", errors="replace")
@@ -90,6 +81,7 @@ async def _process_one_upload(
         )
         text = frontmatter + text
 
+    previous = dest.read_bytes() if dest.exists() else None
     dest.write_text(text, encoding="utf-8")
 
     try:
@@ -105,9 +97,28 @@ async def _process_one_upload(
         from app.episteme.ingestion import ingest_file
         import asyncio as _asyncio
         chunks = await _asyncio.to_thread(ingest_file, dest)
+        if not chunks:
+            raise ValueError("The text is too short to store.")
     except Exception as e:
+        put_back(dest, previous)
         logger.error("Ingestion failed for %s: %s", safe_name, e)
         return {"filename": safe_name, "error": str(e)[:200], "chunks_created": 0}
+
+    # Ingesting replaced the passages of a text with the same name. A copy
+    # under another name goes only now that the new one is stored.
+    if dup and dup.existing_filename != safe_name:
+        try:
+            await _asyncio.to_thread(
+                _get_episteme_store().remove_by_source, dup.existing_filename,
+            )
+            (texts_dir / dup.existing_filename).unlink(missing_ok=True)
+        except Exception as e:
+            logger.error("Old copy %s not removed: %s", dup.existing_filename, e)
+            return {
+                "filename": safe_name,
+                "error": f"Stored, but the old copy '{dup.existing_filename}' is still there",
+                "chunks_created": chunks,
+            }
 
     return {
         "filename": safe_name,

@@ -15,7 +15,7 @@ Usage:
     orch = RetrievalOrchestrator(RetrievalConfig(temporal_enabled=True))
     results = orch.retrieve(
         query="ethics of autonomous AI with Stoic principles",
-        collections=["enterprise_knowledge", "philosophy_humanist"],
+        collections=["episteme_research", "philosophy_humanist"],
         top_k=5,
     )
     for r in results:
@@ -357,14 +357,34 @@ class RetrievalOrchestrator:
         where_filter: dict | None,
         min_score: float,
     ) -> list[dict]:
-        """Retrieve from a single ChromaDB collection."""
+        """Retrieve from a single ChromaDB collection.
+
+        The filter is applied in the search itself, in the library that holds
+        the collection.
+        """
         try:
+            from app.memory.library_store import store_for_collection
+
+            library = store_for_collection(collection_name)
+            if library is not None:
+                return [
+                    {
+                        "text": hit["text"],
+                        "score": hit["score"],
+                        "metadata": hit.get("metadata") or {},
+                        "provenance": {"semantic_score": hit["score"]},
+                    }
+                    for hit in library.query(
+                        query, n_results=n,
+                        where_filter=where_filter, min_score=min_score,
+                    )
+                ]
+
             from app.memory.chromadb_manager import retrieve_with_metadata
 
-            raw = retrieve_with_metadata(collection_name, query, n=n)
-            if not raw:
-                return []
-
+            raw = retrieve_with_metadata(
+                collection_name, query, n=n, where=where_filter,
+            )
             results = []
             for item in raw:
                 distance = item.get("distance", 1.0)
@@ -379,7 +399,7 @@ class RetrievalOrchestrator:
                 })
             return results
         except Exception as exc:
-            logger.debug(
+            logger.warning(
                 "retrieval.orchestrator._retrieve_one(%s): %s", collection_name, exc
             )
             return []

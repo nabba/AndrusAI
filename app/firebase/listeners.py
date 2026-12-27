@@ -283,7 +283,6 @@ def start_phil_queue_poller() -> None:
                             from pathlib import Path
                             from app.philosophy import config as phil_config
                             store = get_store()
-                            store.reset_collection()
                             summary = ingest_directory(Path(phil_config.TEXTS_DIR), store)
                             snap.reference.update({
                                 "status": "done",
@@ -538,6 +537,10 @@ def start_fiction_queue_poller() -> None:
                             # Ingest into ChromaDB
                             from app.fiction_inspiration import ingest_book
                             result = ingest_book(dest)
+                            # ingest_book does not write to the ledger.
+                            from app.fiction_inspiration import _get_collection
+                            from app.memory.library_store import note_stored
+                            note_stored("memory", _get_collection(), {"source_file": safe_name})
 
                             snap.reference.update({
                                 "status": "done",

@@ -94,39 +94,31 @@ async def resolve_tension(tension_id: str, resolution_status: str = Form("dissol
     if resolution_status not in config.RESOLUTION_STATUSES:
         resolution_status = "partially_resolved"
 
+    from app.memory.library_store import update_labels
     from app.tensions.vectorstore import get_store
     store = get_store()
     try:
-        store._collection.update(
-            ids=[tension_id],
-            metadatas=[{"resolution_status": resolution_status}],
+        labels = update_labels(
+            "tensions", store._collection, tension_id,
+            {"resolution_status": resolution_status},
         )
-        # PROGRAM §56 iter-2 hook — resolution_status changes must
-        # survive a ledger-replay rebuild, else tensions revert to
-        # ``open`` on the next reconstruction.
-        try:
-            from app.memory.source_ledger import hook_collection_update
-            hook_collection_update(
-                "tensions", store._collection.name, [tension_id],
-                metadatas=[{"resolution_status": resolution_status}],
-            )
-        except Exception:
-            logger.debug(
-                "tensions.api: resolve update ledger hook failed",
-                exc_info=True,
-            )
+        if labels is None:
+            raise HTTPException(404, f"No tension '{tension_id}'")
         _report_async()
         return {"status": "ok", "tension_id": tension_id, "resolution_status": resolution_status}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Update failed: {e}")
 
 
 @tensions_router.delete("/tensions/{tension_id}")
 async def delete_tension(tension_id: str):
+    from app.memory.library_store import delete_passages
     from app.tensions.vectorstore import get_store
     store = get_store()
     try:
-        store._collection.delete(ids=[tension_id])
+        delete_passages("tensions", store._collection, [tension_id])
         _report_async()
         return {"status": "ok", "deleted": tension_id}
     except Exception as e:

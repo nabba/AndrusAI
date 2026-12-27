@@ -39,41 +39,10 @@ class EpistemeStore:
         # path (§83 leak fix). Mirrors knowledge_base (migrated 2026-06-01).
         from app.memory.chromadb_manager import get_client_for_path
         self._client = get_client_for_path(str(self.persist_dir))
-        col = self._client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
-
-        # Handle embedding dimension mismatch.
-        from app.memory.chromadb_manager import get_embed_dim
-        try:
-            if col.count() > 0:
-                sample = col.peek(1)  # returns embeddings by default in chromadb 1.x
-                embs = sample.get("embeddings") if sample else None
-                if embs is not None and len(embs) > 0 and embs[0] is not None and len(embs[0]) > 0:
-                    existing_dim = len(embs[0])
-                    current_dim = get_embed_dim()
-                    if existing_dim != current_dim:
-                        logger.warning(
-                            "EpistemeStore: dimension mismatch (%d vs %d) — recreating",
-                            existing_dim, current_dim,
-                        )
-                        self._client.delete_collection(self.collection_name)
-                        col = self._client.get_or_create_collection(
-                            name=self.collection_name,
-                            metadata={"hnsw:space": "cosine"},
-                        )
-        except Exception as e:
-            if "dimension" in str(e).lower():
-                logger.warning("EpistemeStore: dimension error — recreating: %s", e)
-                try:
-                    self._client.delete_collection(self.collection_name)
-                    col = self._client.get_or_create_collection(
-                        name=self.collection_name,
-                        metadata={"hnsw:space": "cosine"},
-                    )
-                except Exception:
-                    pass
+        # A vector length (dimension) mismatch is logged there, never "fixed"
+        # by deleting the collection.
+        from app.memory.library_store import open_collection
+        col = open_collection(self._client, self.collection_name)
 
         self._collection = col
         logger.info(
@@ -92,32 +61,38 @@ class EpistemeStore:
         if len(chunks) != len(metadatas):
             raise ValueError("chunks and metadatas must have same length")
 
+        from app.memory.library_store import passage_ids, write_passages
+
         if ids is None:
-            existing = self._collection.count()
-            ids = [f"epi_{existing + i:06d}" for i in range(len(chunks))]
+            source = str(metadatas[0].get("source_file", ""))
+            ids = passage_ids("epi", source, chunks)
 
-        from app.memory.chromadb_manager import embed
+        added = write_passages("episteme", self._collection, ids, chunks, metadatas)
+        logger.info(
+            "Ingested %d chunks. Collection total: %d",
+            added, self._collection.count(),
+        )
+        return added
 
-        batch_size = 50
-        total_added = 0
-        for i in range(0, len(chunks), batch_size):
-            bc = chunks[i:i + batch_size]
-            bm = metadatas[i:i + batch_size]
-            bi = ids[i:i + batch_size]
-            be = [embed(c) for c in bc]
-            self._collection.add(
-                documents=bc, metadatas=bm, embeddings=be, ids=bi,
-            )
-            total_added += len(bc)
-            # PROGRAM §56 — source ledger dual-write. Failure-isolated.
-            try:
-                from app.memory.source_ledger import hook_collection_add
-                hook_collection_add("episteme", self.collection_name, bi, bc, bm)
-            except Exception:
-                logger.debug("EpistemeStore: source_ledger hook failed", exc_info=True)
+    def replace_source(
+        self, source_file: str, chunks: list[str], metadatas: list[dict],
+    ) -> int:
+        """Store a new version of a text, then remove its old version.
 
-        logger.info("Ingested %d chunks. Total: %d", total_added, self._collection.count())
-        return total_added
+        If embedding or storing fails, the old version is still there.
+        Returns number of chunks stored.
+        """
+        from app.memory.library_store import (
+            matching_ids, passage_ids, replace_passages,
+        )
+
+        if not chunks:
+            return 0
+        return replace_passages(
+            "episteme", self._collection,
+            lambda: matching_ids(self._collection, {"source_file": source_file}),
+            passage_ids("epi", source_file, chunks), chunks, metadatas,
+        )
 
     def query(
         self,
@@ -180,22 +155,13 @@ class EpistemeStore:
         return rerank(query_text, candidates, top_k=n_results)
 
     def remove_by_source(self, source_file: str) -> int:
-        try:
-            existing = self._collection.get(where={"source_file": source_file})
-            if existing and existing["ids"]:
-                self._collection.delete(ids=existing["ids"])
-                count = len(existing["ids"])
-                # PROGRAM §56 iter-2 — ledger tombstone
-                try:
-                    from app.memory.source_ledger import hook_collection_delete
-                    hook_collection_delete("episteme", self.collection_name, list(existing["ids"]))
-                except Exception:
-                    logger.debug("EpistemeStore: ledger delete hook failed", exc_info=True)
-                logger.info("Removed %d chunks from '%s'", count, source_file)
-                return count
-        except Exception as e:
-            logger.error("Failed to remove '%s': %s", source_file, e)
-        return 0
+        """Remove all chunks from a specific source file."""
+        from app.memory.library_store import delete_passages, matching_ids
+
+        ids = matching_ids(self._collection, {"source_file": source_file})
+        removed = delete_passages("episteme", self._collection, ids)
+        logger.info("Removed %d chunks from '%s'", removed, source_file)
+        return removed
 
     def get_stats(self) -> dict:
         count = self._collection.count()
@@ -253,11 +219,8 @@ class EpistemeStore:
 
     def reset_collection(self) -> None:
         logger.warning("Resetting episteme collection '%s'!", self.collection_name)
-        self._client.delete_collection(self.collection_name)
-        self._collection = self._client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
+        from app.memory.library_store import empty_collection
+        self._collection = empty_collection("episteme", self._client, self._collection)
 
 
 _store: EpistemeStore | None = None

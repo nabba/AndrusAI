@@ -228,7 +228,7 @@ def maybe_dual_write(
             ids=[doc_id],
             embeddings=[target_emb],
             documents=[text],
-            metadatas=[metadata or {}],
+            metadatas=[metadata or None],   # {} is refused
         )
         state_mod.increment_shadow_write(1)
     except Exception:
