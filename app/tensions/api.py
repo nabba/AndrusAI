@@ -99,11 +99,11 @@ async def resolve_tension(tension_id: str, resolution_status: str = Form("dissol
     from app.tensions.vectorstore import get_store
     store = get_store()
     try:
-        labels = update_labels(
-            "tensions", store._collection, tension_id,
+        found = await asyncio.to_thread(
+            update_labels, "tensions", store._collection, [tension_id],
             {"resolution_status": resolution_status},
         )
-        if labels is None:
+        if not found:
             raise HTTPException(404, f"No tension '{tension_id}'")
         _report_async()
         return {"status": "ok", "tension_id": tension_id, "resolution_status": resolution_status}

@@ -141,17 +141,16 @@ async def upload_fiction_text(
     if not content.strip():
         raise HTTPException(400, "File is empty.")
 
-    from app.api.kb_dedup import upload_turn
-    async with upload_turn("fiction"):
-        return await _store_upload(
-            safe_name, content, author, title, theme, overwrite)
+    from app.api.kb_dedup import in_turn
+    return await in_turn("fiction", _store_upload,
+                         safe_name, content, author, title, theme, overwrite)
 
 
 async def _store_upload(
     safe_name: str, content: bytes, author: str, title: str, theme: str,
     overwrite: bool,
 ) -> dict[str, Any]:
-    """Store one book and then its file. Call it in ``upload_turn``."""
+    """Store one book and then its file. Call it ``in_turn``."""
     # ── Duplicate check (2026-04-26) ─────────────────────────────────
     from app.api.kb_dedup import find_duplicate
     try:

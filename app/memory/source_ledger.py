@@ -142,9 +142,6 @@ _REPLAY_BATCH = 32  # rows per chromadb upsert call during replay
 _KB_APPEND_LOCKS: dict[str, "threading.RLock"] = {}
 _KB_APPEND_LOCKS_GUARD = threading.Lock()
 
-# How often compaction has replaced a KB's ledger. Changed under its append lock.
-_SWAPS: dict[str, int] = {}
-
 
 def _get_kb_lock(kb_name: str) -> "threading.RLock":
     """Return the per-KB threading lock, creating it on first use.
@@ -881,6 +878,7 @@ class ReplayResult:
     kb_name: str
     rows_seen: int = 0
     rows_upserted: int = 0
+    rows_deleted: int = 0
     rows_skipped: int = 0
     collections_seen: list[str] = field(default_factory=list)
     error: str = ""
@@ -899,6 +897,7 @@ class ReplayResult:
             "kb_name": self.kb_name,
             "rows_seen": self.rows_seen,
             "rows_upserted": self.rows_upserted,
+            "rows_deleted": self.rows_deleted,
             "rows_skipped": self.rows_skipped,
             "collections_seen": self.collections_seen,
             "error": self.error,
@@ -926,34 +925,54 @@ class _LedgerReplaced(RuntimeError):
 
 
 class _ChangesSince:
-    """Which documents the ledger has got new rows for since a moment."""
+    """Follows what is added to a ledger from a moment on."""
 
     def __init__(self, kb_name: str) -> None:
         self._kb_name = kb_name
         self._path = ledger_path(kb_name)
-        self._changed: set[tuple[str, str]] = set()
         with _append_lock(kb_name, self._path):
-            self._swaps = _SWAPS.get(kb_name, 0)
             self._end = self._path.stat().st_size if self._path.exists() else 0
+            self._last_row = self._read_last_row() if self._end else b""
 
-    def documents(self) -> set[tuple[str, str]]:
-        """The ``(collection, doc_id)`` of every document changed until now."""
+    def _read_last_row(self) -> bytes:
+        with self._path.open("rb") as f:
+            size = 4096
+            while True:
+                start = max(0, self._end - size)
+                f.seek(start)
+                chunk = f.read(self._end - start)
+                cut = chunk.rstrip(b"\n").rfind(b"\n") + 1
+                if cut or not start:
+                    return chunk[cut:]
+                size *= 4
+
+    def apply_to(self, state: dict) -> None:
+        """Bring a folded state up to date.
+
+        Raises ``_LedgerReplaced`` if the ledger was compacted, by this process
+        or another one. The hash of a row covers all rows before it, so while
+        the last row is still in its place, nothing before it has changed.
+        """
         with _append_lock(self._kb_name, self._path):
-            if _SWAPS.get(self._kb_name, 0) != self._swaps:
-                raise _LedgerReplaced("ledger compacted during the replay")
-            if not self._path.exists():
-                return self._changed
-            with self._path.open("rb") as f:
-                f.seek(self._end)
-                new = f.read()
-        self._end += len(new)
-        for line in new.splitlines():
+            try:
+                with self._path.open("rb") as f:
+                    f.seek(self._end - len(self._last_row))
+                    same = f.read(len(self._last_row)) == self._last_row
+                    new = f.read()
+            except FileNotFoundError:
+                same, new = not self._end, b""
+        if not same:
+            raise _LedgerReplaced("ledger compacted during the replay")
+        rows = new.splitlines(keepends=True)
+        if rows:
+            self._end += len(new)
+            self._last_row = rows[-1]
+        for line in rows:
             try:
                 row = LedgerRow.from_json(line.decode("utf-8", errors="replace"))
             except Exception:
                 continue
-            self._changed.add((row.collection, row.doc_id))
-        return self._changed
+            _apply_row_to_state(state, row)
 
 
 def replay_kb(kb_name: str, since_ts: Optional[float] = None,
@@ -981,6 +1000,10 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     The live KB stays in use: a document that is changed or deleted while the
     replay runs is left as that change made it.
+
+    With ``since_ts``, documents that the ledger has marked deleted since then
+    are deleted: a worker process only notes a deletion. A full replay fills
+    gaps and deletes nothing.
     """
     started = time.monotonic()
     result = ReplayResult(ok=False, kb_name=kb_name)
@@ -1016,71 +1039,66 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
     # are skipped entirely. Updates merge text/metadata on top of the
     # latest add for that doc.
     #
-    # State shape: state[(collection, doc_id)] = LedgerRow representing
-    # the doc's final state after all observed ops. None means "deleted
-    # — skip this doc in the replay output."
-    state: dict[tuple[str, str], Optional[LedgerRow]] = {}
+    # State shape: state[(collection, doc_id)] = (text, metadata, ts), the
+    # doc's final state after all observed ops. None means "deleted — skip
+    # this doc in the replay output."
+    state: dict[tuple[str, str], Optional[tuple]] = {}
     live = target_path is None
     changes = _ChangesSince(kb_name) if live else None  # before reading
-    rows_iter = read_since(kb_name, since_ts) if since_ts is not None else read_all(kb_name)
+    rows_iter = read_all(kb_name)
+    if since_ts is not None:
+        # Their older rows too: an update tells only what is new.
+        recent = {(row.collection, row.doc_id) for row in read_since(kb_name, since_ts)}
+        rows_iter = (row for row in rows_iter if (row.collection, row.doc_id) in recent)
 
     for row in rows_iter:
         result.rows_seen += 1
         if max_rows is not None and result.rows_seen > max_rows:
             break
-        key = (row.collection, row.doc_id)
-        if row.op == OP_ADD:
-            state[key] = row
-        elif row.op == OP_UPDATE:
-            prior = state.get(key)
-            if prior is None:
-                # Update with no prior add — skip; we can't reconstruct
-                # the original text. This is the legitimate case where
-                # the add row was deleted from the ledger or never
-                # captured (rare). Counted as skipped.
-                result.rows_skipped += 1
-                continue
-            merged_text = row.text or prior.text
-            # Metadata semantics (iter-3):
-            #   * no-change sentinel  → keep prior metadata
-            #   * explicit {}         → clear metadata
-            #   * any other dict      → overwrite with the new dict
-            if _is_no_change_sentinel(row.metadata):
-                merged_meta = prior.metadata
-            else:
-                merged_meta = dict(row.metadata or {})
-            state[key] = LedgerRow(
-                ts=row.ts, op=OP_ADD,  # fold back to add for replay
-                collection=row.collection, doc_id=row.doc_id,
-                text=merged_text, metadata=merged_meta,
-                prev_hash=row.prev_hash, hash=row.hash,
-            )
-        elif row.op == OP_DELETE:
-            # Terminal — doc is gone, drop from rebuild output.
-            state[key] = None
-        # Unknown op (forward-compat): leave state alone.
+        if row.op == OP_UPDATE and state.get((row.collection, row.doc_id)) is None:
+            # Update with no prior add — we can't reconstruct the original
+            # text. This is the legitimate case where the add row was deleted
+            # from the ledger or never captured (rare). Counted as skipped.
+            result.rows_skipped += 1
+        _apply_row_to_state(state, row)
+    current = dict(state)  # kept up to date with later changes
+
+    def as_read(key: tuple[str, str]) -> bool:
+        """Whether a document is still what the ledger said when it was read.
+
+        Noting the same text again is no change: a worker does it.
+        """
+        read, now = state[key], current[key]
+        return read == now or bool(read and now and read[:2] == now[:2])
+
+    def start_again() -> ReplayResult:
+        logger.info("source_ledger.replay_kb: %s compacted meanwhile, "
+                    "starting again", kb_name)
+        return replay_kb(kb_name, since_ts, max_rows=max_rows)
 
     # Build per-collection batches from the folded state.
-    by_col: dict[str, list[LedgerRow]] = {}
-    for (col_name, _doc_id), row in state.items():
-        if row is None:
-            continue  # deleted doc — skip
-        if not row.text or not row.text.strip():
+    by_col: dict[str, list[tuple[str, str, dict]]] = {}
+    deleted: dict[str, list[str]] = {}
+    for (col_name, doc_id), doc in state.items():
+        if doc is None:
+            deleted.setdefault(col_name, []).append(doc_id)
+            continue
+        text, metadata, _ts = doc
+        if not text or not text.strip():
             result.rows_skipped += 1
             continue
-        by_col.setdefault(col_name, []).append(row)
+        by_col.setdefault(col_name, []).append((doc_id, text, metadata))
+
+    # A library is searched by cosine, set when its collection is created.
+    # Rebuilt without it, relevant passages score too low.
+    options = {} if kb_name == "memory" else {"metadata": dict(COSINE)}
 
     # Now flush each collection in batches.
     for col_name, rows in by_col.items():
         if col_name not in result.collections_seen:
             result.collections_seen.append(col_name)
         try:
-            # A library is searched by cosine, set when its collection is
-            # created. Rebuilt without it, relevant passages score too low.
-            col = client.get_or_create_collection(
-                col_name,
-                **({} if kb_name == "memory" else {"metadata": dict(COSINE)}),
-            )
+            col = client.get_or_create_collection(col_name, **options)
         except Exception as exc:
             logger.warning(
                 "source_ledger.replay_kb: collection %s open failed: %s",
@@ -1094,25 +1112,25 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
         for batch_start in range(0, len(rows), _REPLAY_BATCH):
             batch = rows[batch_start : batch_start + _REPLAY_BATCH]
             try:
-                ids = [r.doc_id for r in batch]
-                docs = [r.text for r in batch]
+                ids = [doc_id for doc_id, _, _ in batch]
+                docs = [text for _, text, _ in batch]
                 # None, not {}: ChromaDB refuses an empty set of labels, and
                 # with it the whole batch.
-                metas = [r.metadata or None for r in batch]
+                metas = [metadata or None for _, _, metadata in batch]
                 # Compute embeddings in a single pass using the live
                 # backend. We could let chromadb auto-embed but the
                 # gateway has a curated embed function with metal
                 # acceleration + caching — use it.
                 embeddings = []
-                for r in batch:
+                for doc_id, text, _ in batch:
                     try:
-                        embeddings.append(chromadb_manager.embed(r.text))
+                        embeddings.append(chromadb_manager.embed(text))
                     except Exception as exc:
                         # Drop this row from the batch; embed errors
                         # should not nuke the whole replay.
                         logger.debug(
                             "source_ledger.replay_kb: embed failed for doc_id=%s: %s",
-                            r.doc_id, exc,
+                            doc_id, exc,
                         )
                         embeddings.append(None)
                 # Filter rows where embed failed.
@@ -1124,8 +1142,8 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                 # none can come between looking them up and storing.
                 with library_lock(kb_name) if live else contextlib.nullcontext():
                     if changes is not None:
-                        changed = changes.documents()
-                        keep = [(i, e) for i, e in keep if (col_name, ids[i]) not in changed]
+                        changes.apply_to(current)
+                        keep = [(i, e) for i, e in keep if as_read((col_name, ids[i]))]
                     kept_ids = [ids[i] for i, _ in keep]
                     if kept_ids:
                         # upsert is idempotent on id — exactly what we want.
@@ -1138,9 +1156,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                 result.rows_upserted += len(kept_ids)
                 result.rows_skipped += len(batch) - len(kept_ids)
             except _LedgerReplaced:
-                logger.info("source_ledger.replay_kb: %s compacted meanwhile, "
-                            "starting again", kb_name)
-                return replay_kb(kb_name, since_ts, max_rows=max_rows)
+                return start_again()
             except Exception as exc:
                 logger.warning(
                     "source_ledger.replay_kb: batch upsert failed kb=%s col=%s: %s",
@@ -1150,6 +1166,26 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                 if _is_client_wedged_exc(exc):
                     result.client_wedged_errors += 1
                 continue
+
+    for col_name, gone in deleted.items() if live and since_ts is not None else ():
+        try:
+            col = client.get_or_create_collection(col_name, **options)
+            with library_lock(kb_name):
+                changes.apply_to(current)
+                gone = [doc_id for doc_id in gone if as_read((col_name, doc_id))]
+                stored = list(col.get(ids=gone, include=[]).get("ids") or []) if gone else []
+                if stored:
+                    col.delete(ids=stored)
+            result.rows_deleted += len(stored)
+        except _LedgerReplaced:
+            return start_again()
+        except Exception as exc:
+            logger.warning(
+                "source_ledger.replay_kb: deletion failed kb=%s col=%s: %s",
+                kb_name, col_name, exc,
+            )
+            if _is_client_wedged_exc(exc):
+                result.client_wedged_errors += 1
 
     result.duration_s = time.monotonic() - started
     result.ok = True
@@ -1709,7 +1745,6 @@ def compact_ledger(kb_name: str, force: bool = False) -> CompactionResult:
 
             # Atomic swap.
             os.replace(compacted, ledger)
-            _SWAPS[kb_name] = _SWAPS.get(kb_name, 0) + 1
             result.bytes_after = ledger.stat().st_size
             result.ok = True
 

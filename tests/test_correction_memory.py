@@ -183,6 +183,42 @@ def test_what_is_said_without_a_day_is_about_today(beliefs, pipeline):
     assert "0.595" not in today.text
 
 
+TODAY = "Tallink share price is €0.65 (Source: Nasdaq Baltic)."
+
+
+@pytest.mark.parametrize("later", [
+    "will be €0.71 tomorrow",
+    "will be €0.71",
+    "is expected to be €0.71 on Monday",
+    "could be €0.71 in two weeks",
+    "is seen at €0.71 at the end of the year",
+])
+def test_a_forecast_is_not_about_today(beliefs, pipeline, later):
+    _teach(pipeline, TODAY, CORRECTION)
+    assert pipeline().check_egress(TODAY).decision == GroundingDecision.BLOCK
+
+    result = pipeline().check_egress(TODAY.replace("is €0.65", later))
+
+    assert result.decision != GroundingDecision.BLOCK
+    assert "0.595" not in result.text
+
+
+def test_an_answer_that_promises_something_is_still_about_today(beliefs, pipeline):
+    _teach(pipeline, TODAY, CORRECTION)
+
+    result = pipeline().check_egress(f"{TODAY} I will keep an eye on it.")
+
+    assert result.decision == GroundingDecision.BLOCK
+
+
+def test_a_weekday_beside_a_date_is_part_of_it(beliefs, pipeline):
+    _teach(pipeline, SAID, CORRECTION)
+
+    said = SAID.replace("April 14", "Thursday, April 14")
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+
 def test_each_amount_is_judged_for_its_own_company(beliefs, pipeline):
     _teach(pipeline, SAID, CORRECTION)
 
@@ -211,6 +247,12 @@ def test_a_day_is_the_same_day_however_it_is_written(beliefs, pipeline, day):
     ("14 250 million EUR", "250 million EUR", None),
     ("14 250 000 EUR", "250 000 EUR", None),
     ("€5", "$5", None),
+    # In English a comma groups thousands and a point does not. Not everywhere.
+    ("€1,250", "€1250", True),
+    ("€1.250", "€1.25", True),
+    ("€1.250", "€1250", None),
+    ("€1.250", "€1,250", None),
+    ("€1,250", "€1.25", None),
 ])
 def test_an_unclear_amount_neither_confirms_nor_contradicts(one, other, same):
     assert same_amount(one, other) is same

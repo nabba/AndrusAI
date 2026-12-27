@@ -485,7 +485,7 @@ class TestAPIRoutes:
         src = inspect.getsource(
             __import__("app.philosophy.api", fromlist=["delete_philosophy_text"]).delete_philosophy_text
         )
-        assert "asyncio.to_thread(remove_text" in src
+        assert "asyncio.to_thread, remove_text" in src
 
     def test_reingest_keeps_the_library_while_reading(self):
         src = inspect.getsource(

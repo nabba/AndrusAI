@@ -128,6 +128,19 @@ class _ProxyCollection:
             logger.warning("kb_proxy.get fail-soft for %s/%s", self._kb, self.name, exc_info=True)
             return dict(_EMPTY_GET)
 
+    def ids_where(self, where: dict) -> list[str]:
+        """Ids of the matching documents, asked for in order to delete them.
+
+        Raises if the gateway does not answer. A dropped delete would leave
+        old text in place, or bring it back on the next replay.
+        """
+        out = _internal_post("/internal/kb/collection/get",
+                             {"kb": self._kb, "collection": self.name, "where": where, "include": []})
+        result = (out or {}).get("result")
+        if result is None:
+            raise RuntimeError(f"gateway cannot look up {self._kb}/{self.name}")
+        return list(result.get("ids") or [])
+
     def count(self) -> int:
         try:
             out = _internal_post("/internal/kb/collection/count", {"kb": self._kb, "collection": self.name})
@@ -172,13 +185,9 @@ class _ProxyCollection:
         from app.memory import source_ledger
         target_ids = _as_list(ids)
         if not target_ids and where:
-            # Resolve ids gateway-side first, then tombstone. A dropped delete
-            # would resurrect data on the next replay, so RAISE on failure
-            # rather than silently no-op (this is the one gateway-dependent
-            # write; all others are local).
-            out = _internal_post("/internal/kb/collection/get",
-                                 {"kb": self._kb, "collection": self.name, "where": where, "include": []})
-            target_ids = list(((out or {}).get("result") or {}).get("ids") or [])
+            # Resolve ids gateway-side first, then tombstone (this is the one
+            # gateway-dependent write; all others are local).
+            target_ids = self.ids_where(where)
             if not target_ids:
                 return  # nothing matched
         if target_ids:

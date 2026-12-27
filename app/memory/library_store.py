@@ -47,7 +47,8 @@ _LIBRARIES: tuple[str, ...] = (
 
 
 def store_for_collection(name: str) -> Any | None:
-    """Return the library store that holds collection ``name``.
+    """Return the library store that holds collection ``name``. Its ``query``
+    takes the text, the number of results, ``where_filter`` and ``min_score``.
 
     None means the collection is in the main memory store. Asking the main
     store for a library's collection finds nothing and leaves an empty
@@ -57,6 +58,12 @@ def store_for_collection(name: str) -> Any | None:
         config = importlib.import_module(f"app.{library}.config")
         if config.COLLECTION_NAME == name:
             return importlib.import_module(f"app.{library}.vectorstore").get_store()
+
+    from app.knowledge_base.business_store import BUSINESS_KB_PREFIX
+    from app.knowledge_base.config import CHROMA_COLLECTION_NAME
+    if name == CHROMA_COLLECTION_NAME or name.startswith(BUSINESS_KB_PREFIX):
+        from app.knowledge_base.vectorstore import KnowledgeStore
+        return KnowledgeStore(collection_name=name)
     return None
 
 
@@ -128,7 +135,7 @@ def text_turn(library: str) -> threading.Lock:
     passages of another.
 
     Not to be taken on the event loop, which would then wait for itself:
-    routes use ``app.api.kb_dedup.upload_turn``. Taken before ``library_lock``,
+    routes use ``app.api.kb_dedup.in_turn``. Taken before ``library_lock``,
     never after it, and not twice by one caller.
     """
     with _LOCKS_GUARD:
@@ -196,6 +203,8 @@ def replace_passages(
 
 def matching_ids(col: Any, where: dict) -> list[str]:
     """Ids of the passages whose labels match ``where``."""
+    if hasattr(col, "ids_where"):      # in a worker process
+        return col.ids_where(where)
     found = col.get(where=where, include=[]) or {}
     return list(found.get("ids") or [])
 
@@ -220,24 +229,28 @@ def note_stored(kb: str, col: Any, where: dict) -> None:
                 found.get("metadatas") or [])
 
 
-def update_labels(kb: str, col: Any, doc_id: str, changes: dict) -> dict | None:
-    """Change some labels of one passage. Returns all its labels, or None if
-    there is no such passage.
+def update_labels(kb: str, col: Any, doc_ids: list[str], changes: dict) -> list[dict]:
+    """Change some labels of the passages. Returns all labels of each one
+    that exists.
 
     A ledger replay takes the labels of an update as the complete set, so the
     complete set is what gets stored, not only the changed ones.
     """
-    found = col.get(ids=[doc_id], include=["metadatas"]) or {}
-    if not found.get("ids"):
-        return None
-    current = (found.get("metadatas") or [None])[0] or {}
-    labels = {**current, **changes}
-    col.update(ids=[doc_id], metadatas=[labels])
     from app.memory.source_ledger import hook_collection_update
 
-    if not hook_collection_update(kb, col.name, [doc_id], metadatas=[labels]):
-        logger.error("library_store: %s label change not in ledger", kb)
-    return labels
+    updated: list[dict] = []
+    for start in range(0, len(doc_ids), _BATCH):
+        with library_lock(kb):
+            found = col.get(ids=doc_ids[start:start + _BATCH], include=["metadatas"]) or {}
+            ids = list(found.get("ids") or [])
+            if not ids:
+                continue
+            labels = [{**(old or {}), **changes} for old in found["metadatas"]]
+            col.update(ids=ids, metadatas=labels)
+            if hook_collection_update(kb, col.name, ids, metadatas=labels) < len(ids):
+                logger.error("library_store: %s label change not in ledger", kb)
+        updated += labels
+    return updated
 
 
 def empty_collection(kb: str, client: Any, col: Any) -> Any:

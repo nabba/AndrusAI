@@ -375,7 +375,7 @@ class RetrievalOrchestrator:
                         "provenance": {"semantic_score": hit["score"]},
                     }
                     for hit in library.query(
-                        query, n_results=n,
+                        query, n,
                         where_filter=where_filter, min_score=min_score,
                     )
                 ]

@@ -271,14 +271,16 @@ class KnowledgeStore:
         category: str | None = None,
         tags: list[str] | None = None,
         min_score: float = config.MIN_RELEVANCE_SCORE,
+        where_filter: dict | None = None,
     ) -> list[dict]:
         """Query the knowledge base and return relevant chunks with metadata."""
         if self._collection.count() == 0:
             return []
 
-        where_filter = None
         if category:
-            where_filter = {"category": category}
+            in_category = {"category": category}
+            where_filter = ({"$and": [in_category, where_filter]}
+                            if where_filter else in_category)
 
         from app.memory.chromadb_manager import embed
         results = self._collection.query(

@@ -34,7 +34,7 @@ def _texts_dir() -> Path:
 
 
 async def _store_text(text: str, safe_name: str, **labels: str) -> int:
-    """Store a text's passages and then its file. Call it in ``upload_turn``."""
+    """Store a text's passages and then its file. Call it ``in_turn``."""
     from app.memory.library_store import NothingToStore
     from app.philosophy.ingestion import save_text
     try:
@@ -86,58 +86,70 @@ async def upload_philosophy_text(
     if len(contents) == 0:
         raise HTTPException(status_code=400, detail="Empty file")
 
-    from app.api.kb_dedup import find_duplicate, upload_turn
-    async with upload_turn("philosophy"):
-        # ── Duplicate check (2026-04-26) ───────────────────────────────
-        texts_dir_path = _texts_dir()
-        try:
-            from app.philosophy.vectorstore import get_store
-            col = getattr(get_store(), "_collection", None)
-        except Exception:
-            col = None
-        dup = await asyncio.to_thread(
-            find_duplicate,
-            new_content=contents,
-            new_filename=safe_name,
-            existing_files_dir=texts_dir_path,
-            collection=col,
-            filename_meta_key="source_file",
-        )
-        if dup and not overwrite:
-            raise HTTPException(status_code=409, detail=dup.as_detail())
-        text = contents.decode("utf-8", errors="replace")
-
-        # If no frontmatter in the file and form fields provided, prepend it
-        if not text.lstrip().startswith("---") and any([author, tradition, era, title]):
-            frontmatter_lines = ["---"]
-            if author:
-                frontmatter_lines.append(f"author: {author}")
-            if tradition:
-                frontmatter_lines.append(f"tradition: {tradition}")
-            if era:
-                frontmatter_lines.append(f"era: {era}")
-            if title:
-                frontmatter_lines.append(f"title: {title}")
-            frontmatter_lines.append("---\n")
-            text = "\n".join(frontmatter_lines) + text
-
-        chunks_added = await _store_text(
-            text, safe_name, author=author or "Unknown",
-            tradition=tradition or "Unknown", era=era or "Unknown",
-            title=title or filename,
-        )
-
-        # Ingesting replaced the passages of a text with the same name. A copy of
-        # this text under another name goes only now that the new one is stored.
-        if dup and dup.existing_filename != safe_name:
-            from app.philosophy.ingestion import remove_text
-            await asyncio.to_thread(remove_text, dup.existing_filename)
+    from app.api.kb_dedup import in_turn
+    result = await in_turn(
+        "philosophy", _store_upload, filename, safe_name, contents,
+        author, tradition, era, title, overwrite)
 
     # Report stats to Firebase
     try:
         _report_stats_async()
     except Exception:
         pass
+
+    return result
+
+
+async def _store_upload(
+    filename: str, safe_name: str, contents: bytes, author: str,
+    tradition: str, era: str, title: str, overwrite: bool,
+) -> dict:
+    """Check and store one uploaded text. Call it ``in_turn``."""
+    from app.api.kb_dedup import find_duplicate
+    # ── Duplicate check (2026-04-26) ───────────────────────────────
+    texts_dir_path = _texts_dir()
+    try:
+        from app.philosophy.vectorstore import get_store
+        col = getattr(get_store(), "_collection", None)
+    except Exception:
+        col = None
+    dup = await asyncio.to_thread(
+        find_duplicate,
+        new_content=contents,
+        new_filename=safe_name,
+        existing_files_dir=texts_dir_path,
+        collection=col,
+        filename_meta_key="source_file",
+    )
+    if dup and not overwrite:
+        raise HTTPException(status_code=409, detail=dup.as_detail())
+    text = contents.decode("utf-8", errors="replace")
+
+    # If no frontmatter in the file and form fields provided, prepend it
+    if not text.lstrip().startswith("---") and any([author, tradition, era, title]):
+        frontmatter_lines = ["---"]
+        if author:
+            frontmatter_lines.append(f"author: {author}")
+        if tradition:
+            frontmatter_lines.append(f"tradition: {tradition}")
+        if era:
+            frontmatter_lines.append(f"era: {era}")
+        if title:
+            frontmatter_lines.append(f"title: {title}")
+        frontmatter_lines.append("---\n")
+        text = "\n".join(frontmatter_lines) + text
+
+    chunks_added = await _store_text(
+        text, safe_name, author=author or "Unknown",
+        tradition=tradition or "Unknown", era=era or "Unknown",
+        title=title or filename,
+    )
+
+    # Ingesting replaced the passages of a text with the same name. A copy of
+    # this text under another name goes only now that the new one is stored.
+    if dup and dup.existing_filename != safe_name:
+        from app.philosophy.ingestion import remove_text
+        await asyncio.to_thread(remove_text, dup.existing_filename)
 
     return {
         "status": "ok",
@@ -166,12 +178,12 @@ async def upload_philosophy_raw_text(
     if not safe_name.endswith((".md", ".txt")):
         safe_name += ".md"
 
-    from app.api.kb_dedup import upload_turn
-    async with upload_turn("philosophy"):
-        chunks_added = await _store_text(
-            text, safe_name, author=author, tradition=tradition, era=era,
-            title=title,
-        )
+    from app.api.kb_dedup import in_turn
+    chunks_added = await in_turn(
+        "philosophy", _store_text,
+        text, safe_name, author=author, tradition=tradition, era=era,
+        title=title,
+    )
 
     try:
         _report_stats_async()
@@ -253,11 +265,10 @@ async def delete_philosophy_text(filename: str):
     """Remove a philosophy text and its chunks from the collection."""
     safe_name = re.sub(r"[^\w\-.]", "_", filename)
 
-    from app.api.kb_dedup import upload_turn
+    from app.api.kb_dedup import in_turn
     from app.philosophy.ingestion import remove_text
     try:
-        async with upload_turn("philosophy"):
-            removed = await asyncio.to_thread(remove_text, safe_name)
+        removed = await in_turn("philosophy", asyncio.to_thread, remove_text, safe_name)
     except Exception as exc:
         logger.exception("Philosophy chunk removal failed")
         logger.error(f"API error: {exc}", exc_info=True)

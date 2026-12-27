@@ -136,15 +136,14 @@ async def upload_texts(
     paper_type, etc.) apply as defaults — files with YAML frontmatter
     override them per-file. Duplicates are refused unless ``overwrite=true``.
     """
-    from app.api.kb_dedup import upload_turn
+    from app.api.kb_dedup import in_turn
     results = []
     for f in file:
-        async with upload_turn("episteme"):
-            result = await _process_one_upload(
-                f, author, paper_type, domain, epistemic_status, date, title,
-                overwrite=overwrite,
-            )
-        results.append(result)
+        results.append(await in_turn(
+            "episteme", _process_one_upload,
+            f, author, paper_type, domain, epistemic_status, date, title,
+            overwrite=overwrite,
+        ))
 
     total_chunks = sum(r.get("chunks_created", 0) for r in results)
     errors = [r for r in results if "error" in r]

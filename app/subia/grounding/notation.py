@@ -25,6 +25,8 @@ _MONTH = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
           r"|dec(?:ember)?)\b\.?")
 _NUMBERS = ("one", "two", "three", "four", "five",
             "six", "seven", "eight", "nine", "ten")
+_WEEKDAY = r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b(?!\.\w)"
+_ON_WEEKDAY = rf"(?:{_WEEKDAY},?\s+(?:the\s+)?)?"       # "Thursday, April 14, 2022"
 
 
 def today() -> date:
@@ -52,11 +54,12 @@ def _years_ago(count: str) -> str:
 
 _DAY_FORMS: tuple[tuple[re.Pattern, Callable[[re.Match], str]], ...] = tuple(
     (re.compile(pattern, re.IGNORECASE), read) for pattern, read in (
-        (r"\b(\d{4})-(\d{2})-(\d{2})\b", lambda m: _day(m[1], m[2], m[3])),
-        (r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b", lambda m: _day(m[3], m[2], m[1])),
-        (rf"\b{_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b",
+        (rf"{_ON_WEEKDAY}\b(\d{{4}})-(\d{{2}})-(\d{{2}})\b", lambda m: _day(m[1], m[2], m[3])),
+        (rf"{_ON_WEEKDAY}\b(\d{{1,2}})\.(\d{{1,2}})\.(\d{{4}})\b", lambda m: _day(m[3], m[2], m[1])),
+        (rf"{_ON_WEEKDAY}\b{_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b",
          lambda m: _day(m[3], m[1], m[2])),
-        (rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\.?\s+(?:of\s+)?{_MONTH},?\s+(\d{{4}})\b",
+        (rf"{_ON_WEEKDAY}\b(\d{{1,2}})(?:st|nd|rd|th)?\.?\s+(?:of\s+)?{_MONTH}"
+         r",?\s+(\d{4})\b",
          lambda m: _day(m[3], m[2], m[1])),
         (rf"\b{_MONTH},?\s+(\d{{4}})\b", lambda m: _day(m[2], m[1], "1")[:7]),
         (r"\b([qh][1-4])\s*,?\s*(?:of\s+)?(\d{4})\b",
@@ -66,14 +69,20 @@ _DAY_FORMS: tuple[tuple[re.Pattern, Callable[[re.Match], str]], ...] = tuple(
          lambda m: _years_ago(m[1])),
         (r"\byesterday\b",
          lambda _: (today() - timedelta(days=1)).isoformat()),
+        (r"\btomorrow\b",
+         lambda _: (today() + timedelta(days=1)).isoformat()),
         (rf"\b{_MONTH}\s+\d{{1,2}}\b|\b\d{{1,2}}\s+{_MONTH}"
          rf"|\b(?:in|since|during|by|until|last|this)\s+{_MONTH}"
          r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
-         r"|\b(?:last|previous|prior|next|past|first|second|third|fourth)\s+"
-         r"(?:day|week|month|quarter|half|year|spring|summer|autumn|fall|winter"
-         r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b"
+         r"|\b(?:last|previous|prior|this|next|past|first|second|third|fourth)\s+"
+         r"(?:day|week|month|quarter|half|year|spring|summer|autumn|fall|winter)\b"
+         rf"|{_WEEKDAY}"
          r"|\b(?:days?|weeks?|months?|years?|decades?)\s+"
-         r"(?:ago|earlier|before|later)\b"
+         r"(?:ago|earlier|before|later|after|from\s+now)\b"
+         rf"|\bin\s+(?:an?|a\s+few|several|\d{{1,3}}|{'|'.join(_NUMBERS)})\s+"
+         r"(?:day|week|month|quarter|year|decade)s?\b"
+         r"|\b(?:the\s+(?:near\s+)?future|soon|year[-\s]end"
+         r"|end\s+of\s+the\s+(?:day|week|month|quarter|half|year))\b"
          r"|\bback\s+then\b", lambda _: VAGUE),
         (r"(?<![\d.,])((?:19|20)\d{2})(?![\d%]|[.,]\d)", lambda m: m[1]),
     )
@@ -181,7 +190,8 @@ def currency_of(amount: str) -> str:
 def _readings(amount: str) -> tuple[set[float], set[float]]:
     """The numbers an amount means, and those it could mean instead.
 
-    "1.250" is 1.25 or 1250. "14 250" is one number, but the 14 can belong to
+    In English "1.250" is 1.25, but others mean 1250 by it, and with "1,250" it
+    is the other way round. "14 250" is one number, but the 14 can belong to
     the words before it. Not in "€14 250", and not in "1 000": nobody writes a
     number "000".
     """
@@ -191,32 +201,34 @@ def _readings(amount: str) -> tuple[set[float], set[float]]:
     scale = _SCALES.get((match["word"] or match["letter"] or "").lower(), 1.0)
     groups = re.split(_SPACE, match["number"])
     shorter = "" if match["before"] else "".join(groups[1:])
-    return (
-        {value * scale for value in _read("".join(groups))},
-        {value * scale for value in _read(shorter)}
-        if shorter and shorter[0] != "0" else set(),
-    )
+    values = [value * scale for value in _read("".join(groups))]
+    others = values[1:]
+    if shorter and shorter[0] != "0":
+        others += [value * scale for value in _read(shorter)]
+    return set(values[:1]), set(others)
 
 
-def _read(number: str) -> set[float]:
+def _read(number: str) -> list[float]:
+    """The numbers a figure can mean, the English reading first."""
     marks = [char for char in number if char in ".,"]
     if not marks:
-        return {float(number)}
+        return [float(number)]
     head, last, tail = number.rpartition(marks[-1])
     if len(set(marks)) == 1 and len(marks) > 1:       # 787,000,000
-        return {float(number.replace(last, ""))}
+        return [float(number.replace(last, ""))]
     if marks.count(last) > 1:
-        return set()
+        return []
     whole = re.sub(r"[.,]", "", head)
-    values = {float(f"{whole}.{tail}")}
+    values = [float(f"{whole}.{tail}")]
     if len(marks) == 1 and len(tail) == 3 and len(whole) <= 3 and whole[0] != "0":
-        values.add(float(whole + tail))
+        values.insert(0 if last == "," else 1, float(whole + tail))
     return values
 
 
 def same_amount(one: str, other: str) -> bool | None:
     """Whether two amounts are equal (within 1%). None when that cannot be
-    said: unreadable, in different currencies, or equal in one reading only."""
+    said: unreadable, in different currencies, or equal only if one of them is
+    read in another way."""
     currencies = {currency_of(one), currency_of(other)} - {""}
     (left, left_too), (right, right_too) = _readings(one), _readings(other)
     if len(currencies) > 1 or not left or not right:

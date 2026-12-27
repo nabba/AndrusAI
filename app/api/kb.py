@@ -47,37 +47,10 @@ def _stamp_content_hash(collection, source_name: str, content_hash: str) -> None
     if collection is None or not source_name or not content_hash:
         return
     try:
-        existing = collection.get(
-            where={"source": source_name},
-            include=["metadatas"],
-        )
-        ids = existing.get("ids") or []
-        metas = existing.get("metadatas") or []
-        if not ids:
-            return
-        # Update each chunk metadata with content_hash; ChromaDB's update()
-        # is the right primitive (vs delete+re-add which would lose
-        # embeddings).
-        new_metas = []
-        for m in metas:
-            new = dict(m or {})
-            new["content_hash"] = content_hash
-            new_metas.append(new)
-        collection.update(ids=ids, metadatas=new_metas)
-        # PROGRAM §56 iter-2 hook — replay rebuilds the KB from the
-        # source ledger, so metadata updates must be mirrored or
-        # content_hash will be invisible to the rebuild.
-        try:
-            from app.memory.source_ledger import hook_collection_update
-            hook_collection_update(
-                "knowledge", collection.name, list(ids),
-                metadatas=new_metas,
-            )
-        except Exception:
-            logger.debug(
-                "_stamp_content_hash: ledger update hook failed",
-                exc_info=True,
-            )
+        from app.memory.library_store import matching_ids, update_labels
+        update_labels("knowledge", collection,
+                      matching_ids(collection, {"source": source_name}),
+                      {"content_hash": content_hash})
     except Exception:
         logger.debug(
             "_stamp_content_hash: update failed (non-fatal — dedup will "
@@ -101,13 +74,12 @@ async def kb_upload(
     Refuses duplicates by default — pass ``overwrite=true`` (form field
     or query param) to replace an existing copy.
     """
-    from app.api.kb_dedup import upload_turn
-    async with upload_turn("knowledge"):
-        return await _store_upload(file, category, overwrite)
+    from app.api.kb_dedup import in_turn
+    return await in_turn("knowledge", _store_upload, file, category, overwrite)
 
 
 async def _store_upload(file: UploadFile, category: str, overwrite: bool) -> dict:
-    """Check and store one uploaded file. Call it in ``upload_turn``."""
+    """Check and store one uploaded file. Call it ``in_turn``."""
     import tempfile
 
     from app.knowledge_base.vectorstore import UPLOAD_PREFIX, SeveralDocuments
@@ -278,7 +250,7 @@ async def kb_documents():
 @router.post("/remove")
 async def kb_remove(request: Request):
     """Remove a document by source_path."""
-    from app.api.kb_dedup import upload_turn
+    from app.api.kb_dedup import in_turn
     from app.knowledge_base.vectorstore import SeveralDocuments
     try:
         body = await request.json()
@@ -286,8 +258,8 @@ async def kb_remove(request: Request):
         if not source_path:
             raise HTTPException(status_code=400, detail="source_path required")
         store = await asyncio.to_thread(_get_kb_store)
-        async with upload_turn("knowledge"):
-            count = await asyncio.to_thread(store.remove_document, source_path)
+        count = await in_turn(
+            "knowledge", asyncio.to_thread, store.remove_document, source_path)
         try:
             from app.firebase_reporter import report_knowledge_base
             report_knowledge_base()

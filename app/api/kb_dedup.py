@@ -35,12 +35,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -91,12 +90,19 @@ class DuplicateMatch:
 
 # ── One upload at a time ──────────────────────────────────────────────────
 
-@asynccontextmanager
-async def upload_turn(library: str) -> AsyncIterator[None]:
-    """``library_store.text_turn`` for routes: waits without blocking others.
+_T = TypeVar("_T")
+_UNDER_WAY: set[asyncio.Task] = set()
 
-    The queue pollers and re-reading a folder run in threads and take the same
-    turn.
+
+async def in_turn(
+    library: str, work: Callable[..., Awaitable[_T]], *args: Any, **kwargs: Any,
+) -> _T:
+    """Do ``work`` in the library's ``library_store.text_turn``, which the queue
+    pollers and re-reading a folder take too. Waits without blocking others.
+
+    A request that is cancelled while it waits does nothing. Once begun, the
+    work is finished: a thread that is storing a text cannot be stopped, and
+    must not go on in the turn of the next one.
     """
     from app.memory.library_store import text_turn
 
@@ -105,10 +111,17 @@ async def upload_turn(library: str) -> AsyncIterator[None]:
     # still take the turn after its request was cancelled, and never return it.
     while not turn.acquire(blocking=False):
         await asyncio.sleep(0.05)
-    try:
-        yield
-    finally:
-        turn.release()
+
+    async def finish() -> _T:
+        try:
+            return await work(*args, **kwargs)
+        finally:
+            turn.release()
+
+    task = asyncio.create_task(finish())
+    _UNDER_WAY.add(task)      # the event loop itself does not keep it
+    task.add_done_callback(_UNDER_WAY.discard)
+    return await asyncio.shield(task)
 
 
 # ── Duplicate lookup ──────────────────────────────────────────────────────

@@ -9,6 +9,9 @@ import asyncio
 import hashlib
 import importlib
 import logging
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable
@@ -251,14 +254,14 @@ def test_a_settled_tension_keeps_its_other_labels(workspace):
     store.add_tension("speed against care", {
         "tension_type": "value", "resolution_status": "unresolved"}, "ten_1")
 
-    labels = update_labels("tensions", store._collection, "ten_1",
+    [labels] = update_labels("tensions", store._collection, ["ten_1"],
                            {"resolution_status": "resolved"})
 
     assert labels["tension_type"] == "value"
     assert labels["resolution_status"] == "resolved"
     # A rebuild takes the labels of the last update as the complete set.
     assert list(read_all("tensions"))[-1].metadata == labels
-    assert update_labels("tensions", store._collection, "unknown", {"a": 1}) is None
+    assert update_labels("tensions", store._collection, ["unknown"], {"a": 1}) == []
 
 
 def test_deletions_do_not_look_like_lost_data(workspace):
@@ -359,6 +362,28 @@ def test_shared_search_looks_in_the_right_library(workspace, monkeypatch):
     # It used to create an empty namesake in the main store and search that.
     names = {c.name for c in workspace.manager.get_client().list_collections()}
     assert store._collection.name not in names
+
+
+@pytest.mark.parametrize("collection", ["enterprise_knowledge", "biz_kb_acme"])
+def test_shared_search_finds_the_knowledge_library(workspace, monkeypatch, collection):
+    from app.knowledge_base.vectorstore import KnowledgeStore
+    from app.memory import library_store
+    from app.retrieval.orchestrator import RetrievalOrchestrator
+
+    folder = workspace.root / "knowledge"
+    monkeypatch.setattr(
+        KnowledgeStore.__init__, "__defaults__",
+        (folder, *KnowledgeStore.__init__.__defaults__[1:]))
+    store = KnowledgeStore(collection_name=collection)
+    library_store.write_passages(
+        "knowledge", store._collection, ["p1", "p2"],
+        ["refund within a week", "refund within a year"],
+        [{"category": "policy"}, {"category": "old"}])
+
+    hits = RetrievalOrchestrator._retrieve_one(
+        "refund within", collection, 5, {"category": "policy"}, 0.0)
+
+    assert [hit["text"] for hit in hits] == ["refund within a week"]
 
 
 def test_every_library_is_found_by_its_collection_name():
@@ -769,6 +794,42 @@ def test_an_upload_waits_for_the_queue_and_can_be_cancelled(workspace, upload):
     assert not (workspace.root / "philosophy_texts" / "guide.md").exists()
 
 
+@pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction", "knowledge"])
+def test_an_upload_under_way_keeps_its_turn_until_it_is_stored(
+        workspace, upload, monkeypatch, library):
+    """Its thread goes on after the request is cancelled."""
+    from app.memory.library_store import text_turn
+
+    storing, go_on = threading.Event(), threading.Event()
+
+    def slow_embed(text: str) -> list[float]:
+        storing.set()
+        go_on.wait(timeout=10)
+        return _fake_embed(text)
+
+    for name in ("embed", "embed_batch"):
+        if hasattr(workspace.manager, name):
+            monkeypatch.setattr(workspace.manager, name, slow_embed)
+    turn = text_turn(library)
+
+    async def cancel_while_storing() -> None:
+        request = asyncio.create_task(upload(library, "apples"))
+        while not storing.is_set():
+            await asyncio.sleep(0.01)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        try:
+            assert not turn.acquire(blocking=False)
+        finally:
+            go_on.set()
+        while not turn.acquire(blocking=False):
+            await asyncio.sleep(0.01)
+        turn.release()
+
+    asyncio.run(asyncio.wait_for(cancel_while_storing(), timeout=10))
+
+
 @pytest.mark.parametrize("library", UPLOADED)
 def test_a_text_deleted_through_the_queue_does_not_come_back(workspace, queue, library):
     from app.api.fiction import FICTION_LIBRARY_DIR
@@ -889,21 +950,130 @@ def test_a_rebuild_does_not_undo_a_change_made_meanwhile(workspace, monkeypatch)
     assert _texts(store) == {"new"}
 
 
-def test_a_rebuild_starts_again_when_the_ledger_is_compacted(workspace, monkeypatch):
+def _compact_here(_root: Path) -> None:
     from app.memory.source_ledger import compact_ledger
 
+    assert compact_ledger("philosophy", force=True).ok
+
+
+def _compact_in_another_process(root: Path) -> None:
+    code = ("from pathlib import Path; from app import paths; "
+            f"paths.WORKSPACE_ROOT = Path({str(root)!r}); "
+            "from app.memory.source_ledger import compact_ledger; "
+            "assert compact_ledger('philosophy', force=True).ok")
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30,
+                   cwd=Path(__file__).parents[1], env=dict(os.environ))
+
+
+@pytest.mark.parametrize("compact", [_compact_here, _compact_in_another_process])
+def test_a_rebuild_starts_again_when_the_ledger_is_compacted(
+        workspace, monkeypatch, compact):
     store = _open("philosophy", workspace.root)
     for name in ("a.md", "b.md"):
         store.replace_source(name, [f"text of {name}"], [{"source_file": name}])
 
     def delete_and_compact() -> None:
         store.remove_by_source("a.md")
-        assert compact_ledger("philosophy", force=True).ok
+        compact(workspace.root)
 
     result = _replay_while(workspace, monkeypatch, delete_and_compact)
 
     assert _texts(store) == {"text of b.md"}
     assert result.ok and result.rows_upserted == 1
+
+
+def test_a_text_noted_twice_is_still_rebuilt(workspace, monkeypatch):
+    """A worker process notes what it stores twice."""
+    from app.memory.source_ledger import append_row
+
+    store = _open("philosophy", workspace.root)
+    name = store._collection.name
+    append_row("philosophy", name, "p1", "one text", {"k": "v"})
+
+    result = _replay_while(workspace, monkeypatch, lambda: append_row(
+        "philosophy", name, "p1", "one text", {"k": "v"}))
+
+    assert _texts(store) == {"one text"} and result.rows_upserted == 1
+
+
+def _labels(store: Any) -> dict[str, dict]:
+    found = store._collection.get(include=["metadatas"])
+    return dict(zip(found["ids"], found["metadatas"]))
+
+
+def test_what_a_worker_deletes_or_changes_reaches_the_library(workspace):
+    """A worker process only writes to the ledger, and asks for a replay."""
+    from app.memory import source_ledger as ledger
+    from app.memory.library_store import write_passages
+
+    store = _open("philosophy", workspace.root)
+    name = store._collection.name
+    write_passages("philosophy", store._collection, ["p1", "p2", "p3"],
+                   ["one", "two", "three"], [{"n": 1}, {"n": 2}, {"n": 3}])
+    before = list(ledger.read_all("philosophy"))[-1].ts
+    ledger.append_delete("philosophy", name, "p1", ts=before + 1)
+    ledger.append_update("philosophy", name, "p2", new_metadata={"n": 22}, ts=before + 1)
+
+    # A full replay fills gaps only.
+    ledger.replay_kb("philosophy")
+    assert _labels(store)["p1"] == {"n": 1}
+
+    result = ledger.replay_kb("philosophy", since_ts=before)
+
+    assert _labels(store) == {"p2": {"n": 22}, "p3": {"n": 3}}
+    assert (result.rows_upserted, result.rows_deleted) == (1, 1)
+
+
+def test_what_is_stored_again_meanwhile_is_not_deleted(workspace, monkeypatch):
+    from app.memory import source_ledger as ledger
+    from app.memory.library_store import write_passages
+
+    store = _open("philosophy", workspace.root)
+    write_passages("philosophy", store._collection, ["p1"], ["one"], [{"n": 1}])
+    before = list(ledger.read_all("philosophy"))[-1].ts
+    ledger.append_delete("philosophy", store._collection.name, "p1", ts=before + 1)
+
+    read_all = ledger.read_all
+
+    def store_after_reading(kb: str) -> Any:
+        rows = list(read_all(kb))
+        monkeypatch.setattr(ledger, "read_all", read_all)
+        ledger.append_row(kb, store._collection.name, "p1", "one", {"n": 1})
+        return iter(rows)
+
+    monkeypatch.setattr(ledger, "read_since", lambda kb, _ts: list(read_all(kb)))
+    monkeypatch.setattr(ledger, "read_all", store_after_reading)
+
+    assert ledger.replay_kb("philosophy", since_ts=before).rows_deleted == 0
+    assert _texts(store) == {"one"}
+
+
+def test_two_label_changes_at_once_are_both_kept(workspace, monkeypatch):
+    from app.memory.library_store import update_labels, write_passages
+
+    store = _open("tensions", workspace.root)
+    col = store._collection
+    write_passages("tensions", col, ["p1"], ["text"], [{"a": 0, "b": 0}])
+    other = threading.Thread(
+        target=update_labels, args=("tensions", col, ["p1"], {"b": 1}))
+    get = col.get
+
+    class Slow:
+        """The collection, with the other change starting after the first read."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(col, name)
+
+        def get(self, **query: Any) -> Any:
+            found = get(**query)
+            other.start()
+            other.join(timeout=0.3)
+            return found
+
+    update_labels("tensions", Slow(), ["p1"], {"a": 1})
+    other.join(timeout=10)
+
+    assert _labels(store)["p1"] == {"a": 1, "b": 1}
 
 
 def test_filling_the_ledger_waits_for_a_deletion(workspace):

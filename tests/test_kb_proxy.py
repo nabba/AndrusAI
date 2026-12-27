@@ -111,3 +111,17 @@ def test_gateway_daemons_guarded_in_worker_mode():
         src = (repo / rel).read_text()
         # The guard lives at the top of start(): if worker → return.
         assert 'IDLE_SCHEDULER_ROLE' in src and '"worker"' in src, f"{rel}: missing worker guard"
+
+
+def test_looking_up_what_to_delete_does_not_fail_quietly(monkeypatch):
+    """With nothing found, the old version of a text would stay in place."""
+    from app.memory.library_store import matching_ids
+
+    col = kb_proxy._ProxyCollection("episteme", "episteme_research")
+    monkeypatch.setattr(kb_proxy, "_internal_post", lambda *a, **k: None)
+    with pytest.raises(RuntimeError):
+        matching_ids(col, {"source_file": "a.md"})
+
+    monkeypatch.setattr(kb_proxy, "_internal_post",
+                        lambda *a, **k: {"result": {"ids": ["p1"]}})
+    assert matching_ids(col, {"source_file": "a.md"}) == ["p1"]

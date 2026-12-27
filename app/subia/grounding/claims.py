@@ -215,14 +215,26 @@ def _first_said(found: Iterable[set]) -> Any:
     return ""
 
 
+_FORECAST = re.compile(
+    r"\b(?:will|won['’]t|shall|going\s+to|(?:likely|set|due)\s+to|could|might"
+    r"|may\s+(?:be|reach|hit|rise|fall)|expect(?:s|ed)?|forecasts?|predict(?:s|ed)?"
+    r"|project(?:s|ed)|anticipate[sd]?|estimate[sd]?|target(?:s|ed)?)\b|['’]ll\b",
+    re.IGNORECASE)
+
+
 def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     """Which figure is meant, from the first of the texts that says so, and
-    last from the question. None unless it is clear."""
+    last from the question. None unless it is clear.
+
+    The last text is the whole one, the others are what is said of the figure.
+    """
     about = _first_said(topics_in(text) for text in [*texts, question])
     subject = _first_said([
         *(subjects_in(text) for text in texts), subjects_in(question, loose=True)])
     day = _first_said(days_in(text) for text in [*texts, question])
     if not about or not subject or day in (None, VAGUE):
+        return None
+    if not day and any(_FORECAST.search(text) for text in texts[:-1]):
         return None
     # Said without a day, it is about the day it is said.
     return Figure(*about, subject, day or today().isoformat())
