@@ -262,9 +262,12 @@ def rows_now(kb: str, col: Any, ids: list[str]) -> dict[str, tuple[str, dict]]:
     worker process has written and the library does not have yet."""
     from app.memory.source_ledger import noted_rows, waiting_writes
 
-    found = col.get(ids=ids, include=["documents", "metadatas"]) or {}
-    stored = dict(zip(found.get("ids") or [], zip(
-        found.get("documents") or [], found.get("metadatas") or [])))
+    stored: dict[str, tuple[str, dict] | None] = {}
+    for start in range(0, len(ids), _BATCH):
+        found = col.get(ids=ids[start:start + _BATCH],
+                        include=["documents", "metadatas"]) or {}
+        stored.update(zip(found.get("ids") or [], zip(
+            found.get("documents") or [], found.get("metadatas") or [])))
     if _notes_itself(col) or waiting_writes(kb):
         stored.update(noted_rows(kb, col.name))
     return {name: (stored[name][0], stored[name][1] or {})
@@ -357,6 +360,15 @@ def matching_ids(kb: str, col: Any, where: dict) -> list[str]:
     if waiting_writes(kb):
         ids += surviving_ids(kb, col.name, where)
     return list(dict.fromkeys(ids))
+
+
+def matching_rows(kb: str, col: Any, where: dict) -> dict[str, tuple[str, dict]]:
+    """The text and labels of the passages whose labels match ``where``, also
+    of what a worker process has written and the library does not have yet."""
+    return {
+        name: row for name, row in rows_now(kb, col, matching_ids(kb, col, where)).items()
+        if all(row[1].get(key) == value for key, value in where.items())
+    }
 
 
 def delete_passages(kb: str, col: Any, ids: list[str]) -> int:

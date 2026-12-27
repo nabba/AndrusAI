@@ -159,13 +159,21 @@ async def _store_upload(
         col = await asyncio.to_thread(_get_collection)
     except Exception:
         col = None
+    # First where uploads from the queue used to go. One that was not taken in
+    # is only there, and storing the new book deletes it.
     dup = await asyncio.to_thread(
+        find_duplicate,
+        new_content=content,
+        new_filename=safe_name,
+        existing_files_dir=FICTION_LIBRARY_DIR,
+    ) or await asyncio.to_thread(
         find_duplicate,
         new_content=content,
         new_filename=safe_name,
         existing_files_dir=FICTION_TEXTS_DIR,
         collection=col,
         filename_meta_key="source_file",
+        kb="memory",
     )
     if dup and not overwrite:
         raise HTTPException(status_code=409, detail=dup.as_detail())

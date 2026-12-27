@@ -142,6 +142,17 @@ async def read_again(work: Callable[..., _T], *args: Any) -> _T:
 
 # ── Duplicate lookup ──────────────────────────────────────────────────────
 
+def _labels_of_one(collection: Any, kb: str, where: dict) -> dict | None:
+    """The labels of a passage that matches ``where``. None if there is none."""
+    found = collection.get(where=where, limit=1, include=["metadatas"])
+    if found.get("metadatas"):
+        return found["metadatas"][0] or {}
+    if not kb:
+        return None
+    from app.memory.library_store import matching_rows
+    return next((labels for _, labels in matching_rows(kb, collection, where).values()), None)
+
+
 def find_duplicate(
     *,
     new_content: bytes,
@@ -149,6 +160,7 @@ def find_duplicate(
     existing_files_dir: Path | None = None,
     collection: Any = None,
     filename_meta_key: str = "source_file",
+    kb: str = "",
 ) -> DuplicateMatch | None:
     """Look for an existing document that matches the upload.
 
@@ -166,6 +178,8 @@ def find_duplicate(
         filename_meta_key: which metadata key holds the source filename
             in this collection's chunks. KB store uses "source",
             most others use "source_file".
+        kb: the library that the collection belongs to. With it, documents
+            count too that only a worker process has written so far.
 
     Returns a DuplicateMatch when an existing copy is found, else None.
     Errors during lookup are caught and treated as "no duplicate" —
@@ -207,13 +221,8 @@ def find_duplicate(
     if collection is not None:
         try:
             # Filename match — first lookup
-            res = collection.get(
-                where={filename_meta_key: new_filename},
-                limit=1, include=["metadatas"],
-            )
-            metas = res.get("metadatas") or []
-            if metas:
-                m = metas[0] or {}
+            m = _labels_of_one(collection, kb, {filename_meta_key: new_filename})
+            if m is not None:
                 return DuplicateMatch(
                     matched_by="filename",
                     existing_filename=str(m.get(filename_meta_key, new_filename)),
@@ -233,13 +242,8 @@ def find_duplicate(
             # Content-hash match — catches renames (only works for
             # documents ingested after this module landed; older
             # chunks don't have content_hash in metadata).
-            res = collection.get(
-                where={"content_hash": new_hash},
-                limit=1, include=["metadatas"],
-            )
-            metas = res.get("metadatas") or []
-            if metas:
-                m = metas[0] or {}
+            m = _labels_of_one(collection, kb, {"content_hash": new_hash})
+            if m is not None:
                 return DuplicateMatch(
                     matched_by="content_hash",
                     existing_filename=str(

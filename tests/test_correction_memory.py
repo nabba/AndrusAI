@@ -316,6 +316,12 @@ def test_an_amount_is_the_same_however_it_is_written(
     "actually it was €0.595, or maybe €0.71",
     "actually it was €0.595/€0.71",
     "actually it was €0.595 and €0.71",
+    "actually it was EUR 0.595 and EUR 0.71",
+    "actually it was 0.595 EUR and 0.71 EUR",
+    "actually it was €0.595 to EUR 0.71",
+    "actually it was €0.595, €0.71",
+    "actually it was €0.595 at first and €0.71 later",
+    "actually it was €0.595. Or maybe it was €0.71.",
     "actually it was €0.595?",
 ])
 def test_not_every_amount_is_a_correction(beliefs, pipeline, message):
@@ -394,6 +400,12 @@ def test_a_correction_that_is_stored_late_does_not_come_back(beliefs):
     "Actually Tallink was €0.595",
     "I think that the price was €0.595 for Tallink",
     "actually it's €0.595, not €0.65",
+    "actually it's €0.595, not €0.71",
+    "It isn't €0.65, actually it's €0.595",
+    "actually it was €0.595 instead of EUR 0.65",
+    "You wrote €0.65. Actually it was €0.595.",
+    "actually it was €0.595, that is EUR 0.595",
+    "actually it was €0.595, down €0.03",
 ])
 def test_a_correction_may_be_worded_in_many_ways(beliefs, pipeline, message):
     _teach(pipeline, SAID, message)

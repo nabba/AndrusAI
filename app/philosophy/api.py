@@ -120,6 +120,7 @@ async def _store_upload(
         existing_files_dir=texts_dir_path,
         collection=col,
         filename_meta_key="source_file",
+        kb="philosophy",
     )
     if dup and not overwrite:
         raise HTTPException(status_code=409, detail=dup.as_detail())

@@ -121,6 +121,7 @@ async def _store_upload(file: UploadFile, category: str, overwrite: bool) -> dic
             existing_files_dir=None,           # KB store doesn't keep files on disk
             collection=col,
             filename_meta_key="source",
+            kb="knowledge",
         )
         if dup and not overwrite:
             raise HTTPException(status_code=409, detail=dup.as_detail())

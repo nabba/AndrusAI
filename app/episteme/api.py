@@ -60,6 +60,7 @@ async def _process_one_upload(
         existing_files_dir=texts_dir,
         collection=col,
         filename_meta_key="source_file",
+        kb="episteme",
     )
     if dup and not overwrite:
         return {

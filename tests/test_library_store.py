@@ -990,6 +990,22 @@ def test_an_upload_that_is_not_stored_touches_no_file(workspace, upload, library
     assert file.read_text() == saved
 
 
+def test_an_upload_does_not_replace_a_book_file_unasked(workspace, upload):
+    from fastapi import HTTPException
+
+    # Uploads from the queue used to go here, and this one was not taken in.
+    old = workspace.root / "guide.md"
+    old.write_text("The only copy.")
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(upload("fiction", "apples"))
+    assert refused.value.status_code == 409
+    assert old.read_text() == "The only copy."
+
+    assert asyncio.run(upload("fiction", "apples", overwrite=True))["chunks_created"] == 1
+    assert not old.exists()
+
+
 @pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction"])
 def test_a_text_whose_file_cannot_be_saved_replaces_nothing(
         workspace, upload, library, monkeypatch):
@@ -1756,6 +1772,67 @@ def test_a_worker_replaces_a_text_twice_before_the_gateway_has_the_first(worker)
     _daily_pass()
 
     assert _texts(worker.store) == {"second"}
+
+
+@pytest.fixture
+def unseen_guide(workspace, monkeypatch) -> SimpleNamespace:
+    """A knowledge library in which a worker process has replaced guide.txt,
+    and the gateway has not seen it yet."""
+    from app.memory import kb_proxy, source_ledger
+
+    store = _open("knowledge", workspace.root)
+    store.add_document(
+        _document(workspace.root / "first", "guide.txt", "apples"), uploaded=True)
+
+    def answer(path: str, body: dict, timeout: int = 30) -> dict:
+        if path.endswith("replay"):
+            raise OSError("no answer")
+        query = {key: body[key] for key in ("ids", "where", "include") if body.get(key)}
+        return {"result": store._collection.get(**query)}
+
+    monkeypatch.setattr(kb_proxy, "_internal_post", answer)
+    stored = store._collection
+    store._collection = kb_proxy._ProxyClient("knowledge").get_collection(stored.name)
+    assert store.add_document(
+        _document(workspace.root / "second", "guide.txt", "pears"),
+        replaces="guide.txt", uploaded=True).success
+    store._collection = stored
+    assert all("apples" in text for text in _texts(store))
+    assert source_ledger.waiting_writes("knowledge")
+    return SimpleNamespace(store=store, daily_pass=_daily_pass)
+
+
+@pytest.mark.parametrize("change", ["replace", "remove"])
+def test_a_document_named_by_its_file_name_includes_what_a_worker_wrote(
+        workspace, unseen_guide, change):
+    store = unseen_guide.store
+    if change == "replace":
+        newest = _document(workspace.root / "third", "guide.txt", "plums")
+        assert store.add_document(newest, replaces="guide.txt", uploaded=True).success
+    else:
+        assert store.remove_document("guide.txt") > 0
+    unseen_guide.daily_pass()
+
+    assert not any("apples" in text or "pears" in text for text in _texts(store))
+    assert bool(_texts(store)) == (change == "replace")
+
+
+def test_an_upload_sees_a_document_that_only_a_worker_has_written(workspace, worker):
+    from app.api.kb_dedup import compute_content_hash, find_duplicate
+    from app.memory.library_store import write_passages
+
+    worker.gateway.replays = False
+    write_passages("philosophy", worker.collection, ["p1"], ["one"], [
+        {"source_file": "stoic.md", "content_hash": compute_content_hash(b"one")}])
+
+    def found(name: str, content: bytes) -> str | None:
+        duplicate = find_duplicate(new_content=content, new_filename=name,
+                                   collection=worker.store._collection, kb="philosophy")
+        return duplicate and duplicate.matched_by
+
+    assert found("stoic.md", b"two") == "filename"
+    assert found("other.md", b"one") == "content_hash"
+    assert found("other.md", b"two") is None
 
 
 def test_a_label_change_keeps_that_of_a_worker_the_gateway_has_not_seen(worker):

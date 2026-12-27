@@ -249,8 +249,10 @@ class KnowledgeStore:
         An upload is known by its name only: its path is a temporary folder.
         So all uploads under one name are versions of the same document.
         """
-        found = self._collection.get(where={"source": name}, include=["metadatas"])
-        labels = [entry or {} for entry in found["metadatas"]]
+        from app.memory.library_store import matching_rows
+
+        rows = matching_rows("knowledge", self._collection, {"source": name})
+        labels = [entry for _, entry in rows.values()]
         documents = {
             None if _is_upload(entry) else entry.get("source_path", "")
             for entry in labels
@@ -258,7 +260,7 @@ class KnowledgeStore:
         if len(documents) > 1:
             raise SeveralDocuments(
                 name, sorted({entry.get("source_path", "") for entry in labels}))
-        return list(found["ids"])
+        return list(rows)
 
     # ─────────────────────────────────────────────
     # Retrieval

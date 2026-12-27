@@ -22,7 +22,8 @@ from typing import Optional
 from .belief_adapter import BeliefAdapter
 from .claims import Figure
 from .notation import (
-    ABOUT, CODES, SCALE, amount_at, days_in, days_written, split_days, whole_amount)
+    ABOUT, CODES, SCALE, amount_at, amounts_in, days_in, days_written, same_amount,
+    split_days, whole_amount)
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -120,7 +121,8 @@ _WHOSE_VALUE = re.compile(r"\s+(?:for|of|at|is|was)\s+([^\W\d_][\w&-]*)")
 def _states_the_value(message: str, match: re.Match, prior_response: str) -> bool:
     from .claims import _NOT_A_NAME, is_exact_value
     value = whole_amount(message, match.span(1))
-    if not is_exact_value(message, value):
+    if not is_exact_value(message, value) or _gives_another_value(
+            message, value, prior_response):
         return False
     between = _plain_words(message[match.start():value[0]])
     known = _LINKING_WORDS | _name_words(prior_response)
@@ -130,6 +132,24 @@ def _states_the_value(message: str, match: re.Match, prior_response: str) -> boo
         or (word[0].isupper() and not _NOT_A_NAME.fullmatch(word))
         for word in re.findall(r"[^\W\d_]+", between)
     )
+
+
+_CALLED_WRONG = re.compile(
+    r"(?:\b(?:not|instead\s+of|rather\s+than)|n['’]t(?:\s+be)?)\s+$", re.IGNORECASE)
+
+
+def _gives_another_value(
+    message: str, value: tuple[int, int], prior_response: str,
+) -> bool:
+    """Whether a second amount in the message could be the right one as well:
+    "it was €0.595, €0.71". Not one that it calls wrong, or the answer's own."""
+    from .claims import is_exact_value
+    known = [message[slice(*value)], *(said[0] for said in amounts_in(prior_response))]
+    return any(
+        is_exact_value(message, other.span())
+        and not _CALLED_WRONG.search(message[:other.start()])
+        and not any(same_amount(other[0], amount) for amount in known)
+        for other in amounts_in(message))
 
 
 def _plain_words(text: str) -> str:

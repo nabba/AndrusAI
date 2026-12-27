@@ -14,7 +14,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from .notation import (
-    SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, today)
+    CODES, SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, today)
 
 
 class ClaimKind(str, Enum):
@@ -259,7 +259,8 @@ _INEXACT_BEFORE = re.compile(
 _INEXACT_AFTER = re.compile(
     rf"\s*(?:(?:{SCALE}|[kmb])\b\s*)?"
     r"(?:(?:more|less|cheaper|higher|lower|extra|too|off|above|below|over|under"
-    r")\b|per\s+(?!share)|(?:to|-|–|/)\s*[€$£¥\d]|and\s+[€$£¥]"
+    rf")\b|per\s+(?!share)|(?:to|-|–|/)\s*(?:[€$£¥\d]|(?:{CODES})\b)"
+    rf"|and\s+(?:[€$£¥]|(?:{CODES})\b)"
     r"|[,.;]?\s*or\b|\?)", re.IGNORECASE)
 
 
