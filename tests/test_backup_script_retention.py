@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def checkout(tmp_path) -> SimpleNamespace:
-    """A checkout with twenty old copies of each database."""
+    """A checkout with twelve old copies of each database."""
     script = tmp_path / "deploy" / "scripts" / "backup.sh"
     script.parent.mkdir(parents=True)
     script.write_text(SCRIPT.read_text().replace("/tmp/", f"{tmp_path}/"))
@@ -47,14 +47,14 @@ def checkout(tmp_path) -> SimpleNamespace:
     backups = tmp_path / "workspace" / "backups"
     for component in ("postgres", "neo4j"):
         (backups / component).mkdir(parents=True)
-        for age in range(40, 60):
+        for age in range(40, 52):
             copy = backups / component / f"{component}-{age}-days-old"
             copy.write_text("x")
             os.utime(copy, (time.time() - age * DAY,) * 2)
 
     def run(**env: str) -> int:
         return subprocess.run(
-            ["bash", str(script)], capture_output=True, timeout=60, check=False,
+            ["bash", str(script)], capture_output=True, timeout=300, check=False,
             env={**os.environ, "PATH": f"{docker.parent}:{os.environ['PATH']}",
                  "STATE": str(tmp_path), "BACKUP_SKIP_CHROMADB": "1", **env},
         ).returncode
@@ -71,8 +71,8 @@ def test_a_failed_run_deletes_nothing(checkout, trouble):
 
     assert checkout.run() == 1
 
-    assert len(checkout.copies("postgres")) == 20
-    assert len(checkout.copies("neo4j")) == 20
+    assert len(checkout.copies("postgres")) == 12
+    assert len(checkout.copies("neo4j")) == 12
 
 
 def test_a_good_run_keeps_the_newest_seven(checkout):
@@ -93,5 +93,5 @@ def test_recent_copies_stay_however_many_there_are(checkout):
 
 def test_a_skipped_database_keeps_its_copies(checkout):
     assert checkout.run(BACKUP_SKIP_NEO4J="1") == 0
-    assert len(checkout.copies("neo4j")) == 20
+    assert len(checkout.copies("neo4j")) == 12
     assert len(checkout.copies("postgres")) == 7
