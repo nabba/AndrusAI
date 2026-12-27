@@ -69,10 +69,16 @@ class ExperientialStore:
 
         from app.memory.chromadb_manager import embed
         try:
+            embedding = embed(text)
+            # Some writers name an entry by the second. ChromaDB ignores an
+            # add under a name in use, so another text gets its own.
+            stored = self._collection.get(ids=[entry_id], include=["documents"])
+            if any(kept != text for kept in stored.get("documents") or []):
+                entry_id = f"{entry_id}_{uuid.uuid4().hex[:8]}"
             self._collection.add(
                 documents=[text],
                 metadatas=[metadata],
-                embeddings=[embed(text)],
+                embeddings=[embedding],
                 ids=[entry_id],
             )
             # PROGRAM §56 — source ledger dual-write.
