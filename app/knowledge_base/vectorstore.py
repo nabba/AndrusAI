@@ -284,13 +284,22 @@ class KnowledgeStore:
             where_filter = ({"$and": [in_category, where_filter]}
                             if where_filter else in_category)
 
-        from app.memory.chromadb_manager import embed
-        results = self._collection.query(
-            query_embeddings=[embed(question)],
-            n_results=min(top_k, self._collection.count()),
-            where=where_filter,
-            include=["documents", "metadatas", "distances"],
-        )
+        from app.memory.chromadb_manager import _is_dimension_error, embed
+        embedding = embed(question)
+        try:
+            results = self._collection.query(
+                query_embeddings=[embedding],
+                n_results=min(top_k, self._collection.count()),
+                where=where_filter,
+                include=["documents", "metadatas", "distances"],
+            )
+        except Exception as e:
+            if not _is_dimension_error(e):
+                raise
+            logger.error(
+                "'%s' cannot be searched, its vectors have another length than "
+                "the model's. The documents are kept: %s", self._collection.name, e)
+            return []
 
         formatted = []
         for doc, meta, distance in zip(

@@ -870,6 +870,42 @@ def test_uploads_under_one_name_are_versions_of_one_document(workspace, monkeypa
     assert all("plums" in text for text in _texts(store))
 
 
+def test_a_document_can_be_named_by_its_path_and_its_file_name(workspace):
+    store = _open("knowledge", workspace.root)
+    path = _document(workspace.root / "one", "guide.txt", "apples")
+    store.add_document(path)
+    _document(workspace.root / "one", "guide.txt", "pears")
+
+    assert store.add_document(path, replaces="guide.txt").success
+
+    assert all("pears" in text for text in _texts(store))
+
+
+@pytest.mark.parametrize("search", ["query", "query_reranked"])
+def test_a_knowledge_library_of_another_length_finds_nothing_and_says_so(
+        workspace, monkeypatch, caplog, search):
+    store = _open("knowledge", workspace.root)
+    store.add_document(_document(workspace.root / "one", "guide.txt", "apples"))
+    before = _texts(store)
+    monkeypatch.setattr(workspace.manager, "embed", lambda _text: [1.0] * 384)
+
+    with caplog.at_level(logging.ERROR):
+        assert getattr(store, search)("apples") == []
+
+    assert "another length" in caplog.text
+    assert _texts(store) == before
+
+
+def test_a_knowledge_search_that_fails_otherwise_is_not_an_empty_answer(
+        workspace, monkeypatch):
+    store = _open("knowledge", workspace.root)
+    store.add_document(_document(workspace.root / "one", "guide.txt", "apples"))
+    workspace.break_embedding()
+
+    with pytest.raises(RuntimeError, match="model is down"):
+        store.query("apples")
+
+
 def test_a_folder_that_is_called_like_an_upload_is_not_one(workspace, monkeypatch):
     from app.knowledge_base.vectorstore import SeveralDocuments
 
@@ -1833,6 +1869,25 @@ def test_an_upload_sees_a_document_that_only_a_worker_has_written(workspace, wor
     assert found("stoic.md", b"two") == "filename"
     assert found("other.md", b"one") == "content_hash"
     assert found("other.md", b"two") is None
+
+
+def test_an_upload_is_not_compared_with_what_a_worker_has_replaced(workspace, worker):
+    from app.api.kb_dedup import compute_content_hash, find_duplicate
+    from app.memory.library_store import write_passages
+
+    stored = worker.store._collection
+    write_passages("philosophy", stored, ["p1", "p2"], ["old", "gone"], [
+        {"source_file": "stoic.md", "content_hash": compute_content_hash(b"old")},
+        {"source_file": "gone.md", "content_hash": compute_content_hash(b"gone")}])
+    worker.gateway.replays = False
+    worker.collection.delete(ids=["p1", "p2"])
+    write_passages("philosophy", worker.collection, ["p3"], ["new"], [
+        {"source_file": "stoic.md", "content_hash": compute_content_hash(b"new")}])
+    assert _texts(worker.store) == {"old", "gone"}
+
+    for name, content in (("other.md", b"old"), ("gone.md", b"another")):
+        assert find_duplicate(new_content=content, new_filename=name,
+                              collection=stored, kb="philosophy") is None
 
 
 def test_a_label_change_keeps_that_of_a_worker_the_gateway_has_not_seen(worker):

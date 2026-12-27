@@ -374,7 +374,7 @@ def matching_rows(kb: str, col: Any, where: dict) -> dict[str, tuple[str, dict]]
 def delete_passages(kb: str, col: Any, ids: list[str]) -> int:
     """Delete passages. Raises, and deletes nothing, if the ledger cannot
     note it: the next replay would bring them back."""
-    ids = list(ids)
+    ids = list(dict.fromkeys(ids))      # ChromaDB refuses an id given twice
     if not ids:
         return 0
     with library_lock(kb):
