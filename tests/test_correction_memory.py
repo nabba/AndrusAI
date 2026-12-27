@@ -1,0 +1,303 @@
+"""A correction from the user is stored, found again, and used only for what
+it is about. Regression tests for the memory review of December 2026.
+
+The statements of the belief store run on SQLite here: they use nothing that
+differs from PostgreSQL apart from the few words translated below.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import sqlite3
+from typing import Any, Callable
+
+import pytest
+
+import app.control_plane.db as db
+from app.subia.belief.store import BeliefStore
+from app.subia.grounding.belief_adapter import Phase2BeliefAdapter
+from app.subia.grounding.pipeline import GroundingPipeline, GroundingPipelineConfig
+from app.subia.grounding.rewriter import GroundingDecision
+from app.subia.grounding.source_registry import SourceRegistry
+
+SAID = "Tallink share price was €0.65 on April 14, 2022."
+CORRECTION = "actually it's €0.595"
+CORRECT = "Tallink share price was €0.595 on April 14, 2022."
+
+
+@pytest.fixture
+def beliefs(monkeypatch) -> sqlite3.Connection:
+    """The beliefs table, reached through the real statements."""
+    con = sqlite3.connect(":memory:", isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute(
+        "CREATE TABLE beliefs (belief_id TEXT PRIMARY KEY, content TEXT, "
+        "content_embedding TEXT, domain TEXT, confidence REAL, "
+        "evidence_sources TEXT, formed_at TEXT, last_validated TEXT, "
+        "last_updated TEXT, belief_status TEXT, superseded_by TEXT)")
+
+    def run(query: str, params: tuple = (), fetch: bool = False) -> list[dict]:
+        for postgres, sqlite in (("%s::vector", "?"), ("%s", "?"),
+                                 ("NOW()", "datetime('now')")):
+            query = query.replace(postgres, sqlite)
+        values = [p if isinstance(p, (str, float, type(None))) else str(p)
+                  for p in params]
+        rows = [dict(row) for row in con.execute(query, values).fetchall()]
+        for row in rows:
+            if "evidence_sources" in row:
+                row["evidence_sources"] = json.loads(row["evidence_sources"])
+        return rows if fetch else []
+
+    monkeypatch.setattr(db, "execute_required", run)
+    monkeypatch.setattr(db, "execute", run)
+    manager = importlib.import_module("app.memory.chromadb_manager")
+    monkeypatch.setattr(manager, "embed", lambda _text: [0.1, 0.2])
+    monkeypatch.setattr(BeliefStore, "_mirror", staticmethod(lambda _belief: None),
+                        raising=False)
+    return con
+
+
+@pytest.fixture
+def pipeline(tmp_path) -> Callable[..., GroundingPipeline]:
+    """Builds a pipeline on a new belief store, as after a restart."""
+    def build(audit: list | None = None) -> GroundingPipeline:
+        def note(finding: str, **details: Any) -> None:
+            if audit is not None:
+                audit.append((finding, details["severity"]))
+        return GroundingPipeline(
+            belief_adapter=Phase2BeliefAdapter(BeliefStore()),
+            source_registry=SourceRegistry(path=tmp_path / "sources.json"),
+            narrative_audit_fn=note,
+            config=GroundingPipelineConfig(enabled=True),
+        )
+    return build
+
+
+def test_a_correction_survives_a_restart(beliefs, pipeline):
+    audit: list = []
+    assert pipeline(audit).observe_user_message(CORRECTION, prior_response=SAID)
+    assert audit and "NOT SAVED" not in audit[0][0]
+
+    later = pipeline()
+
+    wrong = later.check_egress(SAID)
+    assert wrong.decision == GroundingDecision.BLOCK and "0.595" in wrong.text
+    assert later.check_egress(CORRECT).decision == GroundingDecision.ALLOW
+
+
+def test_a_correction_is_not_used_for_another_company_or_day(beliefs, pipeline):
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+
+    for other in (
+        "Nordea share price was €9.10 on April 14, 2022.",
+        "Tallink share price was €0.71 on May 2, 2023.",
+    ):
+        result = pipeline().check_egress(other)
+        assert result.decision != GroundingDecision.BLOCK
+        assert "0.595" not in result.text
+
+
+def test_a_newer_correction_replaces_the_older_one(beliefs, pipeline):
+    pipeline().observe_user_message("actually it's €0.61", prior_response=SAID)
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+
+    states = beliefs.execute(
+        "SELECT belief_status, count(*) FROM beliefs GROUP BY 1").fetchall()
+    assert {row[0]: row[1] for row in states} == {"ACTIVE": 1, "SUPERSEDED": 1}
+    assert "0.595" in pipeline().check_egress(SAID).text
+
+
+def test_a_correction_that_was_not_saved_is_reported(beliefs, pipeline, monkeypatch):
+    def down(*_args: Any, **_kwargs: Any) -> list:
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(db, "execute_required", down)
+    audit: list = []
+
+    pipeline(audit).observe_user_message(CORRECTION, prior_response=SAID)
+
+    finding, severity = audit[0]
+    assert "NOT SAVED" in finding and severity == "warn"
+
+
+def test_a_correction_does_not_fade(beliefs, pipeline):
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+    belief_id, before = beliefs.execute(
+        "SELECT belief_id, confidence FROM beliefs").fetchone()
+
+    assert BeliefStore().update_confidence(belief_id, -0.5, "decay", "time") is None
+
+    assert beliefs.execute("SELECT confidence FROM beliefs").fetchone()[0] == before
+
+
+def _teach(pipeline: Callable, said: str, correction: str) -> list[str]:
+    """The user corrects an answer; returns what the audit says about it."""
+    audit: list = []
+    pipeline(audit).observe_user_message(correction, prior_response=said)
+    return [finding for finding, _ in audit]
+
+
+def _values(beliefs: sqlite3.Connection) -> list[str]:
+    """What is held to be true."""
+    return [content.partition(" = ")[2] for (content,) in beliefs.execute(
+        "SELECT content FROM beliefs WHERE belief_status = 'ACTIVE'")]
+
+
+@pytest.mark.parametrize("said, correction, other", [
+    # the same first word
+    ("Tallinna Sadam share price was €1.20 on April 14, 2022.", "actually it's €1.25",
+     "Tallinna Kaubamaja share price was €9.80 on April 14, 2022."),
+    ("Deutsche Bank share price was €10.10 on April 14, 2022.", "actually it's €11.20",
+     "Deutsche Telekom share price was €17.00 on April 14, 2022."),
+    # the name of the source is not the name of the company
+    ("According to Nasdaq Baltic, Tallink share price was €0.65 on April 14, 2022.",
+     CORRECTION,
+     "According to Nasdaq Baltic, Harju Elekter share price was €7.10 on April 14, 2022."),
+    # another figure of the same company and time
+    ("Tallink revenue was €700 million in Q3 2024.", "actually it's €787 million",
+     "Tallink net profit was €78 million in Q3 2024."),
+    ("Tallink operating profit was €90 million in Q3 2024.", "actually it's €95 million",
+     "Tallink net profit was €78 million in Q3 2024."),
+    # another currency
+    (SAID, CORRECTION, "Tallink share price was SEK 6.10 on April 14, 2022."),
+])
+def test_a_correction_never_judges_another_figure(
+        beliefs, pipeline, said, correction, other):
+    assert "NOT SAVED" not in _teach(pipeline, said, correction)[0]
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+    result = pipeline().check_egress(other)
+
+    assert result.decision == GroundingDecision.ESCALATE
+
+
+def test_what_is_said_without_a_day_is_about_today(beliefs, pipeline):
+    _teach(pipeline, SAID, CORRECTION)
+
+    today = pipeline().check_egress(
+        "Tallink share price is €0.71 (Source: Nasdaq Baltic).",
+        user_message="what is the tallink share price")
+
+    assert today.decision != GroundingDecision.BLOCK
+    assert "0.595" not in today.text
+
+
+def test_each_amount_is_judged_for_its_own_company(beliefs, pipeline):
+    _teach(pipeline, SAID, CORRECTION)
+
+    both = pipeline().check_egress(
+        "On April 14, 2022 Tallink share price was €0.595 and "
+        "Nordea share price was €9.10.")
+
+    assert both.decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("day", ["14 April 2022", "14.04.2022", "2022-04-14"])
+def test_a_day_is_the_same_day_however_it_is_written(beliefs, pipeline, day):
+    _teach(pipeline, f"Tallink share price was €0.65 on {day}.", CORRECTION)
+
+    assert pipeline().check_egress(SAID).decision == GroundingDecision.BLOCK
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+
+
+@pytest.mark.parametrize("corrected, repeated", [
+    ("€0,595", "€0.595"),
+    ("€1250", "€1,250"),
+    ("€1234.50", "€1,234.50"),
+    ("€787 million", "€787,000,000"),
+])
+def test_an_amount_is_the_same_however_it_is_written(
+        beliefs, pipeline, corrected, repeated):
+    said = "Tallink share price was €5 on April 14, 2022."
+    _teach(pipeline, said, f"actually it's {corrected}")
+
+    again = pipeline().check_egress(said.replace("€5", repeated))
+
+    assert again.decision == GroundingDecision.ALLOW
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("message", [
+    "I have no more than €500 to invest",
+    "actually not €0.65",
+    "no, it is €0.10 cheaper elsewhere",
+    "actually it was up €0.02",
+    "actually it was between €0.50 and €0.70",
+    "actually it's about €0.60",
+])
+def test_not_every_amount_is_a_correction(beliefs, pipeline, message):
+    _teach(pipeline, SAID, message)
+
+    assert _values(beliefs) == []
+
+
+@pytest.mark.parametrize("said, message", [
+    # whose price?
+    ("The share price was €0.65 on April 14, 2022.", CORRECTION),
+    # which of the two?
+    ("Tallink share price was €0.65 on April 14, 2022. "
+     "Nordea share price was €9.10 on April 14, 2022.", CORRECTION),
+    # of which day?
+    ("Tallink share price was €0.65 last spring.", CORRECTION),
+    # of a company the answer was not about
+    (SAID, "actually, Tallinna Vesi was €14.20"),
+    (SAID, "Tallinna Vesi: no, it was €14.20"),
+    (SAID, "Nordea was actually €9.20"),
+    (SAID, "Nordea Bank, no, €9.20"),
+    (SAID, "actually it was €14.20 for nordea"),
+])
+def test_an_unclear_correction_is_not_saved_and_that_is_reported(
+        beliefs, pipeline, said, message):
+    findings = _teach(pipeline, said, message)
+
+    assert "NOT SAVED" in findings[0] and "not clear" in findings[0]
+    assert _values(beliefs) == []
+
+
+def test_the_user_may_correct_with_another_day_or_company(beliefs, pipeline):
+    _teach(pipeline, SAID, "actually it was €0.61 on May 2, 2022")
+
+    assert pipeline().check_egress(SAID).decision == GroundingDecision.ESCALATE
+    assert pipeline().check_egress(
+        "Tallink share price was €0.61 on May 2, 2022."
+    ).decision == GroundingDecision.ALLOW
+
+
+def test_of_two_corrections_at_the_same_time_one_stays(beliefs):
+    """Each retires the other's fact, unless only older ones are retired."""
+    store = BeliefStore()
+    first, second = Phase2BeliefAdapter(store), Phase2BeliefAdapter(store)
+    key, evidence = "share_price@tallink::2022-04-14", [{"source": "user_correction"}]
+
+    one = first.upsert(key, "€0.61", evidence, confidence=0.9)
+    two = second.upsert(key, "€0.595", evidence, confidence=0.9)
+    second.supersede_others(key, two.belief_id, reason="user_correction")
+    first.supersede_others(key, one.belief_id, reason="user_correction")
+
+    assert _values(beliefs) == ["€0.595"]
+
+
+@pytest.mark.parametrize("message", [
+    "You're wrong about that, it was €0.595",
+    "No, €0.595. Use Tallinn Stock Exchange next time.",
+    "Actually Tallink was €0.595",
+    "I think that the price was €0.595 for Tallink",
+    "actually it's €0.595, not €0.65",
+])
+def test_a_correction_may_be_worded_in_many_ways(beliefs, pipeline, message):
+    _teach(pipeline, SAID, message)
+
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+    assert pipeline().check_egress(SAID).decision == GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("other", [
+    "Tallink share price target was €0.90 on April 14, 2022.",
+    "Tallink highest share price was €0.70 on April 14, 2022.",
+    "Tallink share price fell by €0.03 on April 14, 2022.",
+    "Tallink share price was about €0.60 on April 14, 2022.",
+])
+def test_a_target_a_change_or_an_estimate_is_not_the_price(beliefs, pipeline, other):
+    _teach(pipeline, SAID, CORRECTION)
+
+    assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE

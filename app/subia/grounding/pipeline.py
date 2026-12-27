@@ -85,7 +85,7 @@ class GroundingPipeline:
             return GroundingResult(text=draft, skipped=True,
                                     explanation="grounding disabled")
         try:
-            claims = extract_claims(draft)
+            claims = extract_claims(draft, user_message)
             # Enrich each claim with topic_hint inferred from BOTH the
             # user's question and the draft. Bots routinely paraphrase
             # ("share price" → "target price"), so the user's question
@@ -94,15 +94,10 @@ class GroundingPipeline:
             # gates lookup in the belief store.
             if user_message and claims:
                 from .claims import _topic_hint_for
-                combined_topic = (
-                    _topic_hint_for(user_message)
-                    or _topic_hint_for(draft)
-                    or ""
-                )
-                if combined_topic:
-                    for c in claims:
-                        if not c.topic_hint:
-                            c.topic_hint = combined_topic
+                topic_text = user_message if _topic_hint_for(user_message) else draft
+                for c in claims:
+                    if not c.topic_hint:
+                        c.topic_hint = _topic_hint_for(topic_text)
                 # Same for date — if draft omits it but user mentioned
                 # a date, propagate.
                 from .claims import _DATE_PHRASE

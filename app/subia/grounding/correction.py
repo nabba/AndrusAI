@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter
+from .claims import Figure
+from .notation import ABOUT, amount_at, days_in, split_days
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -96,6 +98,94 @@ def _resolve_source_to_url(name: str) -> Optional[str]:
     return None
 
 
+# ── What is corrected ────────────────────────────────────────────────
+
+# Between "no" or "actually" and the value a correction only says that this is
+# the value. "I have no more than €500" and "it's not €0.65" say other things.
+_LINKING_WORDS = frozenset(
+    "actually in fact no nope wrong really sorry i see think know believe it"
+    " that this the a s is was were be on of for at as about around only exactly"
+    " just price value amount figure number cost correct actual right real share"
+    " stock closing net gross operating average annual quarterly total".split()
+)
+_WHOSE_VALUE = re.compile(r"\s+(?:for|of|at|is|was)\s+([^\W\d_][\w&-]*)")
+
+
+def _states_the_value(message: str, match: re.Match, prior_response: str) -> bool:
+    from .claims import is_exact_value
+    if not is_exact_value(message, match.span(1)):
+        return False
+    between = _plain_words(message[match.start():match.start(1)])
+    known = _LINKING_WORDS | _name_words(prior_response)
+    return all(
+        word[0].isupper() or word in known
+        for word in re.findall(r"[^\W\d_]+", between)
+    )
+
+
+def _plain_words(text: str) -> str:
+    """The text without its days, amounts and topic words."""
+    from .claims import _TOPIC_HINTS
+    _, text = split_days(text)
+    for topic_words, _ in _TOPIC_HINTS:
+        text = topic_words.sub(" ", text)
+    return text
+
+
+def _name_words(text: str) -> set[str]:
+    from .claims import subjects_in
+    return {word for name in subjects_in(text) for word in name.split("_")}
+
+
+def _names_another(message: str, value: re.Match, prior_response: str) -> bool:
+    """Whether the message names someone whose figure the answer did not give,
+    in a place where `subjects_in` does not look: "no, Nordea was €9.10"."""
+    from .claims import _COMPANY_WORDS, _NOT_A_NAME
+    known = (_LINKING_WORDS | _COMPANY_WORDS | _name_words(message)
+             | _name_words(prior_response)
+             | {word for name in _SOURCE_URL_MAP for word in name.split()})
+
+    def unknown(word: str) -> bool:
+        return not (word.lower() in known or _NOT_A_NAME.fullmatch(word))
+
+    whose = _WHOSE_VALUE.match(message, value.end(1))
+    if whose and unknown(whose[1]):
+        return True
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", _plain_words(message)):
+        words = re.findall(r"[^\W\d_][\w&-]*|:", sentence)
+        for place, word in enumerate(words):
+            # Any word may open a sentence with a capital.
+            following = words[place + 1] if place + 1 < len(words) else ""
+            is_name = place > 0 or following in ("is", "was", "had", ":") \
+                or following.lower() in _COMPANY_WORDS
+            if word[0].isupper() and is_name and unknown(word):
+                return True
+    return False
+
+
+def _figure_corrected(
+    message: str, value: re.Match, prior_response: str,
+) -> Optional[Figure]:
+    """Which figure the user corrects: what they say, and for the rest what
+    the answer said. None unless it is clear."""
+    from .claims import figure_meant, figures_of, subjects_in, topics_in
+    if _names_another(message, value, prior_response):
+        return None
+    named = subjects_in(message, loose=True)
+    others = named - subjects_in(prior_response)
+    if others - subjects_in(message):
+        return None      # typed without a capital: a name, or any word
+    if (others or topics_in(message) - topics_in(prior_response)) and not days_in(message):
+        return None      # another figure: the answer's day is not its day
+    answers = figures_of(prior_response)
+    texts = [message, prior_response]
+    if len(answers) == 1:
+        from .claims import _sentence_at
+        texts.insert(1, _sentence_at(prior_response, answers[0][0].start()))
+    figure = figure_meant(texts)
+    return None if figure and figure.day.startswith(ABOUT) else figure
+
+
 # ── Data ─────────────────────────────────────────────────────────────
 
 @dataclass
@@ -103,6 +193,9 @@ class DetectedCorrection:
     raw_value: str                       # what the regex captured
     normalized_value: str                # whitespace-stripped
     topic_hint: str = ""                 # e.g. "share_price"
+    measure: str = ""                    # e.g. "revenue"
+    subject: str = ""                    # e.g. "tallink"; "" if unclear
+    day: str = ""                        # e.g. "2022-04-14"
     attributed_date: str = ""
     matched_pattern: str = ""
     suggested_source_phrase: str = ""    # e.g. "Tallinn Stock Exchange"
@@ -136,37 +229,35 @@ class CorrectionCapture:
     ) -> Optional[DetectedCorrection]:
         if not user_message:
             return None
-        # Try each value pattern
-        for pat in _CORRECTION_PATTERNS:
-            m = pat.search(user_message)
-            if m:
-                raw = m.group(1).strip()
-                # Topic hint comes from the prior response (more reliable
-                # than the user's terse message).
-                topic = self._infer_topic(user_message, prior_response)
-                date = self._infer_date(prior_response)
-                src_phrase, src_url = self._extract_source_hint(user_message)
+        source, url = self._extract_source_hint(user_message)
+        topic = self._infer_topic(user_message, prior_response)
+        date = self._infer_date(user_message) or self._infer_date(prior_response)
+        for pattern in _CORRECTION_PATTERNS:
+            match = pattern.search(user_message)
+            if match and _states_the_value(user_message, match, prior_response):
+                figure = _figure_corrected(user_message, match, prior_response)
                 return DetectedCorrection(
-                    raw_value=raw,
-                    normalized_value=re.sub(r"\s+", "", raw),
-                    topic_hint=topic,
+                    raw_value=match.group(1).strip(),
+                    normalized_value=amount_at(user_message, match.span(1)),
+                    topic_hint=figure.topic if figure else topic,
+                    measure=figure.measure if figure else "",
+                    subject=figure.subject if figure else "",
+                    day=figure.day if figure else "",
                     attributed_date=date,
-                    matched_pattern=pat.pattern[:60],
-                    suggested_source_phrase=src_phrase,
-                    suggested_source_url=src_url,
+                    matched_pattern=pattern.pattern[:60],
+                    suggested_source_phrase=source,
+                    suggested_source_url=url,
                 )
         # Source-only hint without value (e.g. "use Tallinn Stock Exchange")
-        src_phrase, src_url = self._extract_source_hint(user_message)
-        if src_url:
-            topic = self._infer_topic(user_message, prior_response)
+        if url:
             return DetectedCorrection(
                 raw_value="",
                 normalized_value="",
                 topic_hint=topic,
-                attributed_date=self._infer_date(prior_response),
+                attributed_date=date,
                 matched_pattern="source_hint_only",
-                suggested_source_phrase=src_phrase,
-                suggested_source_url=src_url,
+                suggested_source_phrase=source,
+                suggested_source_url=url,
             )
         return None
 
@@ -177,11 +268,9 @@ class CorrectionCapture:
         return _topic_hint_for(text)
 
     @staticmethod
-    def _infer_date(prior_response: str) -> str:
+    def _infer_date(text: str) -> str:
         from .claims import _DATE_PHRASE
-        if not prior_response:
-            return ""
-        m = _DATE_PHRASE.search(prior_response)
+        m = _DATE_PHRASE.search(text or "")
         return m.group(0) if m else ""
 
     @staticmethod
@@ -223,8 +312,13 @@ class CorrectionCapture:
             except Exception as exc:
                 logger.warning("correction.persist: source register failed: %s", exc)
 
-        # Belief upsert if a value was captured
-        if correction.normalized_value:
+        # Belief upsert if a value was captured and it is clear what it is the
+        # value of. Stored otherwise, it would never be found, or be held
+        # against another figure.
+        refused = "the belief store refused it"
+        if correction.normalized_value and not correction.subject:
+            refused = "it is not clear which figure, whose or of which day"
+        elif correction.normalized_value:
             from .evidence import topic_key_for
             from .claims import FactualClaim, ClaimKind
             fake_claim = FactualClaim(
@@ -234,6 +328,9 @@ class CorrectionCapture:
                 normalized_value=correction.normalized_value,
                 attributed_date=correction.attributed_date,
                 topic_hint=correction.topic_hint,
+                measure=correction.measure,
+                subject=correction.subject,
+                day=correction.day,
             )
             key = topic_key_for(fake_claim)
             try:
@@ -255,6 +352,8 @@ class CorrectionCapture:
             except Exception as exc:
                 logger.warning("correction.persist: belief upsert failed: %s", exc)
 
+        saved = report["belief_upserted"] or not correction.normalized_value
+
         # Narrative audit — immutable record of the correction event.
         # Wrap defensively; audit-log I/O failures (e.g. read-only fs in
         # tests) must never break correction capture.
@@ -265,10 +364,11 @@ class CorrectionCapture:
                         f"User correction captured: topic={correction.topic_hint or '(unknown)'}"
                         f" value={correction.normalized_value or '(no value)'}"
                         f" source={correction.suggested_source_url or '(none)'}"
+                        + ("" if saved else f" NOT SAVED: {refused}")
                     ),
                     loop_count=loop_count,
                     sources=["correction_capture"],
-                    severity="info",
+                    severity="info" if saved else "warn",
                 )
                 report["audit_appended"] = True
             except Exception as exc:

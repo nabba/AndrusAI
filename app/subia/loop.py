@@ -82,6 +82,9 @@ class CILResult:
     context_for_agent: dict = field(default_factory=dict)
     within_budget: bool = True
     budget_ms: float = 0.0
+    # What this task brought into the scene. The caller hands it to post_task,
+    # because other tasks may run between the two halves.
+    episode_items: list = field(default_factory=list)
 
     def add(self, outcome: StepOutcome) -> None:
         self.steps.append(outcome)
@@ -131,6 +134,14 @@ def classify_operation(operation_type: str) -> str:
 
 
 # ── Loop implementation ────────────────────────────────────────────
+
+# Reminders of earlier episodes. The threshold is a cosine of the local
+# embedding model: among 21,000 pairs of texts stored by this system the
+# unrelated ones centre on 0.55, and from 0.75 on nearly all belong together.
+_MAX_REMINDERS = 2
+_REMINDER_THRESHOLD = 0.75
+_REMINDER_CHARS = 200
+
 
 class SubIALoop:
     """Orchestrator for the 11-step Consciousness Integration Loop.
@@ -196,6 +207,9 @@ class SubIALoop:
         self._scorecard_fn = scorecard_fn
         self._now = now
         self._current_domain = ""   # set in pre_task; read by cascade step
+        # What the current episode brought into the scene; see Step 10.
+        self._episode_items: list = []
+        self._reminder_ids: set[str] = set()
 
         # Attach gate to predictive_layer so PP-1 routing fires.
         if self._predictive_layer is not None and self._gate is not None:
@@ -239,7 +253,13 @@ class SubIALoop:
             self._current_domain = f"{agent_role}:{operation_type}"
 
         # Step 1: PERCEIVE (deterministic)
-        self._run(result, "1_perceive", lambda: self._step_perceive(input_items))
+        if loop_type == "full":
+            self._episode_items = result.episode_items
+        self._run(result, "1_perceive", lambda: self._step_perceive(
+            input_items,
+            # Amendment C.4: a full pass is reminded of similar episodes.
+            remind_of=task_description if loop_type == "full" else "",
+        ))
 
         # Step 2: FEEL (deterministic — arithmetic on homeostasis)
         self._run(result, "2_feel", self._step_feel)
@@ -321,12 +341,17 @@ class SubIALoop:
         actual_content: str = "",
         actual_embedding: list[float] | None = None,
         prediction_id: str | None = None,
+        episode_items: list | None = None,
     ) -> CILResult:
         """Run the post-task half of the CIL.
 
         `prediction_id` names the prediction made for this task: "" when
         none was made, None when the caller does not track predictions.
+        `episode_items` are those of this task's pre-task result; without
+        them, what entered the scene since the last full pass counts.
         """
+        if episode_items is not None:
+            self._episode_items = list(episode_items)
         loop_type = classify_operation(operation_type)
         budget_ms = float(
             SUBIA_CONFIG["FULL_LOOP_LATENCY_BUDGET_MS"]
@@ -371,6 +396,7 @@ class SubIALoop:
                       task_result,
                       agent_role=agent_role,
                       operation_type=operation_type,
+                      task_description=task_description,
                   ))
 
         # Step 11: REFLECT (periodic narrative audit — placeholder)
@@ -404,7 +430,9 @@ class SubIALoop:
 
     # ── Step implementations ──────────────────────────────────────
 
-    def _step_perceive(self, input_items: Iterable[SceneItem]) -> dict:
+    def _step_perceive(
+        self, input_items: Iterable[SceneItem], remind_of: str = "",
+    ) -> dict:
         """Step 1: ingest candidates into the kernel's transient buffer.
 
         Phase 14 addition: refresh the SpeciousPresent + homeostatic
@@ -448,7 +476,47 @@ class SubIALoop:
         except Exception:
             logger.debug("phase12 boundary classify failed", exc_info=True)
 
-        return {"candidates": count, "boundary_tagged": boundary_tagged}
+        details = {"candidates": count, "boundary_tagged": boundary_tagged}
+        if remind_of:
+            reminders = self._reminders(remind_of)
+            self._candidates.extend(reminders)
+            details["reminders"] = len(reminders)
+        return details
+
+    def _reminders(self, task_description: str) -> list:
+        """Significant episodes similar to this task, as gate candidates.
+
+        Reminders belong to one task: those of the task before leave the
+        scene here. Without a gate or a curated tier there are none.
+        """
+        if self._gate is None or self._mem0_curated is None:
+            return []
+        from app.subia.boundary.classifier import classify_source
+        from app.subia.memory.spontaneous import check_spontaneous_memories
+        from app.subia.scene.buffer import WorkspaceItem
+
+        if self._reminder_ids:
+            self._gate.withdraw(self._reminder_ids)
+            self._reminder_ids = set()
+        reminders = []
+        for memory in check_spontaneous_memories(
+            [task_description], self._mem0_curated,
+            limit=_MAX_REMINDERS, threshold=_REMINDER_THRESHOLD,
+        ):
+            item = WorkspaceItem(
+                item_id=memory.id,
+                content=memory.summary,
+                salience_score=memory.salience,
+                source_agent="subia",
+                source_channel=memory.source,
+                metadata={"content_ref": memory.content_ref},
+            )
+            # The boundary classifier only reads SceneItems.
+            item.processing_mode = classify_source(
+                memory.source, memory.content_ref)
+            reminders.append(item)
+        self._reminder_ids = {item.item_id for item in reminders}
+        return reminders
 
     def _step_feel(self) -> dict:
         """Step 2: deterministic homeostatic update from candidates.
@@ -460,7 +528,11 @@ class SubIALoop:
         from app.subia.homeostasis.engine import update_homeostasis
         return update_homeostasis(
             self.kernel,
-            new_items=getattr(self, "_candidates", []),
+            # A reminder is not news: it was felt when it happened.
+            new_items=[
+                item for item in getattr(self, "_candidates", [])
+                if getattr(item, "item_id", "") not in self._reminder_ids
+            ],
         )
 
     def _step_attend(self) -> dict:
@@ -487,6 +559,10 @@ class SubIALoop:
                 result = self._gate.evaluate(candidate)
                 if getattr(result, "admitted", False):
                     admitted += 1
+                    # A reminder must not make the episode it appears in
+                    # important, or memories would keep promoting themselves.
+                    if getattr(candidate, "item_id", "") not in self._reminder_ids:
+                        self._episode_items.append(candidate)
                 else:
                     rejected += 1
             except Exception:
@@ -867,6 +943,11 @@ class SubIALoop:
             logger.debug("accuracy_tracker record_outcome failed",
                          exc_info=True)
 
+        self._episode_items.extend(
+            item for item in getattr(self._gate, "active_items", None) or []
+            if (getattr(item, "metadata", None) or {}).get("pp1_error_id")
+            == getattr(error, "error_id", "")
+        )
         return {
             "error_magnitude": getattr(error, "error_magnitude", 0.0),
             "surprise_level": getattr(error, "surprise_level", "EXPECTED"),
@@ -981,6 +1062,7 @@ class SubIALoop:
         *,
         agent_role: str = "",
         operation_type: str = "",
+        task_description: str = "",
     ) -> dict:
         """Step 10: dual-tier consolidation (Amendment C.2).
 
@@ -996,6 +1078,8 @@ class SubIALoop:
         """
         from app.subia.memory.consolidator import consolidate
 
+        task_result.setdefault("task", task_description)
+        episode_items, self._episode_items = self._episode_items, []
         outcome = consolidate(
             self.kernel,
             task_result,
@@ -1004,6 +1088,7 @@ class SubIALoop:
             mem0_curated=self._mem0_curated,
             mem0_full=self._mem0_full,
             neo4j_client=self._neo4j_client,
+            scene_items=episode_items,
         )
 
         # Keep the kernel's pending-episodes buffer in sync so
@@ -1041,6 +1126,8 @@ class SubIALoop:
           2. Regenerate the strange-loop consciousness-state.md page
              so the self-model tracks current state. Surface it as
              a SceneItem for the next cycle's scene.
+          3. Take a second look at episodes that did not seem significant
+             (Amendment C.6) and promote those from failing domains.
 
         Runs even without an attached scorecard / wiki / tracker —
         each step degrades gracefully to a partial-report.
@@ -1088,6 +1175,21 @@ class SubIALoop:
         except Exception:
             logger.debug("consciousness_state refresh failed",
                          exc_info=True)
+
+        # Amendment C.6: second look at episodes that were not curated.
+        if self._mem0_full is not None and self._mem0_curated is not None:
+            try:
+                from app.subia.memory.dual_tier import DualTierMemoryAccess
+                from app.subia.memory.retrospective import retrospective_review
+                review = retrospective_review(
+                    memory_access=DualTierMemoryAccess(
+                        self._mem0_curated, self._mem0_full),
+                    accuracy_tracker=self._accuracy_tracker,
+                )
+                result["episodes_reviewed"] = review.candidates_reviewed
+                result["episodes_promoted"] = review.promoted
+            except Exception:
+                logger.warning("retrospective review failed", exc_info=True)
 
         # Phase 10: DGM felt-constraint (SIA #7). Translate Tier-3
         # integrity + probe FAIL count into a bounded safety delta.
@@ -1139,7 +1241,8 @@ class SubIALoop:
         scene_summary = [
             {"summary": str(
                 getattr(i, "content", "") or getattr(i, "summary", "")
-            )[:60],
+            )[:_REMINDER_CHARS if getattr(i, "item_id", "")
+               in self._reminder_ids else 60],
              "salience": round(
                 float(getattr(i, "salience_score", 0.0)
                       or getattr(i, "salience", 0.0)), 2,

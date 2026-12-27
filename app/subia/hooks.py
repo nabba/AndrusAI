@@ -251,6 +251,7 @@ class SubIALifecycleHooks:
                         predicted.details.get("prediction_id", "")
                         if predicted is not None else ""
                     ),
+                    episode_items=pre.episode_items if pre is not None else [],
                 )
             finally:
                 # Clean up pre_task cache to bound memory.
@@ -306,7 +307,7 @@ class SubIALifecycleHooks:
         if scene:
             lines.append(f"scene ({len(scene)} items):")
             for entry in scene[:5]:
-                summary = entry.get("summary", "")[:60]
+                summary = entry.get("summary", "")   # cut by the loop
                 salience = entry.get("salience", 0.0)
                 lines.append(f"  - [{salience:.2f}] {summary}")
 

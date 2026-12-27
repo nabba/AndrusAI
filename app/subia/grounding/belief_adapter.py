@@ -7,16 +7,19 @@ pipeline be unit-tested without ChromaDB / pgvector.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
 class GroundedBelief:
     """Lightweight projection of a Phase 2 Belief, exposed to grounding."""
     belief_id: str
-    topic_key: str                      # canonical key, e.g. "share_price:TAL1T:2022-04-14"
+    topic_key: str                      # canonical key, e.g. "share_price@tallink::2022-04-14"
     value: str                          # normalized value, e.g. "0.595 EUR"
     evidence_sources: list = field(default_factory=list)
     confidence: float = 0.5
@@ -33,15 +36,10 @@ class GroundedBelief:
 
 class BeliefAdapter(Protocol):
     def find(self, topic_key: str) -> Optional[GroundedBelief]: ...
-    def find_by_prefix(self, topic_prefix: str) -> Optional[GroundedBelief]:
-        """Best-effort lookup by topic prefix.
-
-        Useful when the draft response omits a date that the verified
-        belief was stored with: ``find_by_prefix("share_price")`` will
-        surface ``share_price::april_14_2022`` so the contradiction
-        detector can compare values across drift in date specificity.
-        """
+    def find_all_days(self, about: str) -> list[GroundedBelief]:
+        """The active beliefs about a figure, of any day, newest first."""
         ...
+
     def upsert(
         self,
         topic_key: str,
@@ -72,23 +70,12 @@ class InMemoryBeliefAdapter:
                 return b
         return None
 
-    def find_by_prefix(self, topic_prefix: str) -> Optional[GroundedBelief]:
-        if not topic_prefix:
-            return None
-        # Most-recent ACTIVE belief whose key starts with topic_prefix
-        candidates: list[GroundedBelief] = []
-        for key, bids in self._by_key.items():
-            if not (key == topic_prefix or key.startswith(f"{topic_prefix}::")):
-                continue
-            for bid in bids:
-                b = self._by_id.get(bid)
-                if b and b.status == "ACTIVE":
-                    candidates.append(b)
-        if not candidates:
-            return None
-        # Newest first
-        candidates.sort(key=lambda b: b.formed_at or "", reverse=True)
-        return candidates[0]
+    def find_all_days(self, about: str) -> list[GroundedBelief]:
+        return sorted(
+            (b for b in self._by_id.values() if b.status == "ACTIVE"
+             and b.topic_key.partition("::")[0] == about),
+            key=lambda b: b.formed_at or "", reverse=True,
+        )
 
     def upsert(
         self,
@@ -139,62 +126,50 @@ class InMemoryBeliefAdapter:
 class Phase2BeliefAdapter:
     """Delegates to `app.subia.belief.store.get_belief_store()`.
 
-    The Phase 2 store is content-addressable by free text; this
-    adapter wraps it with a topic-key naming scheme so the grounding
-    pipeline can do deterministic lookup/upsert.
+    Beliefs are stored and found by their exact topic key. A failed lookup
+    counts as "no belief", so the pipeline asks instead of asserting. A failed
+    save raises: the caller must not report it as saved.
     """
 
-    def __init__(self, store=None) -> None:
+    def __init__(self, store: Any = None) -> None:
         if store is None:
             try:
                 from app.subia.belief.store import get_belief_store
                 store = get_belief_store()
             except Exception:
-                store = None
+                logger.warning("grounding: no belief store", exc_info=True)
         self._store = store
 
-    def _project(self, b) -> Optional[GroundedBelief]:
-        if b is None:
-            return None
+    @staticmethod
+    def _project(b: Any) -> GroundedBelief:
+        topic_key, _, value = b.content.partition(" = ")
         return GroundedBelief(
-            belief_id=getattr(b, "belief_id", ""),
-            topic_key=getattr(b, "domain", "") or "",
-            value=(getattr(b, "content", "") or "")[:200],
-            evidence_sources=list(getattr(b, "evidence_sources", []) or []),
-            confidence=float(getattr(b, "confidence", 0.5) or 0.5),
-            status=getattr(b, "belief_status", "ACTIVE"),
-            formed_at=str(getattr(b, "formed_at", "") or ""),
+            belief_id=b.belief_id,
+            topic_key=topic_key,
+            value=value,
+            evidence_sources=list(b.evidence_sources),
+            confidence=b.confidence,
+            status=b.belief_status,
+            formed_at=str(b.formed_at),
         )
 
-    def find(self, topic_key: str) -> Optional[GroundedBelief]:
-        if self._store is None:
-            return None
+    def _all(self, topic_key: str, *, any_date: bool) -> list[GroundedBelief]:
+        if self._store is None or not topic_key:
+            return []
         try:
-            results = self._store.query_relevant(
-                query=topic_key, domain=topic_key, n=1, min_confidence=0.0,
-            ) or []
-            return self._project(results[0]) if results else None
+            found = self._store.find_facts(topic_key, any_date=any_date)
         except Exception:
-            return None
+            logger.warning("grounding: belief lookup failed", exc_info=True)
+            return []
+        return [self._project(belief) for belief in found]
 
-    def find_by_prefix(self, topic_prefix: str) -> Optional[GroundedBelief]:
-        if self._store is None or not topic_prefix:
-            return None
-        try:
-            # Phase 2 store domain field carries the topic_key; query
-            # by domain prefix (best-effort — Phase 2 query_relevant does
-            # substring matching on free text)
-            results = self._store.query_relevant(
-                query=topic_prefix, domain=None, n=10, min_confidence=0.0,
-            ) or []
-            for r in results:
-                dom = getattr(r, "domain", "") or ""
-                if dom == topic_prefix or dom.startswith(f"{topic_prefix}::"):
-                    if getattr(r, "belief_status", "") == "ACTIVE":
-                        return self._project(r)
-            return None
-        except Exception:
-            return None
+    def find(self, topic_key: str) -> Optional[GroundedBelief]:
+        """The newest active belief under exactly this key."""
+        return next(iter(self._all(topic_key, any_date=False)), None)
+
+    def find_all_days(self, about: str) -> list[GroundedBelief]:
+        """The active beliefs about a figure, of any day, newest first."""
+        return self._all(about, any_date=True)
 
     def upsert(
         self,
@@ -204,25 +179,15 @@ class Phase2BeliefAdapter:
         *,
         confidence: float = 0.7,
     ) -> GroundedBelief:
+        """Save a belief. Raises when it was not stored."""
         if self._store is None:
-            # Fallback to in-memory if Phase 2 store unavailable
-            tmp = InMemoryBeliefAdapter()
-            return tmp.upsert(topic_key, value, evidence_sources,
-                              confidence=confidence)
-        try:
-            b = self._store.add_belief(
-                content=f"{topic_key} = {value}",
-                domain=topic_key,
-                confidence=confidence,
-                evidence_sources=evidence_sources,
-            )
-            return self._project(b)
-        except Exception:
-            tmp = InMemoryBeliefAdapter()
-            return tmp.upsert(topic_key, value, evidence_sources,
-                              confidence=confidence)
+            raise RuntimeError("no belief store")
+        return self._project(self._store.save_fact(
+            topic_key, value, evidence_sources, confidence,
+        ))
 
     def retract(self, belief_id: str, reason: str) -> bool:
+        """Withdraw a belief."""
         if self._store is None:
             return False
         try:
@@ -231,18 +196,7 @@ class Phase2BeliefAdapter:
             return False
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
+        """Mark older beliefs under this key as replaced by the surviving one."""
         if self._store is None:
             return 0
-        try:
-            results = self._store.query_relevant(
-                query=topic_key, domain=topic_key, n=20, min_confidence=0.0,
-            ) or []
-            n = 0
-            for b in results:
-                bid = getattr(b, "belief_id", "")
-                if bid and bid != surviving_id and getattr(b, "belief_status", "") == "ACTIVE":
-                    if self._store.suspend_belief(bid, reason):
-                        n += 1
-            return n
-        except Exception:
-            return 0
+        return self._store.supersede_facts(topic_key, surviving_id)

@@ -8,8 +8,12 @@ chitchat and paraphrase aren't downgraded to ESCALATE.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from enum import Enum
+from typing import Any, Optional
+
+from .notation import VAGUE, amount_at, days_in, today
 
 
 class ClaimKind(str, Enum):
@@ -28,6 +32,9 @@ class FactualClaim:
     attributed_source: str = ""  # e.g. "Nasdaq Baltic" if mentioned
     attributed_date: str = ""    # e.g. "April 14, 2022" if mentioned
     topic_hint: str = ""         # heuristic — e.g. "share_price"
+    measure: str = ""            # which figure of that topic, e.g. "revenue"
+    subject: str = ""            # whose figure, e.g. "tallink"; "" if unclear
+    day: str = ""                # of which day, e.g. "2022-04-14"
 
     def is_high_stakes(self) -> bool:
         """High-stakes = numeric + (date OR source) → must be backed."""
@@ -95,10 +102,189 @@ _TOPIC_HINTS = (
 
 
 def _topic_hint_for(text: str) -> str:
-    for pat, topic in _TOPIC_HINTS:
-        if pat.search(text):
-            return topic
+    return next((topic for pat, topic in _TOPIC_HINTS if pat.search(text)), "")
+
+
+# ── Which figure, whose, and of which day ────────────────────────────
+
+@dataclass(frozen=True)
+class Figure:
+    """What an amount is the value of."""
+    topic: str        # "company_financials"
+    measure: str      # which figure of that topic: "net_profit"; "" for a price
+    subject: str      # whose: "tallinna_sadam"
+    day: str          # "2022-04-14"; see notation.split_days
+
+
+_QUALIFIER = (r"(?:net|gross|operating|adjusted|pre-tax|average|highest|lowest"
+              r"|record|opening|target|estimated|expected|forecast|consensus"
+              r"|quarterly|annual|yearly|monthly)")
+_QUALIFIERS_BEFORE = re.compile(rf"(?:\b{_QUALIFIER}\s+)+$", re.IGNORECASE)
+# "Share price target" and "profit before tax" are other figures than "share
+# price" and "profit".
+_QUALIFIER_AFTER = re.compile(
+    r"\s+((?:target|forecast|estimate|guidance|outlook|expectation|change|increase"
+    r"|decrease|rise|fall|gain|drop|growth|loss|range|average|high|low|record"
+    r"|margin)s?|per\s+share|(?:before|after)\s+(?:tax|interest))\b", re.IGNORECASE)
+_WORD = re.compile(r"[^\W_][\w&-]*")
+_NAME_FOLLOWS = re.compile(r"\s+(?:of|for)\s+(?:the\s+)?", re.IGNORECASE)
+_NOT_A_NAME = re.compile(
+    rf"""(?:{_QUALIFIER}
+        |the|a|an|its|their|our|your|his|her|this|that|these|those|it|i|we|you
+        |what|which|how|much|when|was|were|is|are|be|and|or|but|no|not|of|for|in|on|at|as|to|by
+        |if|think|see|know|believe|actually|about|tell|me|find|get|show|give|check
+        |had|made|posted|reported|recorded|announced|consolidated|total
+        |current|currently|historical|historically|latest|last|closing|real|actual|correct|right|old|new
+        |yesterday|today|day|week|month|quarter|half|year|period
+        |however|meanwhile|also|then|so|yes|hi|hello|ok|sorry|correction
+        |january|february|march|april|may|june|july|august|september|october|november|december
+        |[qh]?\d+
+    )""",
+    re.VERBOSE | re.IGNORECASE,
+)
+# Words a company may be called with or without. Alone they name nobody.
+_COMPANY_WORDS = frozenset(
+    "grupp group as asa ab oy oyj abp plc inc corp corporation ltd limited llc"
+    " se sa nv ag gmbh spa holding holdings co company firm stock share".split()
+)
+
+
+def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
+    """Topic and measure of every topic word, and the text around it."""
+    text = re.sub(r"\([^()]*\)", " ", text or "")
+    for pattern, topic in _TOPIC_HINTS:
+        for match in pattern.finditer(text):
+            before = text[:match.start()]
+            kind = _QUALIFIERS_BEFORE.search(before)
+            detail = _QUALIFIER_AFTER.match(text, match.end())
+            measure = " ".join((
+                kind[0] if kind else "",
+                "" if topic == "share_price" else match[0],
+                detail[1] if detail else ""))
+            yield (topic, "_".join(measure.lower().split()),
+                   before, text[(detail or match).end():])
+
+
+def topics_in(text: str) -> set[tuple[str, str]]:
+    """The figures a text speaks of, as (topic, measure)."""
+    return {(topic, measure) for topic, measure, _, _ in _mentions(text)}
+
+
+def subjects_in(text: str, *, loose: bool = False) -> set[str]:
+    """Whose figures a text speaks of: the names next to the topic words.
+
+    "The Tallink Grupp AS share price" and "share price of Tallink" both name
+    "tallink". Names start with a capital; `loose` also takes a word without
+    one, for messages people type. That can be any word, so what it finds may
+    be looked up, but must not be stored.
+    """
+    return {_name(before, after, loose)
+            for _, _, before, after in _mentions(text)} - {""}
+
+
+def _name(before: str, after: str, loose: bool) -> str:
+    follows = _NAME_FOLLOWS.match(after)
+    if follows:
+        # Up to the end of the clause, in reading order.
+        clause = re.split(r"[.,;:!?\n]", after[follows.end():])[0]
+        name = _leading_name(_words(clause), loose)
+        if name:
+            return name
+    clause = re.split(r"[.,;:!?\n]", before)[-1]
+    words = _words(clause)[::-1]
+    while words and _NOT_A_NAME.fullmatch(words[0]):
+        words.pop(0)
+    return _leading_name(words, loose, backwards=True)
+
+
+def _words(clause: str) -> list[str]:
+    return _WORD.findall(re.sub(r"['’]s\b", "", clause))
+
+
+def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str:
+    name: list[str] = []
+    for word in words:
+        if not word[0].isupper() or _NOT_A_NAME.fullmatch(word):
+            break
+        name.append(word)
+    if not name and loose and words and not _NOT_A_NAME.fullmatch(words[0]):
+        name = words[:1]
+    if backwards:
+        name.reverse()
+    return "_".join(
+        word.lower() for word in name if word.lower() not in _COMPANY_WORDS)
+
+
+def _first_said(found: Iterable[set]) -> Any:
+    """What the first text that says something says. "" when none does, None
+    when that text says several things."""
+    for said in found:
+        if said:
+            return next(iter(said)) if len(said) == 1 else None
     return ""
+
+
+def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
+    """Which figure is meant, from the first of the texts that says so, and
+    last from the question. None unless it is clear."""
+    about = _first_said(topics_in(text) for text in [*texts, question])
+    subject = _first_said([
+        *(subjects_in(text) for text in texts), subjects_in(question, loose=True)])
+    day = _first_said(days_in(text) for text in [*texts, question])
+    if not about or not subject or day in (None, VAGUE):
+        return None
+    # Said without a day, it is about the day it is said.
+    return Figure(*about, subject, day or today().isoformat())
+
+
+# "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70".
+_INEXACT_BEFORE = re.compile(
+    r"(?:\b(?:by|up|down|than|from|between|least|most|about|around|roughly"
+    r"|approximately|nearly|almost|over|under|above|below|rose|fell|gained"
+    r"|lost|added|dropped|shed)\s+|~\s*)$", re.IGNORECASE)
+_INEXACT_AFTER = re.compile(
+    r"\s*(?:(?:thousand|million|billion|trillion|mln|mio|mn|bn|[kmb])\b\s*)?"
+    r"(?:(?:more|less|cheaper|higher|lower|extra|too|off|above|below|over|under"
+    r"|or\s+so)\b|per\s+(?!share)|(?:to|-|–)\s*[€$£¥\d])", re.IGNORECASE)
+
+
+def is_exact_value(text: str, span: tuple[int, int]) -> bool:
+    """Whether the amount is given as the figure's value, and not as a
+    change, a comparison or an estimate."""
+    return not (_INEXACT_BEFORE.search(text[:span[0]])
+                or _INEXACT_AFTER.match(text, span[1]))
+
+
+def _sentence_at(text: str, position: int) -> str:
+    start = 0
+    for end in _SENTENCE_END.finditer(text):
+        if end.start() >= position:
+            return text[start:end.start()]
+        start = end.end()
+    return text[start:]
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[^\W_a-z])|\n+")
+
+
+def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[Figure]]]:
+    """Every amount in a text, and the figure it is the value of.
+
+    With one amount, the whole text and the question may say what it is. With
+    several, each sentence has to say it for its own amount: otherwise one
+    company's figure would be taken for another's.
+    """
+    amounts = list(_CURRENCY_NUM.finditer(text))
+    sentences = [_sentence_at(text, amount.start()) for amount in amounts]
+    figures = []
+    for amount, sentence in zip(amounts, sentences):
+        clear = is_exact_value(text, amount.span()) and (len(amounts) == 1 or (
+            len(_CURRENCY_NUM.findall(sentence)) == 1
+            and topics_in(sentence) and subjects_in(sentence)
+            and (days_in(sentence) or not days_in(text))))
+        figures.append((
+            amount, figure_meant([sentence, text], question) if clear else None))
+    return figures
 
 
 def _nearby_window(text: str, span: tuple, radius: int = 80) -> str:
@@ -106,20 +292,23 @@ def _nearby_window(text: str, span: tuple, radius: int = 80) -> str:
     return text[max(0, s - radius): min(len(text), e + radius)]
 
 
-def extract_claims(draft: str) -> list:
+def extract_claims(draft: str, question: str = "") -> list:
     """Return a list of FactualClaim found in the draft response.
 
     A draft with NO matches is presumed safe (chitchat, plan, etc.).
     A draft with low-stakes matches (e.g. a numeric value with no date
     or source) is also passed through — only HIGH-STAKES claims gate
     egress. Callers filter via FactualClaim.is_high_stakes().
+
+    The `question` helps to tell what a figure is about when the draft
+    does not say it.
     """
     if not draft:
         return []
     out: list[FactualClaim] = []
 
     # Currency / numeric matches anchor the claim
-    for m in _CURRENCY_NUM.finditer(draft):
+    for m, figure in figures_of(draft, question):
         window = _nearby_window(draft, m.span(), radius=120)
         date_match = _DATE_PHRASE.search(window)
         src_match = _SOURCE_PHRASE.search(window)
@@ -129,15 +318,17 @@ def extract_claims(draft: str) -> list:
                 (g for g in src_match.groups() if g), ""
             ).strip()
         attributed_date = date_match.group(0) if date_match else ""
-        topic = _topic_hint_for(window)
         out.append(FactualClaim(
             text=m.group(0),
             kind=ClaimKind.NUMERIC_PRICE,
             span=m.span(),
-            normalized_value=re.sub(r"\s+", "", m.group(0)),
+            normalized_value=amount_at(draft, m.span()),
             attributed_source=attributed_source,
             attributed_date=attributed_date,
-            topic_hint=topic,
+            topic_hint=figure.topic if figure else _topic_hint_for(window),
+            measure=figure.measure if figure else "",
+            subject=figure.subject if figure else "",
+            day=figure.day if figure else "",
         ))
 
     return out

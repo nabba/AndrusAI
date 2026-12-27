@@ -87,9 +87,12 @@ def _render_block(check: EvidenceCheck) -> str:
         for s in (cb.evidence_sources or [])
         if s
     )[:200]
+    # Say which date the value is for: the draft may be about another one.
+    date = cb.topic_key.partition("::")[2].replace("_", " ")
     return (
         f"I started to say {v.claim.normalized_value}, but I have a verified "
         f"belief that the value is {cb.value}"
+        + (f" for {date}" if date else "")
         + (f" (source: {src})" if src else "")
         + ". I'll trust the verified belief over the draft and not send the "
         "inconsistent figure."

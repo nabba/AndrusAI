@@ -892,14 +892,18 @@ Amendment C.2 dual-tier memory write:
 - **Selectively** (when relation significance > threshold): Neo4j
   relation writes (e.g. `OWNED_BY`, `CAUSED_STATE_CHANGE`).
 
-Significance formula:
-```
-sig = w_salience    × avg_focal_salience
-    + w_pred_error  × |last_prediction_error|
-    + w_homeo       × mean_|deviations|
-    + w_commitment  × min(1.0, n_active * 0.2)
-```
-Default weights: 0.30, 0.30, 0.20, 0.20.
+Significance is the weighted mean of the signals this episode has:
+
+| Weight | Signal |
+|---|---|
+| 0.30 | average salience of the items the episode brought into the scene |
+| 0.30 | size of the last prediction error |
+| 0.20 | mean size of the homeostatic deviations |
+| 0.20 | `min(1.0, n_active_commitments * 0.2)` |
+
+A signal that is missing is left out, not counted as zero. The last two
+describe the time and not the episode, so an episode without either of the
+first two keeps only their small share and stays below the threshold.
 
 #### Step 11 — Reflect (periodic narrative audit)
 
@@ -1288,9 +1292,10 @@ retrospective promotion and spontaneous surfacing.
 - `dual_tier.py` — duck-typed differentiated recall (curated default,
   `recall_deep` merged, `recall_around` temporal).
 - `spontaneous.py` — curated-only associative surfacing
-  (spontaneous-memory pattern).
+  (spontaneous-memory pattern). Step 1 of a full loop enters at most two
+  similar episodes in the scene; they leave it when the next task starts.
 - `retrospective.py` — wiki-presence + sustained-error driven
-  retrospective promotion of full → curated.
+  retrospective promotion of full → curated. Runs in Step 11.
 
 **CIL integration.** Step 10 (Consolidate via `consolidate(...)`).
 The boundary route info from `connections/six_proposals_bridges.py
@@ -1610,21 +1615,27 @@ the next turn).
 **Modules:**
 
 - `claims.py` — deterministic extractor for high-stakes facts
-  (numeric+date OR numeric+source).
+  (numeric+date OR numeric+source), and which figure each amount is:
+  topic, measure, company and day.
+- `notation.py` — reads days and amounts however they are written
+  ("14.04.2022", "€787 million").
 - `source_registry.py` — authoritative URL map by topic
   (e.g. `share_price/default → nasdaqbaltic.com`). Discovered from
   user corrections.
 - `belief_adapter.py` — interface + InMemory + Phase-2-store
-  wrappers, with `find_by_prefix` for date-agnostic lookup.
+  wrappers, with `find_all_days` for "4 years ago".
 - `evidence.py` — per-claim ALLOW / ESCALATE / BLOCK decision with
-  1% numeric tolerance.
+  1% numeric tolerance. A belief only confirms or contradicts a claim
+  about the same figure, company and day; anything unclear is ESCALATE.
 - `rewriter.py` — pure transformer. ALLOW unchanged; ESCALATE →
   honest "let me fetch from X" question; BLOCK → cite contradicting
   verified value.
 - `correction.py` — regex patterns for "actually it's X", "I see
   that price was X", "use Tallinn Stock Exchange". Synchronously
   upserts ACTIVE belief with confidence=0.9, supersedes contradicting
-  beliefs, registers source URLs, appends to narrative audit.
+  beliefs, registers source URLs, appends to narrative audit. When it
+  is unclear which figure is corrected, nothing is stored and the audit
+  says "NOT SAVED".
 - `pipeline.py` — public orchestrator with feature flag + adapter
   injection + topic enrichment from user_message.
 
@@ -2710,6 +2721,7 @@ app/subia/
 │
 ├── grounding/                       # factual grounding & corrections
 │   ├── claims.py                    # high-stakes claim extractor
+│   ├── notation.py                  # days and amounts, however written
 │   ├── source_registry.py           # authoritative URL map
 │   ├── belief_adapter.py            # interface + impls
 │   ├── evidence.py                  # ALLOW / ESCALATE / BLOCK

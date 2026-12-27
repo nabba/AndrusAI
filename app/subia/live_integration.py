@@ -127,6 +127,20 @@ def get_live_pds_bridge() -> Any:
     return state.pds_bridge if state else None
 
 
+def get_experience_match(task_description: str) -> float:
+    """How similar the task is to the most similar episode SubIA remembers
+    as significant, from 0 to 1. 0 when SubIA is off or remembers none.
+    """
+    curated = getattr(getattr(_last_state, "loop", None), "_mem0_curated", None)
+    try:
+        from app.subia.memory.spontaneous import closest_match
+        return closest_match(task_description, curated)
+    except Exception:
+        logger.warning("subia.live_integration: experience match failed",
+                       exc_info=True)
+        return 0.0
+
+
 def enable_subia_hooks(
     feature_flag: bool | None = None,
     *,
@@ -210,7 +224,7 @@ def enable_subia_hooks(
     # Scene bottleneck + PP-1 predictive layer. The layer's gate binding
     # is the Phase 2 surprise-routing closure — attaching it here means
     # Step 8 compare routes surprise back into the scene on live traffic.
-    gate = CompetitiveGate(capacity=5)
+    gate = CompetitiveGate(capacity=5, fade=True)
     predictive_layer = get_predictive_layer()
     try:
         predictive_layer.set_gate(gate)

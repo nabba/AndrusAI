@@ -6,12 +6,18 @@ over (claim, belief, source registry) so the policy is auditable.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from enum import Enum
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter, GroundedBelief
 from .claims import FactualClaim
+from .notation import ABOUT, days_in, same_amount
 from .source_registry import SourceRegistry
+
+
+# How far from "N years ago" a stored day may be.
+_NEAR_DAYS = 31
 
 
 class GroundingDecision(str, Enum):
@@ -33,61 +39,53 @@ class GroundingVerdict:
 def topic_key_for(claim: FactualClaim) -> str:
     """Build a canonical lookup key for the belief store.
 
-    Format: ``{topic_hint}::{normalized_date}`` (date may be empty).
-    Falls back to ``general_fact::<hash-of-text>`` if no topic hint.
-
-    Date normalisation strips leading prepositions ("on ", "as of "),
-    punctuation, and case so that "on April 14, 2022" and
-    "April 14, 2022" produce the same key.
+    Format: ``{topic}.{measure}@{subject}::{day}``, e.g.
+    ``share_price@tallink::2022-04-14``. Parts that are not known are left
+    out. Falls back to ``general_fact::<hash-of-text>`` if no topic hint.
+    However the day is written, the same day gives the same key.
     """
     if claim.topic_hint:
-        date = _normalize_date_for_key(claim.attributed_date)
-        return f"{claim.topic_hint}::{date}" if date else claim.topic_hint
+        day = claim.day or min(days_in(claim.attributed_date), default="")
+        about = _about(claim)
+        return f"{about}::{day}" if day else about
     import hashlib
     h = hashlib.sha256(claim.text.encode("utf-8")).hexdigest()[:12]
     return f"general_fact::{h}"
 
 
-def _normalize_date_for_key(s: str) -> str:
-    """Canonicalise a date phrase for use in a key.
+def _about(claim: FactualClaim) -> str:
+    """The key without its day: which figure, and whose."""
+    about = claim.topic_hint
+    if claim.measure:
+        about += f".{claim.measure}"
+    if claim.subject:
+        about += f"@{claim.subject}"
+    return about
 
-    "on April 14, 2022" → "april_14_2022"
-    "as of 2024-12-31"  → "2024-12-31"
-    "April 14, 2022"    → "april_14_2022"
-    "2024-12-31"        → "2024-12-31"
-    ""                  → ""
+
+def _belief_for(
+    claim: FactualClaim, belief_adapter: BeliefAdapter,
+) -> Optional[GroundedBelief]:
+    """Find the belief about the same figure of the same subject and day.
+
+    When it is not clear what a claim is about, no belief can confirm or
+    contradict it: one company's price would be held against another's.
     """
-    import re
-    if not s:
-        return ""
-    out = s.strip().lower()
-    # Strip leading prepositions
-    out = re.sub(r"^(?:on|as\s+of|in)\s+", "", out)
-    # ISO date: keep as-is
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", out):
-        return out
-    out = out.replace(",", "")
-    out = re.sub(r"\s+", "_", out)
-    return out
-
-
-def _values_match(claim_value: str, belief_value: str) -> bool:
-    """Lenient comparison — strip currency symbols + whitespace + casing."""
-    import re
-    def _norm(s: str) -> str:
-        return re.sub(r"[€$£¥\s,]", "", s).lower()
-    cv, bv = _norm(claim_value), _norm(belief_value)
-    if cv == bv:
-        return True
-    # Numeric tolerance: 1% (handles 0.595 vs 0.5950)
-    try:
-        ncv = float(re.sub(r"[^\d.]", "", cv))
-        nbv = float(re.sub(r"[^\d.]", "", bv))
-        if max(ncv, nbv) > 0:
-            return abs(ncv - nbv) / max(ncv, nbv) < 0.01
-    except (ValueError, ZeroDivisionError):
-        pass
-    return False
+    if not (claim.topic_hint and claim.subject):
+        return None
+    if not claim.day.startswith(ABOUT):
+        return belief_adapter.find(topic_key_for(claim))
+    # "4 years ago": the belief of the nearest day, if there is one near it.
+    meant = date.fromisoformat(claim.day.removeprefix(ABOUT))
+    near = []
+    for belief in belief_adapter.find_all_days(_about(claim)):
+        try:
+            day = date.fromisoformat(belief.topic_key.partition("::")[2])
+        except ValueError:
+            continue     # about a longer time, or no day at all
+        near.append((abs((day - meant).days), belief))
+    distance, belief = min(near, key=lambda entry: entry[0], default=(None, None))
+    return belief if belief and distance <= _NEAR_DAYS else None
 
 
 def decide_for_claim(
@@ -97,20 +95,12 @@ def decide_for_claim(
     source_registry: SourceRegistry,
 ) -> GroundingVerdict:
     """Single-claim decision. Pure-ish (reads adapters, no writes)."""
-    key = topic_key_for(claim)
-    belief = belief_adapter.find(key)
-    # Prefix fallback: drafts often omit dates that the verified belief
-    # was stored with. Try the topic_hint as a prefix to surface any
-    # ACTIVE belief on the same topic (date-agnostic).
-    if belief is None and claim.topic_hint:
-        try:
-            belief = belief_adapter.find_by_prefix(claim.topic_hint)
-        except (AttributeError, NotImplementedError):
-            pass
+    belief = _belief_for(claim, belief_adapter)
 
     # Case 1: verified belief AGREES with the claim → ALLOW
-    if belief and belief.is_verified():
-        if _values_match(claim.normalized_value, belief.value):
+    same = same_amount(claim.normalized_value, belief.value) if belief else None
+    if belief and belief.is_verified() and same is not None:
+        if same:
             return GroundingVerdict(
                 claim=claim,
                 decision=GroundingDecision.ALLOW,
@@ -128,12 +118,13 @@ def decide_for_claim(
             contradicted_belief=belief,
         )
 
-    # Case 3: belief exists but unverified → ESCALATE
+    # Case 3: belief exists but unverified, or not comparable → ESCALATE
     if belief is not None:
         return GroundingVerdict(
             claim=claim,
             decision=GroundingDecision.ESCALATE,
-            reason="belief exists but lacks evidence sources",
+            reason="belief exists but lacks evidence sources"
+                   if same is not None else "belief is not comparable",
             backing_belief=belief,
             suggested_source=_suggest_source(claim, source_registry),
         )

@@ -33,6 +33,19 @@ VALID_DOMAINS = frozenset({
 
 VALID_STATUSES = frozenset({"ACTIVE", "SUSPENDED", "RETRACTED", "SUPERSEDED"})
 
+# A fact is stored as "<key> = <value>" and found by its key, word for word.
+FACT_DOMAIN = "world_model"
+_FACT_SEPARATOR = " = "
+
+
+def _is_user_correction(evidence: list | None) -> bool:
+    """A correction from the user holds until the user gives a newer one."""
+    return any(
+        isinstance(e, dict) and e.get("source") == "user_correction"
+        for e in (evidence or [])
+    )
+
+
 @dataclass
 class Belief:
     """An inspectable, mutable epistemic belief."""
@@ -166,6 +179,104 @@ class BeliefStore:
         logger.info(f"belief_store: formed belief [{domain}] conf={confidence:.2f}: {content[:60]}")
         return belief
 
+    def save_fact(self, key: str, value: str, evidence: list[dict],
+                  confidence: float) -> Belief:
+        """Store one fact under an exact key. Raises when it was not stored."""
+        from app.control_plane.db import execute_required
+
+        belief = Belief(
+            content=f"{key}{_FACT_SEPARATOR}{value}",
+            domain=FACT_DOMAIN,
+            confidence=max(0.0, min(1.0, confidence)),
+            evidence_sources=list(evidence),
+        )
+        try:
+            from app.memory.chromadb_manager import embed
+            belief.content_embedding = embed(belief.content[:500])
+        except Exception:
+            # Only searches by meaning need it. The fact is found by its key.
+            logger.warning("belief_store: fact saved without embedding", exc_info=True)
+
+        rows = execute_required(
+            """
+            INSERT INTO beliefs
+                (belief_id, content, content_embedding, domain, confidence,
+                 evidence_sources, formed_at, last_validated, last_updated,
+                 belief_status)
+            VALUES (%s, %s, %s::vector, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING belief_id
+            """,
+            (
+                belief.belief_id, belief.content, belief.content_embedding or None,
+                belief.domain, belief.confidence, json.dumps(belief.evidence_sources),
+                belief.formed_at, belief.last_validated, belief.last_updated,
+                belief.belief_status,
+            ),
+            fetch=True,
+        )
+        if not rows:
+            raise RuntimeError("the database did not confirm the new belief")
+        self._mirror(belief)
+        return belief
+
+    def find_facts(self, key: str, *, any_date: bool = False) -> list[Belief]:
+        """Return the active facts under ``key``, newest first.
+
+        ``any_date`` also returns the facts stored under ``key`` with a date
+        (``key::date``).
+        """
+        from app.control_plane.db import execute_required
+
+        starts = [f"{key}{_FACT_SEPARATOR}"] + ([f"{key}::"] if any_date else [])
+        rows = execute_required(
+            f"""
+            SELECT belief_id, content, domain, confidence, evidence_sources,
+                   formed_at, belief_status
+            FROM beliefs
+            WHERE belief_status = 'ACTIVE' AND domain = %s
+              AND ({" OR ".join(["substr(content, 1, length(%s)) = %s"] * len(starts))})
+            ORDER BY formed_at DESC
+            """,
+            (FACT_DOMAIN, *(part for start in starts for part in (start, start))),
+            fetch=True,
+        )
+        return [
+            Belief(**{**row, "belief_id": str(row["belief_id"]),
+                      "evidence_sources": row["evidence_sources"] or []})
+            for row in rows
+        ]
+
+    def supersede_facts(self, key: str, surviving_id: str) -> int:
+        """Mark every older active fact under ``key`` as replaced by the
+        surviving one. Returns how many there were.
+
+        Only older ones: of two corrections at the same moment, each would
+        otherwise retire the other, and none would be left."""
+        from app.control_plane.db import execute_required
+
+        start = f"{key}{_FACT_SEPARATOR}"
+        rows = execute_required(
+            """
+            UPDATE beliefs
+            SET belief_status = 'SUPERSEDED', superseded_by = %s, last_updated = NOW()
+            WHERE belief_status = 'ACTIVE' AND domain = %s AND belief_id <> %s
+              AND substr(content, 1, length(%s)) = %s
+              AND formed_at < (SELECT formed_at FROM beliefs WHERE belief_id = %s)
+            RETURNING belief_id
+            """,
+            (surviving_id, FACT_DOMAIN, surviving_id, start, start, surviving_id),
+            fetch=True,
+        )
+        for row in rows:
+            old_id = str(row["belief_id"])
+            try:
+                from app.subia.belief import neo4j_mirror
+                neo4j_mirror.mirror_belief(old_id, belief_status="SUPERSEDED")
+                neo4j_mirror.mirror_supersession(old_id, surviving_id)
+            except Exception:
+                logger.debug("belief_store: neo4j mirror failed", exc_info=True)
+        return len(rows)
+
     def query_relevant(self, query: str, domain: str = None, n: int = 5,
                        min_confidence: float = 0.0) -> list[Belief]:
         """Semantic search for beliefs relevant to a query."""
@@ -201,7 +312,11 @@ class BeliefStore:
                 # Apply confidence decay for unvalidated beliefs
                 raw_conf = r.get("confidence", 0.5) if isinstance(r, dict) else 0.5
                 last_val = r.get("last_validated") if isinstance(r, dict) else None
-                effective_conf = self._apply_confidence_decay(raw_conf, last_val)
+                evidence = r.get("evidence_sources") if isinstance(r, dict) else None
+                effective_conf = (
+                    raw_conf if _is_user_correction(evidence)
+                    else self._apply_confidence_decay(raw_conf, last_val)
+                )
 
                 beliefs.append(Belief(
                     belief_id=str(r.get("belief_id", "")) if isinstance(r, dict) else "",
@@ -219,15 +334,23 @@ class BeliefStore:
 
     def update_confidence(self, belief_id: str, delta: float,
                           trigger: str, reasoning: str) -> MetacognitiveUpdate | None:
-        """Adjust belief confidence. Asymmetric: decay faster than growth."""
+        """Adjust belief confidence. Asymmetric: decay faster than growth.
+
+        A correction from the user is not lowered: time passing or a failed
+        task says nothing against it.
+        """
         try:
             from app.control_plane.db import execute
 
             rows = execute(
-                "SELECT confidence FROM beliefs WHERE belief_id = %s",
+                "SELECT confidence, evidence_sources FROM beliefs WHERE belief_id = %s",
                 (belief_id,), fetch=True,
             )
             if not rows:
+                return None
+            if delta < 0 and isinstance(rows[0], dict) and _is_user_correction(
+                rows[0].get("evidence_sources")
+            ):
                 return None
 
             old_conf = rows[0].get("confidence", 0.5) if isinstance(rows[0], dict) else 0.5
@@ -446,8 +569,12 @@ class BeliefStore:
         except Exception:
             logger.debug("belief_store: persist failed", exc_info=True)
             return
+        self._mirror(belief)
 
-        # Mirror to Neo4j as a :Belief node. Best-effort; SQL is authoritative.
+    @staticmethod
+    def _mirror(belief: Belief) -> None:
+        """Copy a belief to Neo4j as a :Belief node. Best-effort; SQL is
+        authoritative."""
         try:
             from app.subia.belief import neo4j_mirror
             neo4j_mirror.mirror_belief(
