@@ -379,9 +379,9 @@ def test_a_collection_from_the_disaster_backup_is_what_it_was(workspace):
     _assert_notes(client.get_collection("fiction_inspiration"))
 
 
-@pytest.mark.parametrize("length", [4, DIM])
-def test_a_move_to_another_embedding_model_goes_on_where_it_stopped(
-        workspace, monkeypatch, length):
+def _move(workspace: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+          length: int) -> SimpleNamespace:
+    """A planned move of two collections to another embedding model."""
     from app.memory.embedding_migration import cutover, dual_write, plan, state
 
     names = ["fiction_inspiration", "skill_records"]
@@ -401,6 +401,16 @@ def test_a_move_to_another_embedding_model_goes_on_where_it_stopped(
     new_vector = [1.0] + [0.0] * (length - 1)
     monkeypatch.setattr(dual_write, "_embed_target", lambda *_a: new_vector)
     client = [_notes(workspace, name) for name in names][0]
+    return SimpleNamespace(names=names, phase=phase, client=client, new_vector=new_vector)
+
+
+@pytest.mark.parametrize("length", [4, DIM])
+def test_a_move_to_another_embedding_model_goes_on_where_it_stopped(
+        workspace, monkeypatch, length):
+    from app.memory.embedding_migration import cutover, dual_write, state
+
+    move = _move(workspace, monkeypatch, length)
+    names, phase, client = move.names, move.phase, move.client
 
     assert dual_write.backfill_one_collection(names[0])["rows_written"] == 2
     phase.phase = state.PHASE_CUTOVER
@@ -431,11 +441,35 @@ def test_a_move_to_another_embedding_model_goes_on_where_it_stopped(
         collection = client.get_collection(name)
         _assert_notes(collection)
         vectors = collection.get(include=["embeddings"])["embeddings"]
-        assert [list(vector) for vector in vectors] == [new_vector] * 2
+        assert [list(vector) for vector in vectors] == [move.new_vector] * 2
     archives = {collection.name for collection in client.list_collections()} - set(names)
     assert len(archives) == 2
     for name in archives:
         _assert_notes(client.get_collection(name))
+
+
+def test_a_second_move_at_the_same_time_is_refused(workspace, monkeypatch):
+    """It would replace the finished collection with what is left of the copy."""
+    from app.memory.embedding_migration import cutover, dual_write, state
+
+    move = _move(workspace, monkeypatch, DIM)
+    for name in move.names:
+        dual_write.backfill_one_collection(name)
+    move.phase.phase = state.PHASE_CUTOVER
+    copy, second = cutover._copy, []
+
+    def copy_while_another_starts(source: Any, destination: Any) -> int:
+        monkeypatch.setattr(cutover, "_copy", copy)
+        second.append(cutover.post_apply_hook())
+        return copy(source, destination)
+
+    monkeypatch.setattr(cutover, "_copy", copy_while_another_starts)
+    first = cutover.post_apply_hook()
+
+    assert first.ok, first.error
+    assert not second[0].ok and "running" in second[0].error
+    for name in move.names:
+        _assert_notes(move.client.get_collection(name))
 
 
 def _journal(text: str) -> None:
@@ -446,6 +480,21 @@ def _journal(text: str) -> None:
 def _journal_upload(text: str) -> None:
     from app.experiential.api import upload_entry
     asyncio.run(upload_entry(text, "interaction_narrative", "user", "neutral"))
+
+
+def _episode(text: str) -> None:
+    from app.affect import episodes
+    event = SimpleNamespace(ts="2026-12-27T10:00:00+00:00", valence=0.0, arousal=0.0,
+                            controllability=0.0, attractor="calm", kind="shift", detail="")
+    with pytest.MonkeyPatch.context() as model:
+        model.setattr(episodes, "_generate_narrative", lambda _prompt: text)
+        model.setattr(episodes, "_touch_last_flush", lambda: None)
+        assert episodes.synthesize_and_store(events=[event])
+
+
+def _chapter(text: str) -> None:
+    from app.affect.narrative import _store_chapter
+    assert _store_chapter({"narrative": text}, [])
 
 
 def _pattern_upload(text: str) -> None:
@@ -470,6 +519,7 @@ def _tension_detector(text: str) -> None:
 
 @pytest.mark.parametrize("library, write", [
     ("experiential", _journal), ("experiential", _journal_upload),
+    ("experiential", _episode), ("experiential", _chapter),
     ("aesthetics", _pattern_upload), ("tensions", _tension_upload),
     ("tensions", _tension_tool), ("tensions", _tension_detector),
 ])
@@ -655,6 +705,23 @@ def test_only_one_change_at_a_time(workspace):
         assert _texts(store) == set()
     writer.join(timeout=10)
     assert _texts(store) == {"text"}
+
+
+@pytest.mark.parametrize("library", ["philosophy", "episteme"])
+def test_removing_a_name_with_a_path_leaves_the_file_of_another_text(
+        workspace, monkeypatch, library):
+    ingestion = importlib.import_module(f"app.{library}.ingestion")
+    store = _open(library, workspace.root)
+    monkeypatch.setattr(ingestion, "get_store", lambda: store)
+    monkeypatch.setattr(ingestion.config, "TEXTS_DIR", str(workspace.root / "texts"))
+    ingestion.save_text("A text that is long enough. " * 40, "paper.md")
+    file = workspace.root / "texts" / "paper.md"
+
+    assert ingestion.remove_text("../paper.md") == 0
+    assert file.exists() and _texts(store)
+
+    assert ingestion.remove_text("paper.md")
+    assert not file.exists() and not _texts(store)
 
 
 def test_nothing_is_deleted_if_the_ledger_cannot_note_it(workspace, monkeypatch):
@@ -1428,6 +1495,30 @@ def test_a_worker_write_that_cannot_be_marked_as_waiting_is_not_made(worker, mon
             worker.collection.delete(ids=["p1"])
 
     assert len(list(ledger.read_all("philosophy"))) == rows
+
+
+def test_a_worker_write_is_marked_as_waiting_on_the_disk_first(worker, monkeypatch):
+    """After a power cut the mark could be gone and the deletion be there."""
+    from app.memory import source_ledger as ledger
+
+    folder = ledger.ledger_path("philosophy").parent
+    fsync, append, steps = os.fsync, ledger._safe_append, []
+
+    def note_fsync(handle: int) -> None:
+        folder_itself = os.path.samestat(os.fstat(handle), folder.stat())
+        steps.append("folder" if folder_itself else "file")
+        fsync(handle)
+
+    def note_append(path: Path, line: str) -> None:
+        steps.append("ledger")
+        append(path, line)
+
+    monkeypatch.setattr(ledger.os, "fsync", note_fsync)
+    monkeypatch.setattr(ledger, "_safe_append", note_append)
+    worker.gateway.up = False
+    worker.collection.add(ids=["p1"], documents=["one"], metadatas=[{"n": 1}])
+
+    assert steps[:3] == ["file", "folder", "ledger"]
 
 
 def test_when_the_waiting_writes_cannot_be_read_everything_is_replayed(worker):

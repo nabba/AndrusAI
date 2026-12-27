@@ -177,6 +177,13 @@ def new_entry_id(prefix: str, author: str) -> str:
     return f"{prefix}_{now:%Y%m%d_%H%M%S}_{author}_{uuid.uuid4().hex[:8]}"
 
 
+def remove_file(folder: Path, filename: str) -> None:
+    """Delete the file of a text. A name with a path in it has none here: the
+    file it ends in belongs to another text."""
+    if Path(filename).name == filename:
+        (folder / filename).unlink(missing_ok=True)
+
+
 def write_passages(
     kb: str,
     col: Any,

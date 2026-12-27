@@ -666,13 +666,22 @@ def writes_replayed(kb_name: str, since: list[float]) -> None:
 
 
 def _set_waiting(kb_name: str, writes: list[float]) -> None:
+    """On the disk when this returns, so that no row gets there before it."""
     path = ledger_path(kb_name).with_name(_WAITING_FILENAME)
     if not writes:
         path.unlink(missing_ok=True)
         return
     draft = path.with_suffix(".tmp")
-    draft.write_text(json.dumps(writes))
+    with draft.open("w") as file:
+        file.write(json.dumps(writes))
+        file.flush()
+        os.fsync(file.fileno())
     os.replace(draft, path)
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 # ── Read ─────────────────────────────────────────────────────────────────

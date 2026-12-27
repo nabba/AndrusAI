@@ -234,8 +234,10 @@ def remove_text(filename: str) -> int:
 
     A file left behind would bring the text back when the folder is read again.
     """
+    from app.memory.library_store import remove_file
+
     removed = get_store().remove_by_source(filename)
-    (Path(config.TEXTS_DIR) / Path(filename).name).unlink(missing_ok=True)
+    remove_file(Path(config.TEXTS_DIR), filename)
     return removed
 
 

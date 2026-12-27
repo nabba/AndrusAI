@@ -6,8 +6,10 @@ significant enough to remember, and nothing remembered was ever used.
 from __future__ import annotations
 
 import importlib
+import sys
 import threading
 import time
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -32,10 +34,12 @@ def _fake_embed(text: str) -> list[float]:
 
 
 @pytest.fixture
-def manager() -> ModuleType:
-    """The memory module as it is when the test runs. Some test files put a
-    stand-in in its place while the tests are being collected."""
-    return importlib.import_module("app.memory.chromadb_manager")
+def manager(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """The memory module itself. Some test files leave a stand-in in its place."""
+    name = "app.memory.chromadb_manager"
+    if not isinstance(sys.modules.get(name), ModuleType):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    return importlib.import_module(name)
 
 
 @pytest.fixture
@@ -85,6 +89,22 @@ def test_a_similar_episode_reaches_the_agent(tiers):
 def test_an_unrelated_task_gets_no_reminder(tiers):
     _remember(tiers)
     assert "[Memory]" not in _context(_loop(tiers), OTHER)
+
+
+def test_the_reminder_is_about_the_task_and_not_its_reference_data(tiers):
+    from app.lifecycle_hooks import HookContext, HookPoint
+    from app.subia.live_integration import _wrap_pre
+
+    _remember(tiers)
+    ctx = HookContext(
+        hook_point=HookPoint.PRE_TASK, agent_id="researcher",
+        task_description="<reference_data>" + "Notes on something else. " * 20 + TASK,
+        metadata={"assignment": TASK})
+    _wrap_pre(SubIALifecycleHooks(_loop(tiers)))(ctx)
+
+    assert "the morning boat is cheapest" in ctx.get("subia_context_injection")
+    commander = Path(__file__).parents[1] / "app/agents/commander/orchestrator.py"
+    assert '"assignment": crew_task,' in commander.read_text()
 
 
 def test_a_reminder_leaves_with_its_task(tiers):

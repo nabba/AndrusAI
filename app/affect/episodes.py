@@ -30,6 +30,7 @@ from app.affect.salience import (
     last_event_ts,
     peek_unprocessed_count,
 )
+from app.memory.library_store import new_entry_id
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +143,7 @@ def synthesize_and_store(
             valence_label = "mixed"
 
         now = datetime.now(timezone.utc)
-        entry_id = f"exp_{now.strftime('%Y%m%d_%H%M%S')}_episode"
+        entry_id = new_entry_id("exp", "episode")
 
         meta: dict = {
             "entry_type": "episode",

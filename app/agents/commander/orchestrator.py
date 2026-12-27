@@ -1818,6 +1818,7 @@ class Commander:
                     "crew": crew_name,
                     "difficulty": difficulty,
                     "task_id": _subjective_task_id,
+                    "assignment": crew_task,
                     "operation_type": "crew_kickoff",
                     "subjective_scope": "internal_crew",
                 },

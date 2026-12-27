@@ -357,7 +357,10 @@ def _wrap_pre(subia_hooks):
             # Build lightweight agent/task stand-ins from the HookContext
             agent = _AgentShim(ctx.agent_id)
             task = _TaskShim(
-                description=ctx.task_description,
+                # The task alone, as ON_COMPLETE has it: only the opening is
+                # compared, and reference data in front would fill that.
+                description=str(_context_metadata(ctx).get("assignment")
+                                or ctx.task_description),
                 id=_task_id_from_ctx(ctx),
                 operation_type=_operation_type_from_ctx(ctx),
             )

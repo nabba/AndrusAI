@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.affect.schemas import utc_now_iso
+from app.memory.library_store import new_entry_id
 
 logger = logging.getLogger(__name__)
 
@@ -499,7 +500,7 @@ def _store_chapter(chapter: dict, episodes: list[dict]) -> str | None:
         return None
 
     now = datetime.now(timezone.utc)
-    entry_id = f"exp_{now.strftime('%Y%m%d_%H%M%S')}_chapter"
+    entry_id = new_entry_id("exp", "chapter")
 
     body_parts = [narrative]
     if chapter.get("identity_claims_accepted"):

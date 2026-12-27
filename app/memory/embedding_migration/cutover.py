@@ -40,9 +40,12 @@ can be missed — operators run cutover during a quiet window.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,7 +55,7 @@ from app.memory.embedding_migration import plan as plan_mod
 from app.memory.embedding_migration import state as state_mod
 from app.memory.embedding_migration import verify as verify_mod
 from app.memory.embedding_migration.dual_write import shadow_collection_name
-from app.memory.source_ledger import collection_options
+from app.memory.source_ledger import collection_options, ledger_path
 
 logger = logging.getLogger(__name__)
 
@@ -381,18 +384,41 @@ def _copy(source: Any, destination: Any, batch: int = 500) -> int:
         copied += len(rows["ids"])
 
 
+@contextlib.contextmanager
+def _only_one() -> Iterator[None]:
+    """Raise BlockingIOError if a swap is running, also in another process.
+
+    A second one would delete the collection the first has just finished.
+    """
+    lock = ledger_path("memory").with_name(".cutover.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("w") as handle:   # closing it frees the lock
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def post_apply_hook() -> CutoverApplyResult:
     """Called by the operator (or governance_amendment.mark_applied
     callback) AFTER the Tier-3 amendment has been APPLIED.
 
     Runs the chromadb collection swap. Updates state to APPLIED.
     """
-    started = time.monotonic()
     plan = plan_mod.load_plan()
     if plan is None:
         return CutoverApplyResult(
             plan_id="?", ok=False, error="no plan loaded",
         )
+    try:
+        with _only_one():
+            return _swap(plan)
+    except BlockingIOError:
+        return CutoverApplyResult(
+            plan_id=plan.plan_id, ok=False, error="a swap is running already",
+        )
+
+
+def _swap(plan: plan_mod.MigrationPlan) -> CutoverApplyResult:
+    started = time.monotonic()
     cur = state_mod.get_state()
     if cur.phase not in (state_mod.PHASE_CUTOVER, state_mod.PHASE_READY):
         return CutoverApplyResult(

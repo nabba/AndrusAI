@@ -269,8 +269,10 @@ def save_text(text: str, filename: str, **labels: str) -> int:
 
 def remove_text(filename: str) -> int:
     """Remove a text's passages and then its file. Call it in ``text_turn``."""
+    from app.memory.library_store import remove_file
+
     removed = get_store().remove_by_source(filename)
-    (Path(config.TEXTS_DIR) / Path(filename).name).unlink(missing_ok=True)
+    remove_file(Path(config.TEXTS_DIR), filename)
     return removed
 
 
