@@ -432,13 +432,15 @@ def restore_from_snapshot(
             snapshot_path=str(snapshot_path), dry_run=False, ok=False,
             error="snapshot is empty",
         )
+    from app.memory.source_ledger import collection_options
+
     with _exclusive_rebuild():
         client = _open_client(kb_root)
         try:
             client.delete_collection(collection)
         except Exception:
             pass  # ok if it doesn't exist
-        col = client.create_collection(collection)
+        col = client.create_collection(collection, **collection_options(kb, collection))
         rows_reimported = 0
         for start in range(0, len(rows), _IMPORT_BATCH):
             chunk = rows[start:start + _IMPORT_BATCH]

@@ -14,6 +14,8 @@ from typing import Type
 from crewai.tools import BaseTool
 from pydantic import BaseModel, Field
 
+from app.memory.library_store import new_entry_id
+
 logger = logging.getLogger(__name__)
 
 
@@ -155,7 +157,7 @@ class RecordTensionTool(BaseTool):
         try:
             from app.tensions.vectorstore import get_store
             store = get_store()
-            tension_id = f"ten_{now.strftime('%Y%m%d_%H%M%S')}_{self._agent_name}"
+            tension_id = new_entry_id("ten", self._agent_name)
             ok = store.add_tension(text, metadata, tension_id)
             if ok:
                 return "Tension recorded for future reflection."

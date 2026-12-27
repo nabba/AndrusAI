@@ -27,17 +27,16 @@ module's ``post_apply_hook`` runs:
   * Update plan state to ``APPLIED`` with timestamp.
 
 ChromaDB has no rename API; "rename" is `delete-then-recreate-with-
-new-content`. The atomic swap therefore is:
-  1. Read all rows from shadow.
-  2. Read all rows from source (so we can re-create archive).
-  3. Delete source.
-  4. Create source-named-collection with shadow rows.
-  5. Create archive-named-collection with old-source rows.
-  6. Delete shadow.
+new-content`. The swap of one collection therefore is:
+  1. Copy the source to the archive.
+  2. Delete the source.
+  3. Create the source-named collection, marked with the plan, and copy
+     the shadow to it.
+  4. Delete the shadow.
 
-Steps 3-6 happen with a chromadb_manager-internal lock taken to
-prevent concurrent writes. Reads during the swap can see an empty
-collection — operators run cutover during a quiet window.
+Cut off anywhere, the hook can be called again and goes on from there.
+Reads during the swap can see an empty collection, and a write during it
+can be missed — operators run cutover during a quiet window.
 """
 from __future__ import annotations
 
@@ -53,11 +52,14 @@ from app.memory.embedding_migration import plan as plan_mod
 from app.memory.embedding_migration import state as state_mod
 from app.memory.embedding_migration import verify as verify_mod
 from app.memory.embedding_migration.dual_write import shadow_collection_name
+from app.memory.source_ledger import collection_options
 
 logger = logging.getLogger(__name__)
 
 
 _CHROMADB_MANAGER_PATH = "app/memory/chromadb_manager.py"
+# On a collection that was moved: the plan that did it.
+_MOVED_BY = "moved_by"
 _PROPOSER_ID = "embedding_migration.cutover"
 
 
@@ -352,6 +354,33 @@ def propose_cutover() -> CutoverProposalResult:
 # ── Step 2: post-apply atomic swap ───────────────────────────────────────
 
 
+def _find(client: Any, name: str) -> Any | None:
+    """The collection, or None if there is none of that name."""
+    from chromadb.errors import NotFoundError
+    try:
+        return client.get_collection(name)
+    except NotFoundError:
+        return None
+
+
+def _copy(source: Any, destination: Any, batch: int = 500) -> int:
+    """Copy all rows with their vectors. Returns how many."""
+    copied = 0
+    while True:
+        rows = source.get(limit=batch, offset=copied,
+                          include=["documents", "metadatas", "embeddings"])
+        if not rows["ids"]:
+            return copied
+        destination.add(
+            ids=rows["ids"],
+            documents=rows["documents"],
+            # ChromaDB takes None for a row without labels, not {}.
+            metadatas=[labels or None for labels in rows["metadatas"]],
+            embeddings=rows["embeddings"],
+        )
+        copied += len(rows["ids"])
+
+
 def post_apply_hook() -> CutoverApplyResult:
     """Called by the operator (or governance_amendment.mark_applied
     callback) AFTER the Tier-3 amendment has been APPLIED.
@@ -397,84 +426,31 @@ def post_apply_hook() -> CutoverApplyResult:
             shadow_name = shadow_collection_name(col_name, plan.plan_id)
             archive_name = f"{col_name}__archive_{ts}"
 
-            # Q3.1 — per-collection idempotency. If the live collection
-            # already holds vectors of the TARGET dim, the swap was
-            # already applied for this collection (perhaps a previous
-            # post_apply_hook call partially succeeded). Skip silently
-            # rather than re-archiving target-dim vectors as "old data."
-            # Between models of one dim this shows nothing: a second call
-            # then stops at the shadow, which the swap has removed.
-            try:
-                live_probe = client.get_collection(col_name)
-                sample = live_probe.peek(1)
-                embs = sample.get("embeddings") if sample else None
-                if (plan.source.dim != plan.target.dim and embs is not None
-                        and len(embs) and len(embs[0]) == plan.target.dim):
-                    skipped_already_swapped.append(col_name)
-                    logger.info(
-                        "cutover: collection %s already at target dim %d; skipping",
-                        col_name, plan.target.dim,
-                    )
-                    continue
-            except Exception:
-                # If peek fails (empty collection / not found), fall
-                # through to the normal swap path and let the proper
-                # error surface there.
-                pass
+            live = _find(client, col_name)
+            shadow = _find(client, shadow_name)
+            labels = dict((live.metadata if live else None) or collection_options(
+                target.kb or "memory", col_name).get("metadata", {}))
+            replaced = labels.get(_MOVED_BY) == plan.plan_id
 
-            # Read full source contents (so we can re-create archive).
-            src = client.get_collection(col_name)
-            shadow = client.get_collection(shadow_name)
+            # The texts are always in two places, and the shadow goes last. So
+            # a call that was cut off can be made again: while the shadow is
+            # there the move is not finished, without it it is.
+            if shadow is None:
+                if not replaced:
+                    raise RuntimeError(f"collection {shadow_name} does not exist")
+                skipped_already_swapped.append(col_name)
+                logger.info("cutover: collection %s is moved already", col_name)
+                continue
 
-            def _read_all(c):
-                rows = {"ids": [], "documents": [], "metadatas": [], "embeddings": []}
-                offset = 0
-                while True:
-                    chunk = c.get(
-                        limit=500, offset=offset,
-                        include=["documents", "metadatas", "embeddings"],
-                    )
-                    ids = chunk.get("ids") or []
-                    if not ids:
-                        break
-                    rows["ids"].extend(ids)
-                    rows["documents"].extend(chunk.get("documents") or [None] * len(ids))
-                    rows["metadatas"].extend(chunk.get("metadatas") or [None] * len(ids))
-                    rows["embeddings"].extend(chunk["embeddings"])   # can be an array
-                    if len(ids) < 500:
-                        break
-                    offset += len(ids)
-                return rows
-
-            src_rows = _read_all(src)
-            shadow_rows = _read_all(shadow)
-
-            # Atomic-ish swap.
-            client.delete_collection(col_name)
+            if live is not None:
+                if not replaced:
+                    _copy(live, client.create_collection(
+                        archive_name, metadata=labels or None))
+                    archived.append(archive_name)
+                client.delete_collection(col_name)
+            rows_swapped += _copy(shadow, client.create_collection(
+                col_name, metadata={**labels, _MOVED_BY: plan.plan_id}))
             client.delete_collection(shadow_name)
-
-            # Re-create source-named with shadow content.
-            new_live = client.create_collection(col_name)
-            if shadow_rows["ids"]:
-                new_live.add(
-                    ids=shadow_rows["ids"],
-                    documents=shadow_rows["documents"],
-                    # ChromaDB takes None for a row without labels, not {}.
-                    metadatas=[m or None for m in shadow_rows["metadatas"]],
-                    embeddings=shadow_rows["embeddings"],
-                )
-                rows_swapped += len(shadow_rows["ids"])
-
-            # Archive old source content.
-            new_archive = client.create_collection(archive_name)
-            if src_rows["ids"]:
-                new_archive.add(
-                    ids=src_rows["ids"],
-                    documents=src_rows["documents"],
-                    metadatas=[m or None for m in src_rows["metadatas"]],
-                    embeddings=src_rows["embeddings"],
-                )
-                archived.append(archive_name)
 
             # Refresh manager caches so subsequent reads hit the new
             # collection metadata.
@@ -546,7 +522,7 @@ def _emit_substrate_migration_event(
         summary = (
             f"Embedding cutover applied: {plan.source.display()} → "
             f"{plan.target.display()} ({len(archived)} collections swapped, "
-            f"{rows_swapped} rows; {len(skipped)} already at target dim)"
+            f"{rows_swapped} rows; {len(skipped)} moved before)"
         )
         record_event(
             kind="substrate_migration",

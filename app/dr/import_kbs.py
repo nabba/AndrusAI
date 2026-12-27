@@ -72,6 +72,7 @@ def _restore_chromadb_from_jsonl(
     lines (one row per line). Returns row count restored."""
     target_kb_root.mkdir(parents=True, exist_ok=True)
     import chromadb
+    from app.memory.source_ledger import collection_options
     client = chromadb.PersistentClient(path=str(target_kb_root))
     # If a stale collection exists in the target (e.g. previous drill
     # run), wipe it. Target is ephemeral, so this is safe.
@@ -79,7 +80,8 @@ def _restore_chromadb_from_jsonl(
         client.delete_collection(collection_name)
     except Exception:
         pass
-    col = client.create_collection(collection_name)
+    col = client.create_collection(
+        collection_name, **collection_options(target_kb_root.name, collection_name))
     rows: list[dict] = []
     for line in lines:
         line = line.strip()
@@ -99,10 +101,7 @@ def _restore_chromadb_from_jsonl(
         col.add(
             ids=[r["id"] for r in chunk],
             documents=[r.get("document") for r in chunk],
-            metadatas=[
-                r.get("metadata") if isinstance(r.get("metadata"), dict) else {}
-                for r in chunk
-            ],
+            metadatas=[r.get("metadata") or None for r in chunk],   # {} is refused
             embeddings=[r["embedding"] for r in chunk],
         )
         n += len(chunk)

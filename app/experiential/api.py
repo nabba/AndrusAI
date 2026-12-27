@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException
 
 from app.experiential import config
+from app.memory.library_store import new_entry_id
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +98,7 @@ async def upload_entry(
         emotional_valence = "neutral"
 
     now = datetime.now(timezone.utc)
-    entry_id = f"exp_{now.strftime('%Y%m%d_%H%M%S')}_{agent}"
+    entry_id = new_entry_id("exp", agent)
 
     metadata = {
         "entry_type": entry_type,

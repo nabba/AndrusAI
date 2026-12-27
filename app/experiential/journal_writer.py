@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.experiential import config
+from app.memory.library_store import new_entry_id
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ class JournalWriter:
             valence = "positive"
 
         now = datetime.now(timezone.utc)
-        entry_id = f"exp_{now.strftime('%Y%m%d_%H%M%S')}_{crew_name}_{task_id[:8]}"
+        entry_id = new_entry_id("exp", f"{crew_name}_{task_id[:8]}")
 
         metadata = {
             "entry_type": "task_reflection",
@@ -139,7 +140,7 @@ class JournalWriter:
     ) -> bool:
         """Write a custom journal entry (used by JournalWriteTool)."""
         now = datetime.now(timezone.utc)
-        entry_id = f"exp_{now.strftime('%Y%m%d_%H%M%S')}_{agent}"
+        entry_id = new_entry_id("exp", agent)
 
         metadata = {
             "entry_type": entry_type,

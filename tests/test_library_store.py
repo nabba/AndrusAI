@@ -324,46 +324,72 @@ def test_a_memory_without_labels_is_stored(workspace):
     assert workspace.manager.retrieve("team_shared", "labels") == ["no labels"]
 
 
-def _notes(workspace: SimpleNamespace) -> Any:
-    """Two memories in a collection: one with labels and one without."""
-    workspace.manager.store("notes", "with labels", {"k": "v"})
-    workspace.manager.store("notes", "without labels")
-    return workspace.manager.get_client()
-
-
-def _texts_and_labels(collection: Any) -> dict[str, dict | None]:
-    found = collection.get(include=["documents", "metadatas"])
-    return dict(zip(found["documents"], found["metadatas"]))
-
-
 NOTES = {"with labels": {"k": "v"}, "without labels": None}
 
 
-def test_a_rebuilt_collection_keeps_memories_without_labels(workspace, monkeypatch):
+def _notes(workspace: SimpleNamespace, name: str = "fiction_inspiration") -> Any:
+    """A collection of the main memory that is searched by cosine, and has a
+    memory without labels in it."""
+    client = workspace.manager.get_client()
+    client.get_or_create_collection(name, metadata={"hnsw:space": "cosine"})
+    for text, labels in NOTES.items():
+        workspace.manager.store(name, text, labels)
+    return client
+
+
+def _assert_notes(collection: Any) -> None:
+    """All of them are there, and are searched by cosine."""
+    found = collection.get(include=["documents", "metadatas"])
+    assert dict(zip(found["documents"], found["metadatas"])) == NOTES
+    assert collection.metadata["hnsw:space"] == "cosine"
+
+
+def test_a_rebuilt_collection_is_what_it_was(workspace, monkeypatch):
     from app.memory import chromadb_rebuild as rebuild
 
     client = _notes(workspace)
     monkeypatch.setattr(rebuild, "_open_client", lambda _root: client)
     done = rebuild.rebuild(rebuild.RebuildPlan(
-        kb="memory", collection="notes", workspace_root=workspace.root, dry_run=False))
+        kb="memory", collection="fiction_inspiration",
+        workspace_root=workspace.root, dry_run=False))
 
-    assert done.ok and _texts_and_labels(client.get_collection("notes")) == NOTES
+    assert done.ok
+    _assert_notes(client.get_collection("fiction_inspiration"))
 
-    client.delete_collection("notes")
+    client.delete_collection("fiction_inspiration")
     done = rebuild.restore_from_snapshot(
-        Path(done.snapshot_path), "memory", "notes", workspace.root)
+        Path(done.snapshot_path), "memory", "fiction_inspiration", workspace.root)
 
-    assert done.ok and _texts_and_labels(client.get_collection("notes")) == NOTES
+    assert done.ok
+    _assert_notes(client.get_collection("fiction_inspiration"))
+
+
+def test_a_collection_from_the_disaster_backup_is_what_it_was(workspace):
+    import chromadb
+    from app.dr.export_kbs import _stream_chroma_jsonl
+    from app.dr.import_kbs import _restore_chromadb_from_jsonl
+
+    _notes(workspace)
+    lines = list(_stream_chroma_jsonl(workspace.root / "memory", "fiction_inspiration"))
+    restored = workspace.root / "restored" / "memory"
+
+    assert _restore_chromadb_from_jsonl(restored, "fiction_inspiration", lines) == 2
+
+    client = chromadb.PersistentClient(path=str(restored))
+    _assert_notes(client.get_collection("fiction_inspiration"))
 
 
 @pytest.mark.parametrize("length", [4, DIM])
-def test_another_embedding_model_takes_over_every_memory(workspace, monkeypatch, length):
+def test_a_move_to_another_embedding_model_goes_on_where_it_stopped(
+        workspace, monkeypatch, length):
     from app.memory.embedding_migration import cutover, dual_write, plan, state
 
+    names = ["fiction_inspiration", "skill_records"]
     planned = plan.MigrationPlan(
         plan_id="p", source=plan.EmbeddingModel("ollama", "old", DIM),
         target=plan.EmbeddingModel("ollama", "new", length),
-        targets=[plan.MigrationTarget("chromadb", kb="memory", collection="notes")])
+        targets=[plan.MigrationTarget("chromadb", kb="memory", collection=name)
+                 for name in names])
     phase = SimpleNamespace(phase=state.PHASE_BACKFILLING, counters=SimpleNamespace())
     monkeypatch.setattr(plan, "load_plan", lambda: planned)
     monkeypatch.setattr(state, "get_state", lambda: phase)
@@ -374,18 +400,102 @@ def test_another_embedding_model_takes_over_every_memory(workspace, monkeypatch,
         monkeypatch.setattr(cutover, name, lambda *_a: None)
     new_vector = [1.0] + [0.0] * (length - 1)
     monkeypatch.setattr(dual_write, "_embed_target", lambda *_a: new_vector)
-    client = _notes(workspace)
+    client = [_notes(workspace, name) for name in names][0]
 
-    assert dual_write.backfill_one_collection("notes")["rows_written"] == 2
+    assert dual_write.backfill_one_collection(names[0])["rows_written"] == 2
+    phase.phase = state.PHASE_CUTOVER
+
+    # Cut off after the first collection was archived and created anew.
+    copy, copies = cutover._copy, []
+    with monkeypatch.context() as cut_off:
+        cut_off.setattr(cutover, "_copy", lambda source, destination: (
+            copies.append(destination.name),
+            copy(source, destination) if len(copies) == 1 else _disk_full()))
+        assert not cutover.post_apply_hook().ok
+    assert copies[1] == names[0]
+
+    # The second collection is not ready.
+    stopped = cutover.post_apply_hook()
+
+    assert not stopped.ok and names[1] in stopped.error
+    _assert_notes(client.get_collection(names[1]))
+
+    phase.phase = state.PHASE_BACKFILLING
+    assert dual_write.backfill_one_collection(names[1])["rows_written"] == 2
     phase.phase = state.PHASE_CUTOVER
     done = cutover.post_apply_hook()
 
     assert done.ok, done.error
-    for name in ("notes", *done.archived_collection_names):
-        assert _texts_and_labels(client.get_collection(name)) == NOTES
-    assert len(done.archived_collection_names) == 1
-    vectors = client.get_collection("notes").get(include=["embeddings"])["embeddings"]
-    assert [list(vector) for vector in vectors] == [new_vector] * 2
+    assert done.skipped_already_swapped == names[:1]
+    for name in names:
+        collection = client.get_collection(name)
+        _assert_notes(collection)
+        vectors = collection.get(include=["embeddings"])["embeddings"]
+        assert [list(vector) for vector in vectors] == [new_vector] * 2
+    archives = {collection.name for collection in client.list_collections()} - set(names)
+    assert len(archives) == 2
+    for name in archives:
+        _assert_notes(client.get_collection(name))
+
+
+def _journal(text: str) -> None:
+    from app.experiential.journal_writer import JournalWriter
+    assert JournalWriter().write_custom_entry(text, "writer")
+
+
+def _journal_upload(text: str) -> None:
+    from app.experiential.api import upload_entry
+    asyncio.run(upload_entry(text, "interaction_narrative", "user", "neutral"))
+
+
+def _pattern_upload(text: str) -> None:
+    from app.aesthetics.api import upload_pattern
+    asyncio.run(upload_pattern(text, None, "creative_solution", "general", 0.8, "user"))
+
+
+def _tension_upload(text: str) -> None:
+    from app.tensions.api import upload_tension
+    asyncio.run(upload_tension(text, "its opposite", "unresolved_question", "", "user"))
+
+
+def _tension_tool(text: str) -> None:
+    from app.tensions.tools import RecordTensionTool
+    assert "recorded" in RecordTensionTool()._run(text, "its opposite")
+
+
+def _tension_detector(text: str) -> None:
+    from app.tensions import detector
+    assert detector.detect_and_store(text, "its opposite")
+
+
+@pytest.mark.parametrize("library, write", [
+    ("experiential", _journal), ("experiential", _journal_upload),
+    ("aesthetics", _pattern_upload), ("tensions", _tension_upload),
+    ("tensions", _tension_tool), ("tensions", _tension_detector),
+])
+def test_two_entries_of_the_same_second_are_both_kept(workspace, monkeypatch, library, write):
+    if write.__name__.endswith("_upload"):
+        pytest.importorskip("fastapi")
+        api = importlib.import_module(f"app.{library}.api")
+        monkeypatch.setattr(api, "_report_async", lambda: None)
+    config = importlib.import_module(f"app.{library}.config")
+    for folder in ("ENTRIES_DIR", "PATTERNS_DIR"):
+        if hasattr(config, folder):
+            monkeypatch.setattr(config, folder, str(workspace.root / "files"))
+    if write is _tension_detector:
+        from app.tensions import detector
+        monkeypatch.setattr(detector, "detect_tension", lambda a, b, *_: {
+            "tension_type": "unresolved_question", "pole_a": a, "pole_b": b,
+            "source_a": "A", "source_b": "B"} | {"summary": a})
+    store = _open(library, workspace.root)
+    monkeypatch.setattr(
+        importlib.import_module(f"app.{library}.vectorstore"), "get_store", lambda: store)
+
+    for text in ("The first one", "The second one"):
+        write(text)
+
+    kept = " ".join(_texts(store))
+    assert "The first one" in kept and "The second one" in kept
 
 
 @pytest.mark.parametrize("name, module, constant", [

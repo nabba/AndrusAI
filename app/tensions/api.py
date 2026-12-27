@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Form, HTTPException
 
+from app.memory.library_store import new_entry_id
 from app.tensions import config
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,7 @@ async def upload_tension(
         tension_type = "unresolved_question"
 
     now = datetime.now(timezone.utc)
-    tension_id = f"ten_{now.strftime('%Y%m%d_%H%M%S')}_{detected_by}"
+    tension_id = new_entry_id("ten", detected_by)
 
     text = (
         f"Tension: {pole_a.strip()} vs {pole_b.strip()}\n\n"

@@ -117,6 +117,15 @@ _COSINE_IN_MEMORY = frozenset({
 })
 
 
+def collection_options(kb_name: str, collection: str) -> dict:
+    """Options to create a collection again with, so that it is searched as
+    before. Without the cosine distance relevant passages score too low."""
+    from app.memory.library_store import COSINE
+
+    by_cosine = kb_name != "memory" or collection in _COSINE_IN_MEMORY
+    return {"metadata": dict(COSINE)} if by_cosine else {}
+
+
 # ── Per-KB append serialization ──────────────────────────────────────────
 #
 # The hash chain has a read-then-write window in _append_op:
@@ -1163,18 +1172,12 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
             continue
         by_col.setdefault(col_name, []).append((doc_id, text, metadata))
 
-    # A library is searched by cosine, set when its collection is created.
-    # Rebuilt without it, relevant passages score too low.
-    def options(collection: str) -> dict:
-        by_cosine = kb_name != "memory" or collection in _COSINE_IN_MEMORY
-        return {"metadata": dict(COSINE)} if by_cosine else {}
-
     # Now flush each collection in batches.
     for col_name, rows in by_col.items():
         if col_name not in result.collections_seen:
             result.collections_seen.append(col_name)
         try:
-            col = client.get_or_create_collection(col_name, **options(col_name))
+            col = client.get_or_create_collection(col_name, **collection_options(kb_name, col_name))
         except Exception as exc:
             logger.warning(
                 "source_ledger.replay_kb: collection %s open failed: %s",
@@ -1248,7 +1251,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     for col_name, gone in deleted.items() if live and since_ts is not None else ():
         try:
-            col = client.get_or_create_collection(col_name, **options(col_name))
+            col = client.get_or_create_collection(col_name, **collection_options(kb_name, col_name))
             with library_lock(kb_name):
                 changes.apply_to(current)
                 gone = [doc_id for doc_id in gone if as_read((col_name, doc_id))]

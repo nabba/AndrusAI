@@ -27,8 +27,10 @@ import hashlib
 import importlib
 import logging
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +168,13 @@ def file_once_stored(file: Path, text: str) -> Iterator[None]:
         draft.replace(file)
     finally:
         draft.unlink(missing_ok=True)
+
+
+def new_entry_id(prefix: str, author: str) -> str:
+    """An id for a new entry. The time alone is not enough: the second entry of
+    one second would count as stored already, and be lost."""
+    now = datetime.now(timezone.utc)
+    return f"{prefix}_{now:%Y%m%d_%H%M%S}_{author}_{uuid.uuid4().hex[:8]}"
 
 
 def write_passages(
