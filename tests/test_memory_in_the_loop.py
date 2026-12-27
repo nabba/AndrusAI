@@ -9,6 +9,7 @@ import importlib
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -43,7 +44,18 @@ def manager(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 @pytest.fixture
-def tiers(tmp_path, monkeypatch, manager) -> SimpleNamespace:
+def in_project(monkeypatch) -> Callable[[str | None], None]:
+    """Make a project the active one. None: the control plane does not answer."""
+    def switch(project: str | None) -> None:
+        monkeypatch.setattr(
+            "app.project_context.resolve_current_project_id", lambda: project)
+
+    switch("tickets")
+    return switch
+
+
+@pytest.fixture
+def tiers(tmp_path, monkeypatch, manager, in_project) -> SimpleNamespace:
     monkeypatch.setattr(manager, "embed", _fake_embed)
     return SimpleNamespace(full=EpisodeStore(tmp_path / "full.jsonl"),
                            curated=EpisodeStore(tmp_path / "curated.jsonl"))
@@ -72,9 +84,9 @@ def _context(loop: SubIALoop, task: str) -> str:
         SimpleNamespace(description=task, operation_type="task_execute"))
 
 
-def _remember(tiers: SimpleNamespace) -> None:
+def _remember(tiers: SimpleNamespace, **labels: object) -> None:
     tiers.curated.add({"task": SIMILAR, "result_summary": "the morning boat is cheapest",
-                       "success": True, "significance": 0.8})
+                       "success": True, "significance": 0.8, "project": "tickets", **labels})
 
 
 # ── From memory to the agent ─────────────────────────────────────────
@@ -89,6 +101,47 @@ def test_a_similar_episode_reaches_the_agent(tiers):
 def test_an_unrelated_task_gets_no_reminder(tiers):
     _remember(tiers)
     assert "[Memory]" not in _context(_loop(tiers), OTHER)
+
+
+@pytest.mark.parametrize("stored_in, asked_in", [
+    ("tickets", "clearance"),
+    ("tickets", None),
+    ("", "tickets"),
+    ("", None),
+])
+def test_an_episode_stays_in_its_project(tiers, in_project, stored_in, asked_in):
+    """What was learned for one venture must not reach the agents of another,
+    also when it is not known which of them a task or an episode is for."""
+    _remember(tiers, project=stored_in)
+    in_project(asked_in)
+
+    assert "[Memory]" not in _context(_loop(tiers), TASK)
+
+
+def test_an_episode_without_a_project_is_not_offered(tiers):
+    tiers.curated.add({"task": SIMILAR, "result_summary": "stored before", "success": True})
+
+    assert "[Memory]" not in _context(_loop(tiers), TASK)
+
+
+def test_an_episode_belongs_to_the_project_its_task_started_in(
+        tiers, in_project, monkeypatch):
+    """The user can switch to another project while the task runs."""
+    monkeypatch.setattr("app.subia.memory.consolidator.compute_episode_significance",
+                        lambda *_a, **_k: 0.9)
+    hooks = SubIALifecycleHooks(_loop(tiers))
+    agent = SimpleNamespace(role="researcher")
+    task = SimpleNamespace(id="t", description=SIMILAR, operation_type="task_execute")
+
+    hooks.pre_task(agent, task)
+    in_project("clearance")
+    hooks.post_task(agent, task, {"result": "the morning boat is cheapest", "success": True})
+
+    for tier in (tiers.full, tiers.curated):
+        assert [episode["project"] for episode in tier.search("")] == ["tickets"]
+    assert "[Memory]" not in _context(_loop(tiers), TASK)
+    in_project("tickets")
+    assert "the morning boat is cheapest" in _context(_loop(tiers), TASK)
 
 
 def test_the_reminder_is_about_the_task_and_not_its_reference_data(tiers):
@@ -360,7 +413,7 @@ def test_the_second_look_keeps_episodes_from_a_failing_domain(tiers, monkeypatch
                         lambda *_a, **_k: 0)
     tiers.full.add({"task": TASK, "result_summary": "prices were wrong",
                     "significance": 0.4, "operation": "prices",
-                    "agent": "researcher"})
+                    "agent": "researcher", "project": "tickets"})
     tracker = SimpleNamespace(has_sustained_error=lambda _domain: True)
     loop = _loop(tiers, accuracy_tracker=tracker)
     loop.kernel.loop_count = SUBIA_CONFIG["NARRATIVE_DRIFT_CHECK_FREQUENCY"]
@@ -368,7 +421,7 @@ def test_the_second_look_keeps_episodes_from_a_failing_domain(tiers, monkeypatch
     report = loop._step_reflect()
 
     assert report["episodes_promoted"] == 1
-    assert tiers.curated.count() == 1
+    assert [episode["project"] for episode in tiers.curated.search("")] == ["tickets"]
 
 
 # ── The scene makes room ─────────────────────────────────────────────

@@ -53,6 +53,13 @@ def task_opening(task: object) -> str:
     return " ".join(str(task or "").split())[:_TASK_CHARS]
 
 
+def current_project() -> str:
+    """The id of the project that is being worked on, or "" when not known."""
+    from app.project_context import resolve_current_project_id
+
+    return str(resolve_current_project_id() or "")
+
+
 def append_jsonl(path: Path, record: dict) -> None:
     """Append one record durably, starting on a fresh line even when an
     earlier write was cut off part-way. Raises OSError when it cannot write.
@@ -117,14 +124,22 @@ class EpisodeStore:
         """Return the episodes whose task means most nearly the same as
         `task`, closest first, each with its `similarity_score` (cosine).
 
+        Only those of the current project: what was learned for one venture
+        must not reach the agents of another. So none are returned when the
+        project is not known, and those without a project are skipped, like
+        those without a task.
+
         Raises when the texts cannot be embedded in time, so that "nothing
-        similar" and "could not look" stay apart. Episodes without a task are
-        skipped.
+        similar" and "could not look" stay apart.
         """
+        project = current_project()
+        if not project:
+            logger.warning("episode_store: current project unknown, no episodes offered")
+            return []
         task = task_opening(task)
         episodes = [
             record for record in self._load().values()
-            if task_opening(record.get("task"))
+            if task_opening(record.get("task")) and record.get("project") == project
         ][-_SIMILAR_WINDOW:]
         if not task or not episodes:
             return []

@@ -184,6 +184,7 @@ def build_lightweight_record(
         "prediction_error": _episode_prediction_error(kernel, task_result),
         "success": task_result.get("success"),
         "task": task_opening(task_result.get("task")),
+        "project": str(task_result.get("project") or ""),
         "result_summary": str(task_result.get("summary", ""))[:150],
         "promoted_to_curated": significance > SUBIA_CONFIG[
             "CONSOLIDATION_EPISODE_THRESHOLD"
@@ -245,6 +246,7 @@ def build_enriched_episode(
         "social_model_snapshot": _social_model_digest(kernel),
         "success": task_result.get("success"),
         "task": task_opening(task_result.get("task")),
+        "project": str(task_result.get("project") or ""),
         "result_summary": str(task_result.get("summary", ""))[:300],
         "wiki_pages_affected": list(task_result.get("wiki_pages_affected", []))[:20],
     }

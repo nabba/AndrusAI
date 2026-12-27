@@ -45,9 +45,11 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from app.project_context import project_scope
 from app.subia.config import SUBIA_CONFIG
 from app.subia.kernel import SubjectivityKernel
 from app.subia.loop import CILResult, SubIALoop
+from app.subia.memory.episode_store import current_project
 
 logger = logging.getLogger(__name__)
 
@@ -184,12 +186,15 @@ class SubIALifecycleHooks:
             else self._classify_operation(description)
         )
 
-        with self._lock:
+        project = current_project()
+        # The lock can take a while, and the user may switch meanwhile.
+        with self._lock, project_scope(project):
             result = self.loop.pre_task(
                 agent_role=agent_role,
                 task_description=description,
                 operation_type=operation_type,
             )
+            result.project = project
 
             task_id = getattr(task, "id", None) or id(task)
             self._last_pre[str(task_id)] = result
@@ -239,6 +244,8 @@ class SubIALifecycleHooks:
         task_id = str(getattr(task, "id", None) or id(task))
         with self._lock:
             pre = self._last_pre.get(task_id)
+            # The user can have switched to another project since it started.
+            result_dict["project"] = pre.project if pre is not None else ""
             predicted = pre.step("5_predict") if pre is not None else None
             try:
                 self.loop.post_task(

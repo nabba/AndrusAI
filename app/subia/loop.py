@@ -85,6 +85,8 @@ class CILResult:
     # What this task brought into the scene. The caller hands it to post_task,
     # because other tasks may run between the two halves.
     episode_items: list = field(default_factory=list)
+    # The project this task started in, set by the hooks for post_task.
+    project: str = ""
 
     def add(self, outcome: StepOutcome) -> None:
         self.steps.append(outcome)

@@ -185,8 +185,8 @@
       "size": 11210
     },
     "app/subia/hooks.py": {
-      "sha256": "440f17dbbff5e0a08b8d70919187f1072fa26603c44ad0621eec71281be50e8d",
-      "size": 15564
+      "sha256": "427bf9daeeb10967df2bfd4a5427d91c622fa76ced7022b9479032408f7a28da",
+      "size": 15992
     },
     "app/subia/idle/__init__.py": {
       "sha256": "bceb011c7dbff24ff8524eb1039bef151f6fc8b8048e3e25b38b73dd9df36239",
@@ -301,24 +301,24 @@
       "size": 22905
     },
     "app/subia/loop.py": {
-      "sha256": "d20f9f99f4c6dbd18688fe792a84347c2e8b598b125d5e7289cdc436a31d2025",
-      "size": 57676
+      "sha256": "b1bef41781daa49a4c34669a89ebdf830733c8f3f01bf41f766076c839f61138",
+      "size": 57770
     },
     "app/subia/memory/__init__.py": {
       "sha256": "f0074922981104b9498b0b4fccd4ffcb071e9951d6797cd147f302ba4354df8d",
       "size": 83
     },
     "app/subia/memory/consolidator.py": {
-      "sha256": "ce6fc5398f8d23feceea10a2402136541eeb1ac459e05c882068e0f6c09bd898",
-      "size": 20024
+      "sha256": "5aea3f94987ae395b68e3666c7e5e2ab52fe4856cc73cbde17db01a72b33d584",
+      "size": 20140
     },
     "app/subia/memory/dual_tier.py": {
       "sha256": "7c29bf5d9d1560eb6b41a47ac5140210c1fde7d9dcf195796bbfcf4e4da7c8f4",
       "size": 8906
     },
     "app/subia/memory/episode_store.py": {
-      "sha256": "58b2a12dbce51bc98c175fcaf28bfa80916d0b27b40ec5e1ae95e6a964c92e10",
-      "size": 7218
+      "sha256": "699c34ed33483b46bd3208a7428b86bc0ac4a8cea2113e54b80e6851ddb755c8",
+      "size": 7867
     },
     "app/subia/memory/retrospective.py": {
       "sha256": "aaaccefb3ba1a8c533a5facd25af76108d6f0eec49c4d64bc266f226bedeff60",
