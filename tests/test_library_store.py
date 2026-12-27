@@ -761,10 +761,13 @@ def test_every_library_is_found_by_its_collection_name():
 def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, monkeypatch):
     from app.companion.workspace_kb import _kb_v2_snippets
     from app.memory import library_store
+    from app.retrieval.orchestrator import RetrievalOrchestrator
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillRecord
 
     passages = {
         "a text about refunds": {"title": "Refunds"},
-        "a lesson about refunds": {"status": "active"},
+        "a lesson about refunds": {"status": "active", "skill_record_id": "p1"},
         "a new lesson about refunds": {"status": "shadow", "transfer_scope": "shadow"},
         "a lesson about refunds of another project": {
             "status": "active", "transfer_scope": "project_local", "project_origin": "tickets"},
@@ -772,7 +775,14 @@ def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, 
             "status": "active", "transfer_scope": "global_meta"},
         "an old lesson about refunds": {"status": "superseded"},
         "a withdrawn lesson about refunds": {"status": "archived"},
+        # Only the index knows that a lesson was replaced since it was stored.
+        "a replaced lesson about refunds": {"status": "active", "skill_record_id": "p7"},
+        "a lesson about refunds the index has not": {
+            "status": "active", "skill_record_id": "p8"},
     }
+    for record_id, status in (("p1", "active"), ("p7", "superseded")):
+        assert integrator.update_record(SkillRecord(
+            id=record_id, topic="refunds", content_markdown="", kb=library, status=status))
     store = _open(library, workspace.root)
     monkeypatch.setattr(
         importlib.import_module(f"app.{library}.vectorstore"), "_store", store)
@@ -783,6 +793,13 @@ def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, 
     found = {snippet.text for snippet in _kb_v2_snippets("a lesson about refunds", top_k=10)}
 
     assert found == {"a text about refunds", "a lesson about refunds"}
+
+    # What an agent is told before a task is asked for in this way.
+    tips = RetrievalOrchestrator().retrieve_task_conditional(
+        "a lesson about refunds", [store._collection.name], top_k=10,
+        extra_where={"$and": [{"status": "active"}, {"skill_record_id": {"$ne": ""}}]})
+    assert "a lesson about refunds" in {tip.text for tip in tips}
+    assert "a replaced lesson about refunds" not in {tip.text for tip in tips}
 
 
 def test_cutting_a_research_text_does_not_repeat_its_end():
@@ -1405,6 +1422,45 @@ def test_an_upload_under_way_keeps_its_turn_until_it_is_stored(
         turn.release()
 
     asyncio.run(asyncio.wait_for(cancel_while_storing(), timeout=10))
+
+
+@pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction", "knowledge"])
+def test_an_upload_keeps_its_turn_while_the_program_shuts_down(
+        workspace, upload, monkeypatch, library):
+    """Another process could store a text of that name in between."""
+    from app.memory.library_store import text_turn
+
+    storing, shutting_down = threading.Event(), threading.Event()
+    turn, free_while_storing = text_turn(library), []
+
+    def slow_embed(text: str) -> list[float]:
+        if not storing.is_set():
+            storing.set()
+            shutting_down.wait(timeout=10)
+            free_while_storing.append(turn.acquire(timeout=0.3))
+            if free_while_storing[0]:
+                turn.release()
+        return _fake_embed(text)
+
+    for name in ("embed", "embed_batch"):
+        if hasattr(workspace.manager, name):
+            monkeypatch.setattr(workspace.manager, name, slow_embed)
+
+    async def shut_down_while_storing() -> None:
+        request = asyncio.create_task(upload(library, "apples"))
+        while not storing.is_set():
+            await asyncio.sleep(0.01)
+        shutting_down.set()
+        assert not request.done()
+
+    asyncio.run(shut_down_while_storing())
+
+    assert turn.acquire(timeout=10)
+    turn.release()
+    assert free_while_storing == [False]
+    kept = [workspace.root / "knowledge"] if library == "knowledge" else [
+        workspace.root / f"{library}_texts" / "guide.md"]
+    assert all(place.exists() for place in kept)
 
 
 @pytest.mark.parametrize("library", UPLOADED)

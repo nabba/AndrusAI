@@ -156,6 +156,7 @@ def _kb_v2_snippets(query: str, *, top_k: int) -> list[KBSnippet]:
             collections=list(DEFAULT_KB_COLLECTIONS),
             top_k=top_k,
             where_filter=_FREE_TO_USE,
+            current_lessons_only=True,
         )
     except Exception as exc:
         logger.debug("companion.workspace_kb: retrieval orchestrator failed: %s",

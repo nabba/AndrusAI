@@ -292,6 +292,22 @@ def load_record(record_id: str) -> Optional[SkillRecord]:
         return None
 
 
+def lesson_statuses(record_ids: list[str]) -> dict[str, str]:
+    """The status of each lesson that the index has.
+
+    It is the one that counts. The passage of a lesson keeps the status it was
+    stored with when the lesson is replaced or withdrawn.
+    """
+    col = _get_records_collection()
+    if col is None or not record_ids:
+        return {}
+    found = col.get(ids=record_ids, include=["metadatas"])
+    return {
+        record_id: (labels or {}).get("status", "")
+        for record_id, labels in zip(found["ids"], found["metadatas"])
+    }
+
+
 def list_records(
     kb: Optional[str] = None,
     status: str = "active",

@@ -74,6 +74,7 @@ class RetrievalOrchestrator:
         where_filter: dict | None = None,
         min_score: float = 0.25,
         task_id: str | None = None,
+        current_lessons_only: bool = False,
     ) -> list[RetrievalResult]:
         """Retrieve from one or more ChromaDB collections with full pipeline.
 
@@ -95,6 +96,9 @@ class RetrievalOrchestrator:
             threshold) emits a `RETRIEVAL_MISS` LearningGap.  Internal
             callers (Novelty Gate, etc.) should leave this None to avoid
             self-referential emission.
+        current_lessons_only : bool
+            Leave out lessons that were replaced or withdrawn. For what goes
+            into a prompt.
         """
         if not query or not collections:
             if task_id is not None:
@@ -121,6 +125,9 @@ class RetrievalOrchestrator:
 
         if not raw_results:
             return []
+
+        if current_lessons_only:
+            raw_results = self._drop_outdated_lessons(raw_results)
 
         # Step 3: Deduplicate by text content hash.
         deduped = self._deduplicate(raw_results)
@@ -292,9 +299,33 @@ class RetrievalOrchestrator:
             where_filter=(where or None),
             min_score=min_score,
             task_id=task_id,
+            current_lessons_only=True,
         )
 
     # ── Internals ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _drop_outdated_lessons(results: list[dict]) -> list[dict]:
+        """Leave out lessons whose status in the index is not the one on their
+        passage, and those that the index does not have."""
+        def lesson(doc: dict) -> str:
+            return doc["metadata"].get("skill_record_id") or ""
+
+        lessons = sorted({lesson(doc) for doc in results} - {""})
+        if not lessons:
+            return results
+        try:
+            from app.self_improvement.integrator import lesson_statuses
+            statuses = lesson_statuses(lessons)
+        except Exception:
+            logger.warning("retrieval.orchestrator: lessons are left out, "
+                           "their index cannot be read", exc_info=True)
+            statuses = {}
+        return [
+            doc for doc in results
+            if not lesson(doc)
+            or statuses.get(lesson(doc)) == doc["metadata"].get("status")
+        ]
 
     def _parallel_retrieve(
         self,

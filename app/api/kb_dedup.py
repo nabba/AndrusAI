@@ -36,7 +36,7 @@ import asyncio
 import contextvars
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
@@ -93,18 +93,20 @@ class DuplicateMatch:
 # ── One upload at a time ──────────────────────────────────────────────────
 
 _T = TypeVar("_T")
-_UNDER_WAY: set[asyncio.Task] = set()
+# One for each library that takes uploads, so none of them waits for a thread.
+_WRITERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="kb-write")
 
 
 async def in_turn(
-    library: str, work: Callable[..., Awaitable[_T]], *args: Any, **kwargs: Any,
+    library: str, work: Callable[..., Coroutine[Any, Any, _T]], *args: Any, **kwargs: Any,
 ) -> _T:
     """Do ``work`` in the library's ``library_store.text_turn``, which the queue
     pollers and re-reading a folder take too. Waits without blocking others.
 
     A request that is cancelled while it waits does nothing. Once begun, the
     work is finished: a thread that is storing a text cannot be stopped, and
-    must not go on in the turn of the next one.
+    must not go on in the turn of the next one. So it has an event loop of its
+    own, which goes on when the request, or the whole gateway, is stopped.
     """
     from app.memory.library_store import text_turn
 
@@ -114,16 +116,15 @@ async def in_turn(
     while not turn.acquire(blocking=False):
         await asyncio.sleep(0.05)
 
-    async def finish() -> _T:
-        try:
-            return await work(*args, **kwargs)
-        finally:
-            turn.release()
-
-    task = asyncio.create_task(finish())
-    _UNDER_WAY.add(task)      # the event loop itself does not keep it
-    task.add_done_callback(_UNDER_WAY.discard)
-    return await asyncio.shield(task)
+    context = contextvars.copy_context()
+    try:
+        done = _WRITERS.submit(
+            context.run, lambda: asyncio.run(work(*args, **kwargs)))
+    except BaseException:     # the program is ending
+        turn.release()
+        raise
+    done.add_done_callback(lambda _: turn.release())
+    return await asyncio.wrap_future(done)
 
 
 _READERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="kb-read-again")
