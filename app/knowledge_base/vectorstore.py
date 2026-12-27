@@ -148,7 +148,7 @@ class KnowledgeStore:
         from app.memory.library_store import matching_ids, replace_passages
 
         def old_ids() -> list[str]:
-            ids = matching_ids(self._collection, {"source_path": source})
+            ids = matching_ids("knowledge", self._collection, {"source_path": source})
             if replaces:
                 ids += self._ids_by_name(replaces)
             if ids:
@@ -210,7 +210,7 @@ class KnowledgeStore:
         replace_passages(
             "knowledge", self._collection,
             lambda: matching_ids(
-                self._collection, {"source_path": f"manual://{source_name}"}),
+                "knowledge", self._collection, {"source_path": f"manual://{source_name}"}),
             [c.chunk_id for c in chunks],
             [c.text for c in chunks],
             [c.metadata for c in chunks],
@@ -235,7 +235,7 @@ class KnowledgeStore:
 
         self._ensure_collection()
         ids = (
-            matching_ids(self._collection, {"source_path": source})
+            matching_ids("knowledge", self._collection, {"source_path": source})
             or self._ids_by_name(source)
         )
         removed = delete_passages("knowledge", self._collection, ids)

@@ -301,8 +301,8 @@
       "size": 22905
     },
     "app/subia/loop.py": {
-      "sha256": "95542c98076f9061c62feae1079257b6174a35d6b0db4aaa1bf8fc6a4aef43a6",
-      "size": 57895
+      "sha256": "d20f9f99f4c6dbd18688fe792a84347c2e8b598b125d5e7289cdc436a31d2025",
+      "size": 57676
     },
     "app/subia/memory/__init__.py": {
       "sha256": "f0074922981104b9498b0b4fccd4ffcb071e9951d6797cd147f302ba4354df8d",

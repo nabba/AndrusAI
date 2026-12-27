@@ -64,24 +64,9 @@ class TensionStore:
         metadata.setdefault("epistemic_status", "unresolved/dialectical")
         metadata.setdefault("resolution_status", "unresolved")
 
-        from app.memory.chromadb_manager import embed
+        from app.memory.library_store import add_entry
         try:
-            self._collection.add(
-                documents=[text],
-                metadatas=[metadata],
-                embeddings=[embed(text)],
-                ids=[tension_id],
-            )
-            # PROGRAM §56 — source ledger dual-write.
-            try:
-                from app.memory.source_ledger import hook_collection_add
-                hook_collection_add(
-                    "tensions", self.collection_name,
-                    [tension_id], [text], [metadata],
-                )
-            except Exception:
-                logger.debug("TensionsStore: source_ledger hook failed", exc_info=True)
-            return True
+            return add_entry("tensions", self._collection, tension_id, text, metadata)
         except Exception as e:
             logger.error("Failed to add tension: %s", e)
             return False

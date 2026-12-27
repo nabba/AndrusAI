@@ -384,9 +384,7 @@ class SubIALoop:
         if loop_type == "compressed":
             result.total_elapsed_ms = (self._now() - t_start) * 1000.0
             result.within_budget = result.total_elapsed_ms <= budget_ms
-            self.kernel.loop_count += 1
-            self.kernel.touch()
-            self._persist_kernel()
+            self._close_cycle()
             return result
 
         # Step 10: CONSOLIDATE (Phase 7 — dual-tier memory)
@@ -401,31 +399,26 @@ class SubIALoop:
         # Step 11: REFLECT (periodic narrative audit — placeholder)
         self._run(result, "11_reflect", self._step_reflect)
 
-        # Advance kernel cycle
-        self.kernel.loop_count += 1
-        self.kernel.touch()
-
-        # Advance gate cycles when available
-        for obj, attr in (
-            (self._gate, "advance_cycle"),
-            (self._predictive_layer, "advance_cycle"),
-        ):
-            fn = getattr(obj, attr, None) if obj is not None else None
-            if callable(fn):
-                try:
-                    fn()
-                except Exception:
-                    logger.debug("advance_cycle raised", exc_info=True)
-
-        # Persist kernel after each full post_task so restarts resume
-        # from the most recent CIL state. Throttled by loop-count modulo
-        # so we don't write the markdown file on every compressed call —
-        # the compressed path already returned earlier.
-        self._persist_kernel()
+        self._close_cycle()
 
         result.total_elapsed_ms = (self._now() - t_start) * 1000.0
         result.within_budget = result.total_elapsed_ms <= budget_ms
         return result
+
+    def _close_cycle(self) -> None:
+        """End a cycle, full or compressed. The scene moves on in both, or a
+        run of small tasks would leave it full of what came first."""
+        self.kernel.loop_count += 1
+        self.kernel.touch()
+        for part in (self._gate, self._predictive_layer):
+            advance = getattr(part, "advance_cycle", None)
+            if callable(advance):
+                try:
+                    advance()
+                except Exception:
+                    logger.debug("advance_cycle raised", exc_info=True)
+        # After each task, so that a restart resumes from the latest state.
+        self._persist_kernel()
 
     # ── Step implementations ──────────────────────────────────────
 

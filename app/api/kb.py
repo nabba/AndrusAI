@@ -49,7 +49,7 @@ def _stamp_content_hash(collection, source_name: str, content_hash: str) -> None
     try:
         from app.memory.library_store import matching_ids, update_labels
         update_labels("knowledge", collection,
-                      matching_ids(collection, {"source": source_name}),
+                      matching_ids("knowledge", collection, {"source": source_name}),
                       {"content_hash": content_hash})
     except Exception:
         logger.debug(

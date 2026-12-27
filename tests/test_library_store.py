@@ -17,6 +17,7 @@ import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -484,19 +485,19 @@ def _journal_upload(text: str) -> None:
     asyncio.run(upload_entry(text, "interaction_narrative", "user", "neutral"))
 
 
-def _episode(text: str) -> None:
+def _episode(text: str) -> str | None:
     from app.affect import episodes
     event = SimpleNamespace(ts="2026-12-27T10:00:00+00:00", valence=0.0, arousal=0.0,
                             controllability=0.0, attractor="calm", kind="shift", detail="")
     with pytest.MonkeyPatch.context() as model:
         model.setattr(episodes, "_generate_narrative", lambda _prompt: text)
         model.setattr(episodes, "_touch_last_flush", lambda: None)
-        assert episodes.synthesize_and_store(events=[event])
+        return episodes.synthesize_and_store(events=[event])
 
 
-def _chapter(text: str) -> None:
+def _chapter(text: str) -> str | None:
     from app.affect.narrative import _store_chapter
-    assert _store_chapter({"narrative": text}, [])
+    return _store_chapter({"narrative": text}, [])
 
 
 def _pattern_upload(text: str) -> None:
@@ -521,7 +522,6 @@ def _tension_detector(text: str) -> None:
 
 @pytest.mark.parametrize("library, write", [
     ("experiential", _journal), ("experiential", _journal_upload),
-    ("experiential", _episode), ("experiential", _chapter),
     ("aesthetics", _pattern_upload), ("tensions", _tension_upload),
     ("tensions", _tension_tool), ("tensions", _tension_detector),
 ])
@@ -550,23 +550,50 @@ def test_two_entries_of_the_same_second_are_both_kept(workspace, monkeypatch, li
     assert "The first one" in kept and "The second one" in kept
 
 
-@pytest.mark.parametrize("write", [_episode, _chapter])
-def test_an_entry_and_its_file_have_the_same_name(workspace, monkeypatch, write):
-    """These writers name an entry by the second and save a file of that name."""
+@pytest.mark.parametrize("write, module", [
+    (_episode, "app.affect.episodes"), (_chapter, "app.affect.narrative")])
+def test_an_entry_does_not_take_the_name_of_another(workspace, monkeypatch, write, module):
+    """These writers name an entry by the second and save a file of that name.
+    The second one is lost, but it is not reported as written, and the first
+    one keeps its name and its file."""
     from app.experiential import config, vectorstore
 
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return cls(2026, 12, 27, 10, 0, 0, tzinfo=tz)
+
     folder = workspace.root / "files"
+    monkeypatch.setattr(importlib.import_module(module), "datetime", Clock)
     monkeypatch.setattr(config, "ENTRIES_DIR", str(folder))
     store = _open("experiential", workspace.root)
     monkeypatch.setattr(vectorstore, "get_store", lambda: store)
 
-    for text in ("The first one", "The second one"):
-        write(text)
+    name = write("The first one")
+    assert name and write("The second one") is None
 
-    stored = store._collection.get()
-    files = {file.stem: file.read_text() for file in folder.glob("*.md")}
-    assert len(files) == 2 and files.keys() == set(stored["ids"])
-    assert all(text in files[name] for name, text in zip(stored["ids"], stored["documents"]))
+    (kept,), (file,) = _texts(store), folder.glob("*.md")
+    assert file.stem == name and store._collection.get()["ids"] == [name]
+    assert "The first one" in kept and "The first one" in file.read_text()
+
+
+def test_planting_the_tensions_again_leaves_a_resolved_one_resolved(workspace, monkeypatch):
+    from app.memory.library_store import update_labels
+    from app.memory.source_ledger import replay_kb
+    from app.tensions import seed, vectorstore
+
+    store = _open("tensions", workspace.root)
+    monkeypatch.setattr(vectorstore, "get_store", lambda: store)
+    monkeypatch.setattr(seed, "SEED_TENSIONS", seed.SEED_TENSIONS[:1])
+    (name,) = [tension.tension_id for tension in seed.SEED_TENSIONS]
+    assert seed.seed()["emitted"] == 1
+    update_labels("tensions", store._collection, [name], {"resolution_status": "resolved"})
+
+    assert seed.seed()["errors"] == 0
+    replay_kb("tensions")
+
+    (labels,) = store._collection.get(ids=[name])["metadatas"]
+    assert labels["resolution_status"] == "resolved"
 
 
 @pytest.mark.parametrize("name, module, constant", [
@@ -1207,6 +1234,22 @@ def test_a_text_deleted_through_the_queue_does_not_come_back(workspace, queue, l
     assert _replayed(kb, name) == set()
 
 
+def test_a_worker_process_waits_for_the_turn_too(workspace, monkeypatch):
+    """It reads the books in again, while the gateway takes uploads."""
+    from app.memory import library_store
+
+    here = library_store.text_turn("fiction")
+    monkeypatch.setattr(library_store, "_TURNS", {})   # it has locks of its own
+    there = library_store.text_turn("fiction")
+    with here:
+        assert not there.acquire(blocking=False)
+        assert not there.acquire(timeout=0.1)
+    with there:
+        assert not here.acquire(blocking=False)
+    with library_store.text_turn("philosophy"), here:
+        pass
+
+
 @pytest.mark.parametrize("library, route", [
     ("episteme", "app.episteme.api.reingest"),
     ("philosophy", "app.philosophy.api.reingest_all"),
@@ -1271,11 +1314,38 @@ def test_reading_a_folder_again_skips_a_text_deleted_meanwhile(
             store._collection.get()["metadatas"]} == set(left)
 
 
-@pytest.mark.parametrize("library, add", [
+ADD_ONE = pytest.mark.parametrize("library, add", [
     ("experiential", lambda s: s.add_entry("kept", {"entry_type": "x"}, "one")),
     ("aesthetics", lambda s: s.add_pattern("kept", {"pattern_type": "x"}, "one")),
     ("tensions", lambda s: s.add_tension("kept", {"tension_type": "x"}, "one")),
 ])
+
+
+@ADD_ONE
+def test_an_entry_deleted_before_it_is_noted_stays_deleted(
+        workspace, monkeypatch, library, add):
+    from app.memory import source_ledger
+    from app.memory.library_store import delete_passages
+
+    store = _open(library, workspace.root)
+    note = source_ledger.hook_collection_add
+    deletion = threading.Thread(
+        target=delete_passages, args=(library, store._collection, ["one"]))
+
+    def delete_first(*row: Any) -> int:
+        deletion.start()
+        deletion.join(timeout=0.3)
+        return note(*row)
+
+    monkeypatch.setattr(source_ledger, "hook_collection_add", delete_first)
+    assert add(store)
+    deletion.join(timeout=10)
+
+    assert _texts(store) == set()
+    assert _replayed(library, store._collection.name) == set()
+
+
+@ADD_ONE
 def test_an_entry_is_only_deleted_if_the_ledger_can_note_it(
         workspace, monkeypatch, library, add):
     fastapi = pytest.importorskip("fastapi")
@@ -1644,13 +1714,30 @@ def test_a_worker_replaces_a_text_twice_before_the_gateway_has_the_first(worker)
     for version in ("first", "second"):
         replace_passages(
             "philosophy", worker.collection,
-            lambda: matching_ids(worker.collection, where),
+            lambda: matching_ids("philosophy", worker.collection, where),
             [f"id-{version}"], [version], [where])
     worker.settle()
 
     _daily_pass()
 
     assert _texts(worker.store) == {"second"}
+
+
+@pytest.mark.parametrize("new", [[], ["new"]])
+def test_the_gateway_replaces_what_a_worker_has_only_just_written(worker, new):
+    from app.memory.library_store import matching_ids, replace_passages, write_passages
+
+    where = {"source_file": "a.md"}
+    worker.gateway.replays = False
+    write_passages("philosophy", worker.collection, ["p1"], ["old"], [where])
+    worker.settle()
+
+    stored = worker.store._collection
+    replace_passages("philosophy", stored, lambda: matching_ids("philosophy", stored, where),
+                     [f"p-{text}" for text in new], new, [where] * len(new))
+    _daily_pass()
+
+    assert _texts(worker.store) == set(new)
 
 
 def test_a_replay_does_not_wait_for_a_worker(worker):
@@ -1688,7 +1775,7 @@ def test_two_workers_replace_a_text_at_the_same_time(worker, monkeypatch):
     both_looked = threading.Barrier(2)
 
     def find_old() -> list[str]:
-        found = matching_ids(worker.collection, where)
+        found = matching_ids("philosophy", worker.collection, where)
         with contextlib.suppress(threading.BrokenBarrierError):
             both_looked.wait(timeout=0.3)
         return found

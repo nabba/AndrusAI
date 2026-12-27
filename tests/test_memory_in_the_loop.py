@@ -383,6 +383,21 @@ def test_old_items_fade_in_the_live_scene():
         WorkspaceItem(item_id="new", content="new", salience_score=0.5)).admitted
 
 
+@pytest.mark.parametrize("operation", ["task_execute", "routine_query"])
+def test_the_scene_fades_after_every_task(tiers, operation):
+    gate = CompetitiveGate(capacity=5, fade=True)
+    gate.evaluate(WorkspaceItem(item_id="old", content="old", salience_score=0.9))
+    loop = _loop(tiers, scene_gate=gate)
+
+    for _ in range(3):
+        loop.pre_task(agent_role="researcher", task_description="t", operation_type=operation)
+        loop.post_task(agent_role="researcher", task_description="t", operation_type=operation)
+
+    (old,) = [item for item in gate.active_items if item.item_id == "old"]
+    assert old.salience_score < 0.9
+    assert old.cycles_in_workspace == 3
+
+
 def test_a_displaced_item_does_not_outlast_the_one_that_displaced_it():
     gate = CompetitiveGate(capacity=1, fade=True)
     gate.evaluate(WorkspaceItem(item_id="old", content="old", salience_score=0.6))

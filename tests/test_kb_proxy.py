@@ -124,8 +124,8 @@ def test_looking_up_what_to_delete_does_not_fail_quietly(monkeypatch):
     col = kb_proxy._ProxyCollection("episteme", "episteme_research")
     monkeypatch.setattr(kb_proxy, "_internal_post", lambda *a, **k: None)
     with pytest.raises(RuntimeError):
-        matching_ids(col, {"source_file": "a.md"})
+        matching_ids("episteme", col, {"source_file": "a.md"})
 
     monkeypatch.setattr(kb_proxy, "_internal_post",
                         lambda *a, **k: {"result": {"ids": ["p1"]}})
-    assert matching_ids(col, {"source_file": "a.md"}) == ["p1"]
+    assert matching_ids("episteme", col, {"source_file": "a.md"}) == ["p1"]

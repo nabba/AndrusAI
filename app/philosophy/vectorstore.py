@@ -104,7 +104,7 @@ class PhilosophyStore:
             return 0
         return replace_passages(
             "philosophy", self._collection,
-            lambda: matching_ids(self._collection, {"source_file": source_file}),
+            lambda: matching_ids("philosophy", self._collection, {"source_file": source_file}),
             passage_ids("phil", source_file, chunks), chunks, metadatas,
         )
 
@@ -189,7 +189,7 @@ class PhilosophyStore:
         """Remove all chunks from a specific source file."""
         from app.memory.library_store import delete_passages, matching_ids
 
-        ids = matching_ids(self._collection, {"source_file": source_file})
+        ids = matching_ids("philosophy", self._collection, {"source_file": source_file})
         removed = delete_passages("philosophy", self._collection, ids)
         logger.info("Removed %d chunks from '%s'", removed, source_file)
         return removed

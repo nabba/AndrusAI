@@ -63,24 +63,9 @@ class AestheticStore:
 
         metadata.setdefault("epistemic_status", "evaluative/subjective")
 
-        from app.memory.chromadb_manager import embed
+        from app.memory.library_store import add_entry
         try:
-            self._collection.add(
-                documents=[text],
-                metadatas=[metadata],
-                embeddings=[embed(text)],
-                ids=[pattern_id],
-            )
-            # PROGRAM §56 — source ledger dual-write.
-            try:
-                from app.memory.source_ledger import hook_collection_add
-                hook_collection_add(
-                    "aesthetics", self.collection_name,
-                    [pattern_id], [text], [metadata],
-                )
-            except Exception:
-                logger.debug("AestheticsStore: source_ledger hook failed", exc_info=True)
-            return True
+            return add_entry("aesthetics", self._collection, pattern_id, text, metadata)
         except Exception as e:
             logger.error("Failed to add aesthetic pattern: %s", e)
             return False

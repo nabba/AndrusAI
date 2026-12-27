@@ -67,26 +67,9 @@ class ExperientialStore:
         # Ensure immutable epistemic status.
         metadata.setdefault("epistemic_status", "subjective/phenomenological")
 
-        from app.memory.chromadb_manager import embed
-        from app.memory.library_store import library_lock, write_passages
-        ids, texts, labels = [entry_id], [text], [metadata]
+        from app.memory.library_store import add_entry
         try:
-            embed(text)  # can take a while: once kept there, not in the lock
-            with library_lock("experiential"):
-                # Some writers name an entry by the second, and save a file of
-                # that name next. An earlier entry that has it gets another.
-                earlier = self._collection.get(
-                    ids=[entry_id], include=["documents", "metadatas"])
-                if any(kept != text for kept in earlier.get("documents") or []):
-                    ids.append(f"{entry_id}_{uuid.uuid4().hex[:8]}")
-                    texts += earlier["documents"]
-                    labels += earlier["metadatas"]
-                write_passages("experiential", self._collection, ids, texts, labels)
-                for name in ids[1:]:
-                    file = Path(config.ENTRIES_DIR) / f"{entry_id}.md"
-                    if file.exists():
-                        file.replace(file.with_name(f"{name}.md"))
-            return True
+            return add_entry("experiential", self._collection, entry_id, text, metadata)
         except Exception as e:
             logger.error("Failed to add journal entry: %s", e)
             return False

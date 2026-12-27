@@ -106,7 +106,7 @@ def remove_book(filename: str) -> int:
     from app.memory.library_store import delete_passages, matching_ids
 
     col = _get_collection()
-    removed = delete_passages("memory", col, matching_ids(col, {"source_file": filename}))
+    removed = delete_passages("memory", col, matching_ids("memory", col, {"source_file": filename}))
     # A file left behind would bring the book back when the folder is read again.
     for file in _book_files(filename):
         file.unlink(missing_ok=True)

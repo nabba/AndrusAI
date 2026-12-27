@@ -23,22 +23,24 @@ What the owner deletes goes through ``delete_passages``. Automatic pruning
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 logger = logging.getLogger(__name__)
 
 _LOCKS: dict[str, threading.RLock] = {}
 _CHANGES: dict[str, threading.RLock] = {}
-_TURNS: dict[str, threading.Lock] = {}
+_TURNS: dict[str, _Turn] = {}
 _LOCKS_GUARD = threading.Lock()
 
 COSINE: dict[str, str] = {"hnsw:space": "cosine"}
@@ -150,8 +152,60 @@ def replay_lock(kb: str) -> threading.RLock:
         return _LOCKS.setdefault(kb, threading.RLock())
 
 
-def text_turn(library: str) -> threading.Lock:
-    """Let one change of a text and its file at a time into a library.
+class _Turn:
+    """A lock that other processes see too. It can be asked for without
+    waiting, and given back by another thread than the one that took it."""
+
+    def __init__(self, library: str) -> None:
+        self._library = library
+        self._lock = threading.Lock()
+        self._file: IO[str] | None = None
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        end = time.monotonic() + timeout if timeout >= 0 else float("inf")
+        while not self._take():
+            if not blocking or time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def _take(self) -> bool:
+        from app.memory.source_ledger import ledger_path
+
+        if not self._lock.acquire(blocking=False):
+            return False
+        file = None
+        try:
+            path = ledger_path("memory").with_name(f".{self._library}.turn.lock")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            file = path.open("w")
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            file.close()
+            self._lock.release()
+            return False
+        except OSError:
+            logger.error("library_store: other processes do not see the turn of %s",
+                         self._library, exc_info=True)
+        self._file = file
+        return True
+
+    def release(self) -> None:
+        if self._file is not None:   # closing it frees the lock
+            self._file.close()
+            self._file = None
+        self._lock.release()
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *_error: object) -> None:
+        self.release()
+
+
+def text_turn(library: str) -> _Turn:
+    """Let one change of a text and its file at a time into a library, from
+    any process.
 
     Held from the duplicate check until the file is saved, and while a file is
     read in again. Otherwise the file of one version could end up beside the
@@ -162,7 +216,7 @@ def text_turn(library: str) -> threading.Lock:
     before ``library_lock``, never after it, and not twice by one caller.
     """
     with _LOCKS_GUARD:
-        return _TURNS.setdefault(library, threading.Lock())
+        return _TURNS.setdefault(library, _Turn(library))
 
 
 class NothingToStore(ValueError):
@@ -201,6 +255,25 @@ def remove_file(folder: Path, filename: str) -> None:
     file it ends in belongs to another text."""
     if Path(filename).name == filename:
         (folder / filename).unlink(missing_ok=True)
+
+
+def add_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> bool:
+    """Store a new entry. An entry that is there already stays as it is.
+
+    False if another text has the name. ChromaDB would drop the new one without
+    a word, and whoever chose the name would refer to the other text by it.
+    """
+    from app.memory.chromadb_manager import embed
+
+    embed(text)   # can take a while; once done it is remembered, and not in the lock
+    with library_lock(kb):
+        earlier = (col.get(ids=[entry_id], include=["documents"]) or {}).get("documents")
+        if earlier and earlier[0] != text:
+            logger.error("library_store: not stored, %s has another entry %s", kb, entry_id)
+            return False
+        if not earlier:
+            write_passages(kb, col, [entry_id], [text], [labels])
+    return True
 
 
 def write_passages(
@@ -256,12 +329,17 @@ def replace_passages(
     return len(ids)
 
 
-def matching_ids(col: Any, where: dict) -> list[str]:
-    """Ids of the passages whose labels match ``where``."""
+def matching_ids(kb: str, col: Any, where: dict) -> list[str]:
+    """Ids of the passages whose labels match ``where``, also of those that a
+    worker process has written and the library does not have yet."""
+    from app.memory.source_ledger import surviving_ids, waiting_writes
+
     if _notes_itself(col):
         return col.ids_where(where)
-    found = col.get(where=where, include=[]) or {}
-    return list(found.get("ids") or [])
+    ids = list((col.get(where=where, include=[]) or {}).get("ids") or [])
+    if waiting_writes(kb):
+        ids += surviving_ids(kb, col.name, where)
+    return list(dict.fromkeys(ids))
 
 
 def delete_passages(kb: str, col: Any, ids: list[str]) -> int:
