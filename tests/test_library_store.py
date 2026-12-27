@@ -1346,6 +1346,41 @@ def test_an_entry_deleted_before_it_is_noted_stays_deleted(
 
 
 @ADD_ONE
+def test_an_entry_added_again_after_a_deletion_that_failed_is_noted(
+        workspace, monkeypatch, library, add):
+    from app.memory.library_store import delete_passages
+
+    store = _open(library, workspace.root)
+    assert add(store)
+
+    def fail(**_ids: Any) -> None:
+        raise OSError("the database is locked")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(store._collection, "delete", fail, raising=False)
+        with pytest.raises(OSError):
+            delete_passages(library, store._collection, ["one"])
+    assert _texts(store) == {"kept"} and _replayed(library, store._collection.name) == set()
+
+    assert add(store)
+    assert _replayed(library, store._collection.name) == {"one"}
+
+
+@pytest.mark.parametrize("library", ["episteme", "philosophy", "experiential"])
+def test_an_added_text_does_not_take_the_name_of_another(workspace, library):
+    store = _open(library, workspace.root)
+    name = store._collection.name
+    store.add_documents(["the first"], [{"n": 1}], ids=["one"])
+
+    with pytest.raises(ValueError, match="one"):
+        store.add_documents(["the second", "a new one"], [{"n": 2}, {"n": 3}],
+                            ids=["one", "two"])
+    assert _texts(store) == {"the first"} and _replayed(library, name) == {"one"}
+
+    assert store.add_documents(["the first"], [{"n": 4}], ids=["one"]) == 1
+
+
+@ADD_ONE
 def test_an_entry_is_only_deleted_if_the_ledger_can_note_it(
         workspace, monkeypatch, library, add):
     fastapi = pytest.importorskip("fastapi")
@@ -1404,12 +1439,12 @@ def test_a_rebuild_does_not_bring_back_what_is_deleted_meanwhile(workspace, monk
 
 
 def test_a_rebuild_does_not_undo_a_change_made_meanwhile(workspace, monkeypatch):
-    from app.memory.library_store import write_passages
+    from app.memory.library_store import replace_passages
 
     store = _open("philosophy", workspace.root)
 
     def write(text: str) -> None:
-        write_passages("philosophy", store._collection, ["p1"], [text], [{"k": "v"}])
+        replace_passages("philosophy", store._collection, list, ["p1"], [text], [{"k": "v"}])
 
     write("old")
     _replay_while(workspace, monkeypatch, lambda: write("new"))
@@ -1721,6 +1756,39 @@ def test_a_worker_replaces_a_text_twice_before_the_gateway_has_the_first(worker)
     _daily_pass()
 
     assert _texts(worker.store) == {"second"}
+
+
+def test_a_label_change_keeps_that_of_a_worker_the_gateway_has_not_seen(worker):
+    from app.memory.library_store import update_labels, write_passages
+
+    stored = worker.store._collection
+    write_passages("philosophy", stored, ["p1"], ["one"], [{"status": "shadow"}])
+    worker.gateway.replays = False
+    update_labels("philosophy", worker.collection, ["p1"], {"status": "active"})
+    write_passages("philosophy", worker.collection, ["p2"], ["two"], [{"status": "new"}])
+    worker.settle()
+
+    changed = update_labels("philosophy", stored, ["p1", "p2", "p3"], {"read": "yes"})
+    _daily_pass()
+
+    expected = [{"status": "active", "read": "yes"}, {"status": "new", "read": "yes"}]
+    assert changed == expected
+    assert stored.get(ids=["p1", "p2"])["metadatas"] == expected
+
+
+@pytest.mark.parametrize("up", [True, False])
+def test_a_worker_does_not_take_the_name_of_an_entry_it_has_just_written(worker, up):
+    from app.memory.library_store import add_entry
+
+    worker.gateway.up, worker.gateway.replays = up, False
+    add_entry("philosophy", worker.collection, "one", "the first", {"n": 1})
+    with pytest.raises(ValueError, match="one"):
+        add_entry("philosophy", worker.collection, "one", "the second", {"n": 2})
+    worker.settle()
+    worker.gateway.up = worker.gateway.replays = True
+    _daily_pass()
+
+    assert _texts(worker.store) == {"the first"}
 
 
 @pytest.mark.parametrize("new", [[], ["new"]])

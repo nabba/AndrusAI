@@ -288,6 +288,10 @@ def test_a_billion_does_not_confirm_zero(beliefs, pipeline):
     ("€1250", "€1,250"),
     ("€1234.50", "€1,234.50"),
     ("€787 million", "€787,000,000"),
+    ("€787 m", "€787 million"),
+    ("787 M EUR", "€787 million"),
+    ("EUR 1.2 bn", "€1200 million"),
+    ("€1.2 mrd", "€1200 million"),
 ])
 def test_an_amount_is_the_same_however_it_is_written(
         beliefs, pipeline, corrected, repeated):
@@ -465,6 +469,11 @@ def test_an_amount_needs_backing_however_it_is_written(beliefs, pipeline, amount
     ("the price is€0.60", ["€0.60"]),
     ("US$5 and HK$6", ["US$5", "HK$6"]),
     ("it took 5 sek", []),
+    ("On April 14 €787 m was paid", ["€787 m"]),
+    ("787 m EUR, EUR 5 k and $3 B.", ["787 m EUR", "EUR 5 k", "$3 B"]),
+    ("5 m of rope for €9 more", ["€9"]),
+    ("€5 book", ["€5"]),
+    ("€5\nB is next", ["€5"]),
 ])
 def test_an_amount_is_not_mixed_up_with_what_stands_beside_it(text, amounts):
     assert [match[0] for match in amounts_in(text)] == amounts

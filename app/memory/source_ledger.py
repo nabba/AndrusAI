@@ -1625,13 +1625,20 @@ def count_surviving(kb_name: str, max_rows: Optional[int] = None) -> int:
     return sum(1 for row in state.values() if row is not None)
 
 
+def noted_rows(kb_name: str, collection: str) -> dict[str, Optional[tuple[str, dict]]]:
+    """The text and labels each document of ``collection`` has after a full
+    replay, by doc id. None for one that the replay would delete."""
+    state, _ = _fold_ledger_from(ledger_path(kb_name), 0)
+    return {doc_id: row and row[:2]
+            for (name, doc_id), row in state.items() if name == collection}
+
+
 def surviving_ids(kb_name: str, collection: str, where: Optional[dict] = None) -> list[str]:
     """Doc ids a full replay would bring back into ``collection``, or those of
     them that have the labels ``where``."""
-    state, _ = _fold_ledger_from(ledger_path(kb_name), 0)
     return [
-        doc_id for (name, doc_id), row in state.items()
-        if name == collection and row is not None
+        doc_id for doc_id, row in noted_rows(kb_name, collection).items()
+        if row is not None
         and all(row[1].get(key) == value for key, value in (where or {}).items())
     ]
 

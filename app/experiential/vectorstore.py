@@ -69,7 +69,8 @@ class ExperientialStore:
 
         from app.memory.library_store import add_entry
         try:
-            return add_entry("experiential", self._collection, entry_id, text, metadata)
+            add_entry("experiential", self._collection, entry_id, text, metadata)
+            return True
         except Exception as e:
             logger.error("Failed to add journal entry: %s", e)
             return False

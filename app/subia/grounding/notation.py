@@ -137,23 +137,24 @@ CODES = "EUR|USD|GBP|JPY|CHF|SEK|NOK"
 _SYMBOLS = {"€": "EUR", "$": "USD", "US$": "USD", "£": "GBP", "¥": "JPY"}
 _SIGN = rf"(?:[€$£¥]|(?:{CODES})\b)"
 _SCALES = {"thousand": 1e3, "k": 1e3, "million": 1e6, "mln": 1e6, "mio": 1e6,
-           "mn": 1e6, "m": 1e6, "billion": 1e9, "bn": 1e9, "b": 1e9,
-           "trillion": 1e12}
+           "mn": 1e6, "m": 1e6, "billion": 1e9, "bn": 1e9, "mrd": 1e9,
+           "mld": 1e9, "b": 1e9, "trillion": 1e12, "trn": 1e12, "tn": 1e12}
 _SPACE = "[ \u00a0\u202f]"
 
-SCALE = "thousand|million|billion|trillion|mln|mio|mn|bn"
+SCALE = "thousand|million|billion|trillion|mln|mio|mn|bn|mrd|mld|trn|tn"
 
 AMOUNT = re.compile(
     rf"""
     # The end of a day: "in 2022 EUR 787 million", "on April 14 €0.60"
     (?!(?:19|20)\d\d\s+{_SIGN}\s*\d)
     (?!\d{{1,2}}\s+{_SIGN}\s*(?!\d{{1,2}}\.\d{{1,2}}\.\d{{4}})
-       \d[\d.,]*(?:[.,]\d|\s*(?:{SCALE})\b))
+       \d[\d.,]*(?:[.,]\d|\s*(?:{SCALE}|[kmb])\b))
     (?:(?P<before>(?:\b(?-i:[A-Z]{{1,3}}))?[€$£¥]|(?<![\w.,])(?:{CODES}))\s*
        |(?<![\w.,]))
     (?P<number>\d{{1,3}}(?:{_SPACE}\d{{3}})+(?!\d)(?:[.,]\d+)?|\d+(?:[.,]\d+)*)
     (?:\s*(?P<word>{SCALE})\b
-       |(?P<letter>[kmb])\b)?
+       # A letter after a space can be another word, but not beside a currency.
+       |(?:(?(before){_SPACE})|{_SPACE}(?=[kmb]\s*{_SIGN}))?(?P<letter>[kmb])\b)?
     (?:\s*(?P<after>[€$£¥](?!\d)|(?:{CODES})\b))?
     """,
     re.VERBOSE | re.IGNORECASE,

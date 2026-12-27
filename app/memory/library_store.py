@@ -257,23 +257,30 @@ def remove_file(folder: Path, filename: str) -> None:
         (folder / filename).unlink(missing_ok=True)
 
 
-def add_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> bool:
-    """Store a new entry. An entry that is there already stays as it is.
+def rows_now(kb: str, col: Any, ids: list[str]) -> dict[str, tuple[str, dict]]:
+    """The text and labels of those of the passages that exist, also of what a
+    worker process has written and the library does not have yet."""
+    from app.memory.source_ledger import noted_rows, waiting_writes
 
-    False if another text has the name. ChromaDB would drop the new one without
-    a word, and whoever chose the name would refer to the other text by it.
-    """
+    found = col.get(ids=ids, include=["documents", "metadatas"]) or {}
+    stored = dict(zip(found.get("ids") or [], zip(
+        found.get("documents") or [], found.get("metadatas") or [])))
+    if _notes_itself(col) or waiting_writes(kb):
+        stored.update(noted_rows(kb, col.name))
+    return {name: (stored[name][0], stored[name][1] or {})
+            for name in ids if stored.get(name)}
+
+
+def add_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None:
+    """Store a new entry. One that is there already keeps its labels, but is
+    noted again: its deletion may have been noted and then failed."""
     from app.memory.chromadb_manager import embed
 
     embed(text)   # can take a while; once done it is remembered, and not in the lock
     with library_lock(kb):
-        earlier = (col.get(ids=[entry_id], include=["documents"]) or {}).get("documents")
-        if earlier and earlier[0] != text:
-            logger.error("library_store: not stored, %s has another entry %s", kb, entry_id)
-            return False
-        if not earlier:
-            write_passages(kb, col, [entry_id], [text], [labels])
-    return True
+        earlier = rows_now(kb, col, [entry_id]).get(entry_id)
+        write_passages(kb, col, [entry_id], [text],
+                       [(earlier[1] or None) if earlier else labels])
 
 
 def write_passages(
@@ -286,9 +293,19 @@ def write_passages(
     """Embed all passages, then store them and note them in the ledger.
 
     Embedding comes first for the whole text: if it fails, it raises before
-    anything has been written.
+    anything has been written. So it does if another text has one of the ids:
+    whoever refers to that text by it would find this one.
     """
-    return replace_passages(kb, col, list, ids, passages, metadatas)
+    def replace_nothing() -> list[str]:
+        there = rows_now(kb, col, ids)
+        taken = [name for name, passage in zip(ids, passages)
+                 if name in there and there[name][0] != passage]
+        if taken:
+            raise ValueError(f"{kb}: nothing was stored, another text has the id "
+                             + ", ".join(taken))
+        return []
+
+    return replace_passages(kb, col, replace_nothing, ids, passages, metadatas)
 
 
 def replace_passages(
@@ -375,11 +392,11 @@ def update_labels(kb: str, col: Any, doc_ids: list[str], changes: dict) -> list[
     updated: list[dict] = []
     for start in range(0, len(doc_ids), _BATCH):
         with library_lock(kb):
-            found = col.get(ids=doc_ids[start:start + _BATCH], include=["metadatas"]) or {}
-            ids = list(found.get("ids") or [])
-            if not ids:
+            rows = rows_now(kb, col, doc_ids[start:start + _BATCH])
+            if not rows:
                 continue
-            labels = [{**(old or {}), **changes} for old in found["metadatas"]]
+            ids = list(rows)
+            labels = [{**old, **changes} for _, old in rows.values()]
             col.update(ids=ids, metadatas=labels)
             if not _notes_itself(col) and hook_collection_update(
                     kb, col.name, ids, metadatas=labels) < len(ids):

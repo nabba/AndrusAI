@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
 
-from .notation import VAGUE, amount_at, amounts_in, days_in, days_written, today
+from .notation import (
+    SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, today)
 
 
 class ClaimKind(str, Enum):
@@ -256,7 +257,7 @@ _INEXACT_BEFORE = re.compile(
     r"|approximately|nearly|almost|over|under|above|below|rose|fell|gained"
     r"|lost|added|dropped|shed)\s+|~\s*)$", re.IGNORECASE)
 _INEXACT_AFTER = re.compile(
-    r"\s*(?:(?:thousand|million|billion|trillion|mln|mio|mn|bn|[kmb])\b\s*)?"
+    rf"\s*(?:(?:{SCALE}|[kmb])\b\s*)?"
     r"(?:(?:more|less|cheaper|higher|lower|extra|too|off|above|below|over|under"
     r")\b|per\s+(?!share)|(?:to|-|–|/)\s*[€$£¥\d]|and\s+[€$£¥]"
     r"|[,.;]?\s*or\b|\?)", re.IGNORECASE)

@@ -66,7 +66,8 @@ class TensionStore:
 
         from app.memory.library_store import add_entry
         try:
-            return add_entry("tensions", self._collection, tension_id, text, metadata)
+            add_entry("tensions", self._collection, tension_id, text, metadata)
+            return True
         except Exception as e:
             logger.error("Failed to add tension: %s", e)
             return False

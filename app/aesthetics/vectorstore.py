@@ -65,7 +65,8 @@ class AestheticStore:
 
         from app.memory.library_store import add_entry
         try:
-            return add_entry("aesthetics", self._collection, pattern_id, text, metadata)
+            add_entry("aesthetics", self._collection, pattern_id, text, metadata)
+            return True
         except Exception as e:
             logger.error("Failed to add aesthetic pattern: %s", e)
             return False
