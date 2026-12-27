@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Optional
 
@@ -232,6 +232,49 @@ _FORECAST = re.compile(
     re.IGNORECASE)
 
 
+# What an amount of a day is compared with: "as expected", "than analysts
+# expected".
+_COMPARED_WITH_FORECAST = re.compile(
+    r"\b(?:as|than|what)\s+(?:[\w’'-]+\s+){0,3}?"
+    r"(?:expected|forecast|predicted|projected|anticipated|estimated)\b", re.IGNORECASE)
+_CALLED_FORECAST = re.compile(
+    r"\s+(?:is|was|were|(?:has|had)\s+been|being)\s+(?:[\w’'-]+\s+){0,2}?"
+    r"(?:expected|forecast|predicted|projected|anticipated|estimated?|targeted)\b",
+    re.IGNORECASE)
+
+
+def _is_forecast(text: str, day: str, question: str) -> bool:
+    """Whether a text gives a forecast.
+
+    With a day in it, the words before the amount tell: "the price was €0.65,
+    which could explain it" is about that day. Without any day, it is in doubt
+    as soon as it speaks of the future. When only the question names a day, a
+    target is a wrong answer to it, unless it asks for one.
+    """
+    if not days_in(text):
+        return bool(_FORECAST.search(text) and (not day or _FORECAST.search(question)))
+    amount = next(iter(amounts_in(text)), None)
+    before = _COMPARED_WITH_FORECAST.sub(" ", text[:amount.start()] if amount else text)
+    return bool(_FORECAST.search(before)
+                or (amount and _CALLED_FORECAST.match(text, amount.end())))
+
+
+_PER_SHARE = re.compile(r"\s*(?:(?:per|a|each)\s+|/\s*)share\b", re.IGNORECASE)
+
+
+def is_per_share(text: str, span: tuple[int, int]) -> bool:
+    """Whether the amount is said to be for one share: "€0.20 per share"."""
+    return bool(_PER_SHARE.match(text, span[1]))
+
+
+def for_one_share(figure: Figure) -> Figure:
+    """What "profit" is in "profit was €0.20 per share". A price is that anyway."""
+    if figure.topic == "share_price" or figure.measure == "eps" \
+            or figure.measure.endswith("per_share"):
+        return figure
+    return replace(figure, measure=f"{figure.measure}_per_share")
+
+
 def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     """Which figure is meant, from the first of the texts that says so, and
     last from the question. None unless it is clear.
@@ -244,7 +287,7 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     day = _first_said(days_in(text) for text in [*texts, question])
     if not about or not subject or day in (None, VAGUE):
         return None
-    if not day and any(_FORECAST.search(text) for text in texts[:-1]):
+    if any(_is_forecast(text, day, question) for text in texts[:-1]):
         return None
     # Said without a day, it is about the day it is said.
     return Figure(*about, subject, day or today().isoformat())
@@ -298,8 +341,10 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
             len(amounts_in(sentence)) == 1
             and topics_in(sentence) and subjects_in(sentence)
             and (days_in(sentence) or not days_in(text))))
-        figures.append((
-            amount, figure_meant([sentence, text], question) if clear else None))
+        figure = figure_meant([sentence, text], question) if clear else None
+        if figure and is_per_share(text, amount.span()):
+            figure = for_one_share(figure)
+        figures.append((amount, figure))
     return figures
 
 

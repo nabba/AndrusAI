@@ -117,12 +117,20 @@ _COSINE_IN_MEMORY = frozenset({
 })
 
 
-def collection_options(kb_name: str, collection: str) -> dict:
+def collection_options(
+    kb_name: str, collection: str, first_labels: Optional[dict] = None,
+) -> dict:
     """Options to create a collection again with, so that it is searched as
-    before. Without the cosine distance relevant passages score too low."""
+    before. Without the cosine distance relevant passages score too low.
+
+    ``first_labels`` are the labels of its first passage. The memory of a
+    single agent or task has no fixed name, and is by cosine if the memory
+    platform started it. That labels what it stores.
+    """
     from app.memory.library_store import COSINE
 
-    by_cosine = kb_name != "memory" or collection in _COSINE_IN_MEMORY
+    by_cosine = (kb_name != "memory" or collection in _COSINE_IN_MEMORY
+                 or "memory_space" in (first_labels or {}))
     return {"metadata": dict(COSINE)} if by_cosine else {}
 
 
@@ -1193,7 +1201,8 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
         if col_name not in result.collections_seen:
             result.collections_seen.append(col_name)
         try:
-            col = client.get_or_create_collection(col_name, **collection_options(kb_name, col_name))
+            col = client.get_or_create_collection(
+                col_name, **collection_options(kb_name, col_name, rows[0][2]))
         except Exception as exc:
             logger.warning(
                 "source_ledger.replay_kb: collection %s open failed: %s",

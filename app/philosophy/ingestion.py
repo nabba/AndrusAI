@@ -258,9 +258,9 @@ def save_text(text: str, filename: str, **labels: str) -> int:
 
     Raises ``NothingToStore`` if there is no passage to store.
     """
-    from app.memory.library_store import NothingToStore, file_once_stored
+    from app.memory.library_store import NothingToStore, saved_file
 
-    with file_once_stored(Path(config.TEXTS_DIR) / filename, text):
+    with saved_file(Path(config.TEXTS_DIR) / filename, text):
         added = ingest_text(text=text, filename=filename, **labels)
         if not added:
             raise NothingToStore

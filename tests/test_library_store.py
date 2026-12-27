@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
 import hashlib
 import importlib
+import json
 import logging
 import os
 import subprocess
@@ -617,6 +619,36 @@ def test_rebuilt_main_memory_measures_distance_as_before(workspace, name, module
     assert space == ("cosine" if module else None)
 
 
+@pytest.mark.parametrize("by_platform", [True, False])
+@pytest.mark.parametrize("way", ["replay", "snapshot", "import"])
+def test_an_agents_own_memory_measures_distance_as_before(workspace, by_platform, way):
+    """The memory platform creates it by cosine, the scoped memory does not.
+    Its name does not say which of the two did."""
+    from app.dr.import_kbs import _restore_chromadb_from_jsonl
+    from app.memory import chromadb_rebuild as rebuild
+    from app.memory.source_ledger import append_row, replay_kb
+
+    name = "scope_agent_researcher"
+    labels = {"memory_space": "operational.agent_private"} if by_platform else {"agent": "r"}
+    row = {"id": "a", "document": "a text", "metadata": labels, "embedding": [0.1] * DIM}
+    client = workspace.manager.get_client()
+    if way == "replay":
+        append_row("memory", name, "a", "a text", labels)
+        replay_kb("memory")
+    elif way == "snapshot":
+        snapshot = workspace.root / "snapshot.jsonl.gz"
+        with gzip.open(snapshot, "wt") as file:
+            file.write(json.dumps(row) + "\n")
+        assert rebuild.restore_from_snapshot(snapshot, "memory", name, workspace.root).ok
+    else:
+        restored = workspace.root / "restored" / "memory"
+        assert _restore_chromadb_from_jsonl(restored, name, [json.dumps(row)]) == 1
+        client = importlib.import_module("chromadb").PersistentClient(path=str(restored))
+
+    space = (client.get_collection(name).metadata or {}).get("hnsw:space")
+    assert space == ("cosine" if by_platform else None)
+
+
 # ── Uploading fiction again ──────────────────────────────────────────
 
 
@@ -1063,18 +1095,38 @@ def test_a_text_whose_file_cannot_be_saved_replaces_nothing(
     assert [f.name for f in file.parent.iterdir()] == ["guide.md"]
 
 
-def test_the_draft_of_a_book_lies_on_the_disk_of_the_library(workspace, upload, monkeypatch):
-    """Then moving it there cannot fail for want of space."""
-    from app import fiction_inspiration as fiction
+@pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction"])
+def test_a_text_whose_file_cannot_be_replaced_replaces_nothing(
+        workspace, upload, library, monkeypatch):
+    """A file that is mounted on its own can be written to, but not replaced."""
+    from fastapi import HTTPException
 
-    drafts: list[Path] = []
-    ingest_book = fiction.ingest_book
-    monkeypatch.setattr(fiction, "ingest_book",
-                        lambda path, *args: drafts.append(path) or ingest_book(path, *args))
+    file = workspace.root / f"{library}_texts" / "guide.md"
+    asyncio.run(upload(library, "apples"))
+    before = file.read_text(), _passages(workspace, library)
+    replace = Path.replace
 
-    asyncio.run(upload("fiction", "apples"))
+    def busy(source: Path, target: Path) -> Path:
+        if Path(target) == file:
+            raise OSError(16, "Device or resource busy")
+        return replace(source, target)
 
-    assert drafts[0].parent.parent == workspace.root.parent
+    with monkeypatch.context() as mounted, pytest.raises(HTTPException):
+        mounted.setattr(Path, "replace", busy)
+        asyncio.run(upload(library, "pears", overwrite=True))
+
+    assert (file.read_text(), _passages(workspace, library)) == before
+    assert [f.name for f in file.parent.iterdir()] == ["guide.md"]
+
+
+def test_a_first_upload_that_is_not_stored_leaves_no_file(workspace, upload):
+    from fastapi import HTTPException
+
+    workspace.break_embedding()
+    for library in ("episteme", "philosophy", "fiction"):
+        with pytest.raises(HTTPException):
+            asyncio.run(upload(library, "apples"))
+        assert list((workspace.root / f"{library}_texts").iterdir()) == []
 
 
 @pytest.mark.parametrize("library", ["episteme", "philosophy", "fiction", "knowledge"])

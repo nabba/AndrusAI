@@ -10,7 +10,6 @@ Mounted in main.py as: app.include_router(fiction_router)
 import asyncio
 import logging
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -61,33 +60,24 @@ def _book_files(filename: str) -> list[Path]:
 
 
 def save_book(text: str, filename: str, replaces: str | None = None) -> int:
-    """Store a book's passages and then its file. Call it in ``text_turn``.
+    """Store a book's file and its passages. Call it in ``text_turn``.
 
     An earlier version, and the book in the file ``replaces`` if given, goes
     once the new text is stored. Raises ``NothingToStore`` if there is no
     passage to store.
     """
     from app.fiction_inspiration import _get_collection, ingest_book
-    from app.memory.library_store import NothingToStore, note_stored
+    from app.memory.library_store import NothingToStore, note_stored, saved_file
 
     col = _get_collection()
     before = {name: _ingest_times(col, name) for name in {filename, replaces or filename}}
 
-    # Taken in from a draft. It becomes the file in the library only once it is
-    # stored: a failed upload must not replace the old file. The draft is on the
-    # same disk, so that it only needs a new name then.
-    _ensure_dirs()
-    with tempfile.TemporaryDirectory(
-            prefix=".fiction_upload_", dir=FICTION_LIBRARY_DIR.parent) as folder:
-        draft = Path(folder) / filename
-        draft.write_text(text, encoding="utf-8")
-        chunks = ingest_book(draft, False).get("ingested", 0)
+    saved = FICTION_TEXTS_DIR / filename
+    with saved_file(saved, text):
+        # It adds what it finds out about the book to the file.
+        chunks = ingest_book(saved, False).get("ingested", 0)
         if not chunks:
             raise NothingToStore
-        # Moved, not written again: ingest_book adds what it found out about
-        # the book to the file.
-        saved = FICTION_TEXTS_DIR / filename
-        draft.replace(saved)
 
     for name, passages in before.items():
         _drop_replaced(col, name, passages)

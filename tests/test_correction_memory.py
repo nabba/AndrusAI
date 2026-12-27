@@ -426,6 +426,72 @@ def test_a_target_a_change_or_an_estimate_is_not_the_price(beliefs, pipeline, ot
     assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE
 
 
+TOTAL = "Tallink profit was €10 million in Q3 2024."
+
+
+@pytest.mark.parametrize("said, correction", [
+    (TOTAL, "actually it was €0.20 per share"),
+    ("Tallink profit was €0.30 per share in Q3 2024.", "actually it was €0.20"),
+    ("Tallink profit was €0.30 a share in Q3 2024.", "actually it was €0.20/share"),
+])
+def test_an_amount_per_share_is_not_the_total(beliefs, pipeline, said, correction):
+    assert "NOT SAVED" not in _teach(pipeline, said, correction)[0]
+
+    assert pipeline().check_egress(TOTAL).decision == GroundingDecision.ESCALATE
+    for right in ("Tallink profit was €0.20 per share in Q3 2024.",
+                  "Tallink profit per share was €0.20 in Q3 2024."):
+        assert pipeline().check_egress(right).decision == GroundingDecision.ALLOW
+        assert pipeline().check_egress(
+            right.replace("0.20", "0.30")).decision == GroundingDecision.BLOCK
+
+
+def test_a_total_after_an_amount_per_share_is_not_saved(beliefs, pipeline):
+    said = "Tallink profit was €0.30 per share in Q3 2024."
+
+    assert "NOT SAVED" in _teach(pipeline, said, "actually it was €10 million")[0]
+
+
+@pytest.mark.parametrize("forecast", [
+    "Analysts expected Tallink share price to reach €0.90 on April 14, 2022.",
+    "The forecast for the Tallink share price was €0.90 on April 14, 2022.",
+    "Tallink share price was expected to be €0.90 on April 14, 2022.",
+    "€0.90 was predicted for the Tallink share price on April 14, 2022.",
+])
+def test_a_forecast_for_a_day_is_not_the_price_of_that_day(beliefs, pipeline, forecast):
+    _teach(pipeline, SAID, CORRECTION)
+
+    result = pipeline().check_egress(forecast)
+
+    assert result.decision == GroundingDecision.ESCALATE
+    assert "0.595" not in result.text
+
+
+def test_a_target_answers_only_a_question_for_one(beliefs, pipeline):
+    _teach(pipeline, SAID, CORRECTION)
+    draft = "Analysts expected €0.90."
+
+    def decision(question: str) -> GroundingDecision:
+        return pipeline().check_egress(draft, user_message=question).decision
+
+    assert decision("What was the Tallink share price on April 14, 2022?") \
+        == GroundingDecision.BLOCK
+    assert decision("What did analysts expect the Tallink share price to be on "
+                    "April 14, 2022?") != GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("said", [
+    "As expected, Tallink share price was €0.65 on April 14, 2022.",
+    "On April 14, 2022, lower than analysts expected, Tallink share price was €0.65.",
+    "Tallink share price was €0.65 on April 14, 2022, which could explain the forecast.",
+])
+def test_a_price_compared_with_a_forecast_is_still_the_price(beliefs, pipeline, said):
+    _teach(pipeline, SAID, CORRECTION)
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+    assert pipeline().check_egress(
+        said.replace("0.65", "0.595")).decision == GroundingDecision.ALLOW
+
+
 @pytest.mark.parametrize("status", ["SUPERSEDED", "RETRACTED"])
 @pytest.mark.parametrize("change", [0.4, -0.4])
 def test_a_replaced_belief_does_not_become_true_again(beliefs, status, change):

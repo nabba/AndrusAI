@@ -80,8 +80,6 @@ def _restore_chromadb_from_jsonl(
         client.delete_collection(collection_name)
     except Exception:
         pass
-    col = client.create_collection(
-        collection_name, **collection_options(target_kb_root.name, collection_name))
     rows: list[dict] = []
     for line in lines:
         line = line.strip()
@@ -91,6 +89,8 @@ def _restore_chromadb_from_jsonl(
             rows.append(json.loads(line))
         except json.JSONDecodeError:
             continue
+    col = client.create_collection(collection_name, **collection_options(
+        target_kb_root.name, collection_name, rows[0].get("metadata") if rows else None))
     if not rows:
         return 0
     # Add in batches of 200 — same shape as the rebuild module.

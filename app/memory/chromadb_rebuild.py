@@ -440,7 +440,8 @@ def restore_from_snapshot(
             client.delete_collection(collection)
         except Exception:
             pass  # ok if it doesn't exist
-        col = client.create_collection(collection, **collection_options(kb, collection))
+        col = client.create_collection(
+            collection, **collection_options(kb, collection, rows[0].get("metadata")))
         rows_reimported = 0
         for start in range(0, len(rows), _IMPORT_BATCH):
             chunk = rows[start:start + _IMPORT_BATCH]

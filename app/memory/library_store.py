@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import importlib
 import logging
+import shutil
 import threading
 import time
 import uuid
@@ -227,20 +228,33 @@ class NothingToStore(ValueError):
 
 
 @contextmanager
-def file_once_stored(file: Path, text: str) -> Iterator[None]:
-    """Save a text as ``file`` once the block has stored its passages.
+def saved_file(file: Path, text: str) -> Iterator[None]:
+    """Save a text as ``file`` for the block, which stores its passages.
 
-    It is written beside the file before that, so that a full disk is noticed
-    while nothing has changed. If the block fails, the old file stays.
+    The file comes first: a full disk, or a file that cannot be replaced, is
+    noticed while nothing has changed. If the block fails, the file is again
+    what it was before.
     """
     file.parent.mkdir(parents=True, exist_ok=True)
-    draft = file.with_name(f".{file.name}.new")
+    draft, earlier = (file.with_name(f".{file.name}.{state}") for state in ("new", "old"))
+    replaces = file.exists() or file.is_symlink()
     try:
+        earlier.unlink(missing_ok=True)      # a crash can have left one
+        if replaces:
+            shutil.copy2(file, earlier, follow_symlinks=False)
         draft.write_text(text, encoding="utf-8")
-        yield
         draft.replace(file)
+        try:
+            yield
+        except BaseException:
+            if replaces:
+                earlier.replace(file)
+            else:
+                file.unlink(missing_ok=True)
+            raise
     finally:
         draft.unlink(missing_ok=True)
+        earlier.unlink(missing_ok=True)
 
 
 def new_entry_id(prefix: str, author: str) -> str:

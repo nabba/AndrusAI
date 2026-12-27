@@ -212,7 +212,35 @@ def _figure_corrected(
         from .claims import _sentence_at
         texts.insert(1, _sentence_at(prior_response, answers[0][0].start()))
     figure = figure_meant(texts)
-    return None if figure and figure.day.startswith(ABOUT) else figure
+    if not figure or figure.day.startswith(ABOUT):
+        return None
+    return _in_the_unit_meant(figure, message, value, prior_response)
+
+
+_SCALED = re.compile(rf"\d\s*(?:{SCALE}|[kmb])\b", re.IGNORECASE)
+
+
+def _in_the_unit_meant(
+    figure: Figure, message: str, value: re.Match, prior_response: str,
+) -> Optional[Figure]:
+    """The figure as a total or for one share. "Actually it was €0.20" has the
+    unit of the answer. None if that is not clear: "€10 million" is no profit
+    per share."""
+    from .claims import _sentence_at, for_one_share, is_per_share, topics_in
+    amount = whole_amount(message, value.span(1))
+    answers = amounts_in(prior_response)
+    units = {is_per_share(message, amount)}
+    if units == {False}:
+        units = {is_per_share(prior_response, said.span()) for said in answers
+                 if len(answers) == 1 or (figure.topic, figure.measure)
+                 in topics_in(_sentence_at(prior_response, said.start()))}
+    if len(units) > 1:
+        return None
+    if True in units:
+        figure = for_one_share(figure)
+    if figure.measure.endswith("per_share") and _SCALED.search(message[slice(*amount)]):
+        return None
+    return figure
 
 
 # ── Data ─────────────────────────────────────────────────────────────
