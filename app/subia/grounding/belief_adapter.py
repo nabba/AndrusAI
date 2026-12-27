@@ -196,7 +196,8 @@ class Phase2BeliefAdapter:
             return False
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
-        """Mark older beliefs under this key as replaced by the surviving one."""
+        """Mark all beliefs under this key but the newest as replaced. That is
+        the surviving one, unless a later one was stored in the meantime."""
         if self._store is None:
             return 0
-        return self._store.supersede_facts(topic_key, surviving_id)
+        return self._store.supersede_facts(topic_key)

@@ -246,22 +246,37 @@ class BeliefStore:
             for row in rows
         ]
 
-    def supersede_facts(self, key: str, surviving_id: str) -> int:
-        """Mark every older active fact under ``key`` as replaced by the
-        surviving one. Returns how many there were.
+    def supersede_facts(self, key: str) -> int:
+        """Mark every active fact under ``key`` as replaced by the newest one.
+        Returns how many there were.
 
-        Only older ones: of two corrections at the same moment, each would
-        otherwise retire the other, and none would be left."""
+        The newest is the one that was formed last, not the one stored last:
+        of two corrections at the same moment, the older can be stored late."""
         from app.control_plane.db import execute_required
 
         start = f"{key}{_FACT_SEPARATOR}"
+        newest = execute_required(
+            """
+            SELECT belief_id FROM beliefs
+            WHERE belief_status = 'ACTIVE' AND domain = %s
+              AND substr(content, 1, length(%s)) = %s
+            ORDER BY formed_at DESC, belief_id DESC
+            LIMIT 1
+            """,
+            (FACT_DOMAIN, start, start),
+            fetch=True,
+        )
+        if not newest:
+            return 0
+        surviving_id = str(newest[0]["belief_id"])
         rows = execute_required(
             """
             UPDATE beliefs
             SET belief_status = 'SUPERSEDED', superseded_by = %s, last_updated = NOW()
             WHERE belief_status = 'ACTIVE' AND domain = %s AND belief_id <> %s
               AND substr(content, 1, length(%s)) = %s
-              AND formed_at < (SELECT formed_at FROM beliefs WHERE belief_id = %s)
+              AND (formed_at, belief_id) <
+                  (SELECT formed_at, belief_id FROM beliefs WHERE belief_id = %s)
             RETURNING belief_id
             """,
             (surviving_id, FACT_DOMAIN, surviving_id, start, start, surviving_id),

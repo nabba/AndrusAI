@@ -203,6 +203,16 @@ def test_a_forecast_is_not_about_today(beliefs, pipeline, later):
     assert "0.595" not in result.text
 
 
+def test_a_current_figure_without_source_or_date_is_held_against_a_correction(
+        beliefs, pipeline):
+    said = "Tallink share price is €0.65."
+    _teach(pipeline, said, CORRECTION)
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+    # What the user has said nothing about needs no backing.
+    assert pipeline().check_egress("Nordea share price is €9.10.").skipped
+
+
 def test_an_answer_that_promises_something_is_still_about_today(beliefs, pipeline):
     _teach(pipeline, TODAY, CORRECTION)
 
@@ -344,6 +354,24 @@ def test_of_two_corrections_at_the_same_time_one_stays(beliefs):
     first.supersede_others(key, one.belief_id, reason="user_correction")
 
     assert _values(beliefs) == ["€0.595"]
+
+
+def test_a_correction_that_is_stored_late_does_not_come_back(beliefs):
+    """The first one waits for the model while the second is stored."""
+    adapter = Phase2BeliefAdapter(BeliefStore())
+    key, evidence = "share_price@tallink::2022-04-14", [{"source": "user_correction"}]
+
+    late = adapter.upsert(key, "€0.61", evidence, confidence=0.9)
+    beliefs.execute("UPDATE beliefs SET belief_status = 'not stored yet'")
+    newer = adapter.upsert(key, "€0.595", evidence, confidence=0.9)
+    adapter.supersede_others(key, newer.belief_id, reason="user_correction")
+    beliefs.execute("UPDATE beliefs SET belief_status = 'ACTIVE' WHERE belief_id = ?",
+                    (late.belief_id,))
+    adapter.supersede_others(key, late.belief_id, reason="user_correction")
+
+    assert _values(beliefs) == ["€0.595"]
+    assert beliefs.execute("SELECT superseded_by FROM beliefs WHERE belief_id = ?",
+                           (late.belief_id,)).fetchone()[0] == newer.belief_id
 
 
 @pytest.mark.parametrize("message", [

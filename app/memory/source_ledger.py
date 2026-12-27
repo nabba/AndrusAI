@@ -603,7 +603,9 @@ def hook_collection_update(kb_name: str, collection: str,
 # A worker only writes to the ledger, and asks the gateway to replay it. If
 # the gateway does not get to that, a full replay does not help: it deletes
 # nothing. So the time of each write is kept in a small file until a replay
-# from that time on has succeeded.
+# from that time on has succeeded. The time is noted before the rows: rows that
+# nothing brings in would be lost to compaction. Reading and writing the file
+# takes the append lock, so whoever sees a time can also read its rows.
 
 
 _WAITING_FILENAME = ".source_ledger.waiting.json"
@@ -612,43 +614,47 @@ _WAITING_FILENAME = ".source_ledger.waiting.json"
 @contextlib.contextmanager
 def worker_write(kb_name: str) -> Iterator[float]:
     """Hold the ledger while a worker process writes rows, and note that the
-    library does not have them yet. Gives the time to replay from."""
+    library does not have them yet. Gives the time to replay from. Raises
+    before anything is written if that cannot be noted."""
     with _append_lock(kb_name, ledger_path(kb_name)):
         since = time.time() - 1.0
-        yield since
         _set_waiting(kb_name, [*waiting_writes(kb_name), since])
+        yield since
 
 
 def waiting_writes(kb_name: str) -> list[float]:
-    """Since when the library may lack what a worker has written, per write."""
+    """Since when the library may lack what a worker has written, per write.
+    If that cannot be read: since the beginning."""
     path = ledger_path(kb_name).with_name(_WAITING_FILENAME)
-    try:
-        return [float(since) for since in json.loads(path.read_text())]
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError, TypeError):
-        logger.error("source_ledger: cannot read %s", path, exc_info=True)
-        return []
+    with _append_lock(kb_name, ledger_path(kb_name)):
+        try:
+            return [float(since) for since in json.loads(path.read_text())]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, TypeError):
+            logger.error("source_ledger: cannot read %s", path, exc_info=True)
+            return [0.0]
 
 
 def writes_replayed(kb_name: str, since: list[float]) -> None:
     """These writes, from ``waiting_writes`` before the replay, are done."""
     with _append_lock(kb_name, ledger_path(kb_name)):
-        _set_waiting(kb_name, [
-            write for write in waiting_writes(kb_name) if write not in set(since)])
+        try:
+            _set_waiting(kb_name, [
+                write for write in waiting_writes(kb_name) if write not in set(since)])
+        except OSError:  # they are replayed once more
+            logger.error("source_ledger: cannot update the waiting writes of %s",
+                         kb_name, exc_info=True)
 
 
 def _set_waiting(kb_name: str, writes: list[float]) -> None:
     path = ledger_path(kb_name).with_name(_WAITING_FILENAME)
-    try:
-        if not writes:
-            path.unlink(missing_ok=True)
-            return
-        draft = path.with_suffix(".tmp")
-        draft.write_text(json.dumps(writes))
-        os.replace(draft, path)
-    except OSError:
-        logger.error("source_ledger: cannot write %s", path, exc_info=True)
+    if not writes:
+        path.unlink(missing_ok=True)
+        return
+    draft = path.with_suffix(".tmp")
+    draft.write_text(json.dumps(writes))
+    os.replace(draft, path)
 
 
 # ── Read ─────────────────────────────────────────────────────────────────

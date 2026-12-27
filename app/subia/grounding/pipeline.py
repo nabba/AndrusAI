@@ -110,14 +110,12 @@ class GroundingPipeline:
             for c in claims:
                 needs_backing = (
                     c.is_high_stakes() or not self.config.only_high_stakes)
-                if not (needs_backing or c.attributed_date):
-                    continue
                 verdict = decide_for_claim(
                     c, belief_adapter=self.beliefs,
                     source_registry=self.registry,
                 )
-                # A figure "in 2022" may be given without backing, but not
-                # against what the user has said it is.
+                # A figure "in 2022", or one that is just given, needs no
+                # backing. It must not go against what the user has said it is.
                 if needs_backing or verdict.decision == GroundingDecision.BLOCK:
                     verdicts.append(verdict)
             if not verdicts:

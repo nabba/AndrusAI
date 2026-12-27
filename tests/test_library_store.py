@@ -1169,6 +1169,49 @@ def test_a_replay_that_failed_is_tried_again(worker, workspace, monkeypatch):
     assert ledger.waiting_writes("philosophy") == []
 
 
+def test_a_worker_write_that_cannot_be_marked_as_waiting_is_not_made(worker, monkeypatch):
+    """Nothing would bring it in later, and compaction would drop a deletion."""
+    from app.memory import source_ledger as ledger
+    from app.memory.library_store import write_passages
+
+    write_passages("philosophy", worker.store._collection, ["p1"], ["one"], [{"n": 1}])
+    worker.gateway.up = False
+    rows = len(list(ledger.read_all("philosophy")))
+    replace = os.replace
+
+    def disk_full(source: Any, target: Any) -> None:
+        if str(target).endswith(".waiting.json"):
+            raise OSError("disk full")
+        replace(source, target)
+
+    with monkeypatch.context() as full:
+        full.setattr(ledger.os, "replace", disk_full)
+        with pytest.raises(OSError):
+            worker.collection.delete(ids=["p1"])
+
+    assert len(list(ledger.read_all("philosophy"))) == rows
+
+
+def test_when_the_waiting_writes_cannot_be_read_everything_is_replayed(worker):
+    from app.memory import source_ledger as ledger
+    from app.memory.library_store import write_passages
+
+    write_passages("philosophy", worker.store._collection, ["p1", "p2"],
+                   ["one", "two"], [{"n": 1}, {"n": 2}])
+    worker.gateway.up = False
+    worker.collection.delete(ids=["p1"])
+    worker.settle()
+    note = ledger.ledger_path("philosophy").with_name(".source_ledger.waiting.json")
+    note.write_text("[17")
+
+    refused = ledger.compact_ledger("philosophy", force=True)
+    assert refused.skipped_reason == "worker_writes_waiting"
+    _daily_pass()
+
+    assert _texts(worker.store) == {"two"}
+    assert ledger.waiting_writes("philosophy") == []
+
+
 def test_a_worker_replaces_a_text_twice_before_the_gateway_has_the_first(worker):
     from app.memory.library_store import matching_ids, replace_passages
 

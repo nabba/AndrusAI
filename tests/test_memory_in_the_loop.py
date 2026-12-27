@@ -94,6 +94,18 @@ def test_a_reminder_leaves_with_its_task(tiers):
     assert "[Memory]" not in _context(loop, OTHER)
 
 
+def test_a_short_task_does_not_get_the_reminder_of_the_one_before(tiers):
+    _remember(tiers)
+    loop = _loop(tiers)
+    assert "[Memory]" in _context(loop, TASK)
+
+    short = loop.pre_task(agent_role="researcher", task_description=OTHER,
+                          operation_type="wiki_read")
+
+    assert short.loop_type == "compressed"
+    assert "[Memory]" not in str(short.context_for_agent)
+
+
 def test_a_displaced_reminder_leaves_as_well(tiers):
     _remember(tiers)
     gate = CompetitiveGate(capacity=1, fade=True)

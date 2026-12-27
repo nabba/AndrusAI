@@ -458,6 +458,11 @@ class SubIALoop:
         except Exception:
             logger.debug("phase14 refresh_temporal_state failed", exc_info=True)
 
+        # Reminders belong to one task: those of the task before leave here.
+        if self._reminder_ids:
+            self._gate.withdraw(self._reminder_ids)
+            self._reminder_ids = set()
+
         count = 0
         self._candidates = []
         for item in input_items:
@@ -485,9 +490,7 @@ class SubIALoop:
 
     def _reminders(self, task_description: str) -> list:
         """Significant episodes similar to this task, as gate candidates.
-
-        Reminders belong to one task: those of the task before leave the
-        scene here. Without a gate or a curated tier there are none.
+        Without a gate or a curated tier there are none.
         """
         if self._gate is None or self._mem0_curated is None:
             return []
@@ -495,9 +498,6 @@ class SubIALoop:
         from app.subia.memory.spontaneous import check_spontaneous_memories
         from app.subia.scene.buffer import WorkspaceItem
 
-        if self._reminder_ids:
-            self._gate.withdraw(self._reminder_ids)
-            self._reminder_ids = set()
         reminders = []
         for memory in check_spontaneous_memories(
             [task_description], self._mem0_curated,
