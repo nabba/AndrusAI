@@ -55,7 +55,7 @@ Environment:
     DEPLOY_POLLER_GATE_CMD     gate command (default: <repo>/.venv pytest --collect-only)
     DEPLOY_POLLER_GATE_TIMEOUT hard cap on the gate run, seconds (default 600)
     DEPLOY_POLLER_GATE_STATE   gate dedup state (default ~/.crewai-bridge/deploy_poller_gate.json)
-    SIGNAL_CLI_HTTP_URL        signal-cli JSON-RPC endpoint (default http://127.0.0.1:7583)
+    SIGNAL_CLI_HTTP_URL        signal-cli before its move to the private socket (default http://127.0.0.1:7583)
     SIGNAL_OWNER_NUMBER        alert recipient (alerts disabled if unset)
 """
 from __future__ import annotations
@@ -67,6 +67,9 @@ import sys
 import time
 from pathlib import Path
 from typing import Callable, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "signal"))
+import signal_gate  # noqa: E402
 
 _REPO_ROOT_DEFAULT = Path(__file__).resolve().parent.parent
 
@@ -264,6 +267,11 @@ def signal_alert(text: str) -> None:
         "params": {"recipient": [owner], "message": text},
     }).encode()
     try:
+        if signal_gate.in_use():
+            reply = signal_gate.send(owner, text, timeout=10)
+            if "error" in reply:
+                log(f"signal alert refused: {reply['error']}")
+            return
         import urllib.request
         req = urllib.request.Request(
             url, data=payload, headers={"Content-Type": "application/json"}, method="POST",

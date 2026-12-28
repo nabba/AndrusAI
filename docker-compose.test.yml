@@ -30,5 +30,11 @@ services:
       - ./tests:/app/tests
       - ./evals:/app/evals
       - ./conftest.py:/app/conftest.py
+      # Not in the image, but tests read them. Only one file of host_bridge/,
+      # because that folder holds the agents' tokens; the bridge's own tests
+      # run on the Mac.
+      - ./host_bridge/command_policy.py:/app/host_bridge/command_policy.py:ro
+      - ./signal:/app/signal:ro
+      - ./docker-compose.yml:/app/docker-compose.yml:ro
     network_mode: none
     command: python -m pytest tests/ -q -p no:cacheprovider

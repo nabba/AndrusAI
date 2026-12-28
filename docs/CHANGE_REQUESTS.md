@@ -168,6 +168,27 @@ Rejected:
 `is_protected(path)` is a quick check used by the API to flag protected
 files in list responses.
 
+### Files you have to change by hand
+
+An agent may propose a change to any allowed root, but the host bridge does not
+write files that the Mac runs by itself or that set up Docker, even after you
+approve (`_is_off_limits` in `host_bridge/main.py`). Inside the project it writes only:
+
+- `app/`, except `app/browse/`, `app/docker_broker/`, `app/__init__.py`,
+  `app/paths.py`, `app/.tier3_baseline.json` and the protected files
+  (`TIER_IMMUTABLE` in `app/auto_deployer.py`; the bridge reads the list when it
+  starts, so restart it after changing the list)
+- `docs/`, `tests/`, `wiki/`, `workspace/`
+- `dashboard-react/src/` and `dashboard-react/public/`
+
+It never writes in `.git` or `__pycache__`, or in hidden folders and `Library` in
+your home folder.
+
+An approved change to any other file, such as `scripts/` or `deploy/`, ends as
+`APPLY_FAILED` with "The owner has to change it by hand". Make the change
+yourself, then commit it and merge it to `main`: the next approved request resets
+the project folder to `main` and would wipe uncommitted work.
+
 ---
 
 ## 6. Storage
@@ -328,7 +349,8 @@ Wired into `App.tsx` (`<Route path="/changes" />`) and `Layout.tsx`
 
 ### Apply path (`app/change_requests/apply.py`)
 
-1. `bridge.write_file(path, new_content)` — host writes the file.
+1. `bridge.write_file(path, new_content)` — host writes the file, unless it is one
+   you have to change by hand (section 5).
 2. `_try_module_reload(file_path)` — `importlib.reload` for `app/...`
    Python files. Best-effort: failures don't fail the apply, just
    log a "restart needed" note.

@@ -32,8 +32,12 @@ def _load_forwarder():
 
 
 @pytest.fixture()
-def fwd():
-    return _load_forwarder()
+def fwd(monkeypatch):
+    mod = _load_forwarder()
+    # Never the private socket of this Mac: a real "receive" there would take
+    # the owner's messages away.
+    monkeypatch.setattr(mod.signal_gate, "in_use", lambda: False)
+    return mod
 
 
 # ── _receive_messages classification ──────────────────────────────────────

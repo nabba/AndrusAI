@@ -58,9 +58,14 @@ signal_alert() {
   now="$(date +%s)"; last=0
   [ -f "$ALERT_STAMP" ] && last="$(cat "$ALERT_STAMP" 2>/dev/null || echo 0)"
   [ $(( now - last )) -ge "$ALERT_COOLDOWN" ] || return 0
-  curl -s -m 10 -o /dev/null -H 'Content-Type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"send\",\"params\":{\"recipient\":[\"$SIGNAL_OWNER\"],\"message\":\"$1\"}}" \
-    "${SIGNAL_CLI_URL%/}/api/v1/rpc" >/dev/null 2>&1 || true
+  if [ -d "$STATE_DIR/signal-cli" ]; then  # signal-cli is on its private socket
+    /usr/bin/python3 "$(dirname "$0")/../signal/signal_gate.py" "$SIGNAL_OWNER" "$1" \
+      >/dev/null 2>&1 || true
+  else
+    curl -s -m 10 -o /dev/null -H 'Content-Type: application/json' \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"send\",\"params\":{\"recipient\":[\"$SIGNAL_OWNER\"],\"message\":\"$1\"}}" \
+      "${SIGNAL_CLI_URL%/}/api/v1/rpc" >/dev/null 2>&1 || true
+  fi
   mkdir -p "$STATE_DIR"; printf '%s' "$now" > "$ALERT_STAMP"
 }
 

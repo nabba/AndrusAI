@@ -302,6 +302,13 @@ class TestExponentialBackoff:
 class TestSignalForwarderReconnection:
     """Signal forwarder: None vs [] distinction, reconnection on failures."""
 
+    @pytest.fixture(autouse=True)
+    def old_address(self, monkeypatch):
+        """Never the private socket of this Mac, where a real signal-cli may listen."""
+        monkeypatch.syspath_prepend(os.path.join(os.path.dirname(__file__), "..", "signal"))
+        gate = pytest.importorskip("signal_gate")
+        monkeypatch.setattr(gate, "in_use", lambda: False)
+
     def test_receive_messages_connection_error_returns_none(self):
         """ConnectionError should return None (not [])."""
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "signal"))

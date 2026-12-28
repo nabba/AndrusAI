@@ -52,7 +52,7 @@ Environment:
                             wedge and restart anyway (default 900)
     COMPOSE_PROJECT_DIR     dir containing docker-compose.yml (default /Users/andrus/BotArmy/crewai-team)
     GATEWAY_SERVICE         compose service name (default gateway)
-    SIGNAL_CLI_HTTP_URL     signal-cli JSON-RPC endpoint (default http://127.0.0.1:7583)
+    SIGNAL_CLI_HTTP_URL     signal-cli before its move to the private socket (default http://127.0.0.1:7583)
     SIGNAL_OWNER_NUMBER     recipient for watchdog alerts (required for alerts to fire)
     DOCKER_BIN              docker binary path (default /usr/local/bin/docker)
     LOG_PATH                file to mirror stdout into (default /tmp/gateway-watchdog.log)
@@ -78,9 +78,13 @@ import shlex
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Optional
 
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "signal"))
+import signal_gate  # noqa: E402
 
 HEALTH_URL = os.environ.get("HEALTH_URL", "http://127.0.0.1:8765/health")
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL_SECONDS", "20"))
@@ -279,6 +283,11 @@ def signal_alert(text: str) -> None:
     if not SIGNAL_OWNER:
         return
     try:
+        if signal_gate.in_use():
+            reply = signal_gate.send(SIGNAL_OWNER, text, timeout=10)
+            if "error" in reply:
+                log(f"signal alert refused: {reply['error']}")
+            return
         resp = requests.post(
             SIGNAL_CLI_URL.rstrip("/") + "/api/v1/rpc",
             json={

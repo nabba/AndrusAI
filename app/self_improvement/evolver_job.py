@@ -6,8 +6,8 @@ Runs as ``python3 -m app.self_improvement.evolver_job`` inside a throwaway
 OWN filesystem — which is what makes ``coding_session.runner`` (in-process
 subprocess) work with no host process and no bridge.
 
-I/O contract (container-native — no shared volume, per ``VOLUMES: 0`` on the
-docker-proxy):
+I/O contract (container-native — no shared volume: the Docker filter refuses
+them):
   * **Input**: the job spec arrives as JSON in ``$AAI_EVOLVE_JOB``
     (``{"target_file","approach","base"?,"budget_usd"?}``).
   * **Output**: a single JSON object on stdout, wrapped in sentinels so the

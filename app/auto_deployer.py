@@ -104,6 +104,15 @@ TIER_IMMUTABLE = frozenset({
     # Host bridge
     "app/bridge_client.py", "app/tools/bridge_tools.py",
     "host_bridge/main.py", "host_bridge/capabilities.json",
+    # Commands the bridge runs without asking the owner, and their scripts
+    "host_bridge/command_policy.py",
+    "host_bridge/scripts/calendar.applescript",
+    "host_bridge/scripts/calendar_events.swift",
+    "host_bridge/scripts/photos.applescript",
+    # The only ways from a container to Docker and to Signal
+    "app/docker_broker/__init__.py", "app/docker_broker/__main__.py",
+    "app/docker_broker/policy.py", "app/docker_broker/server.py",
+    "signal/forwarder.py", "signal/signal_gate.py",
     # Training pipeline (self-training infrastructure)
     "app/training_collector.py", "app/training_pipeline.py",
     # Personality evaluation (immutable assessment)

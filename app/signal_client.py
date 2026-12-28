@@ -4,7 +4,7 @@ import logging
 import socket
 import requests as http_requests
 
-from app.config import get_settings
+from app.config import get_gateway_secret, get_settings
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -19,6 +19,12 @@ _http_session.headers["Content-Type"] = "application/json"
 # accepts. (Regression surfaced 2026-06-12 after the signal-cli 0.14.1 -> 0.14.5
 # upgrade that was needed to fix an inbound "getServerGuid must not be null" NPE.)
 _http_session.headers["Host"] = "localhost"
+
+
+def _login() -> dict[str, str]:
+    """The header that signal/signal_gate.py on the Mac asks for."""
+    return {"Authorization": f"Bearer {get_gateway_secret()}"}
+
 
 MAX_SIGNAL_LENGTH = 1500
 _MAX_RESPONSE_BYTES = 65536
@@ -114,6 +120,7 @@ class SignalClient:
             resp = _http_session.post(
                 base_url.rstrip("/") + "/api/v1/rpc",
                 json=payload,
+                headers=_login(),
                 timeout=10,
             )
             data = resp.json()
@@ -259,6 +266,7 @@ class SignalClient:
             resp = _http_session.post(
                 base_url.rstrip("/") + "/api/v1/rpc",
                 json=payload,
+                headers=_login(),
                 timeout=15,
             )
             data = resp.json()

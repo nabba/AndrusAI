@@ -1,13 +1,16 @@
 """
 Forwards inbound Signal messages from signal-cli JSON-RPC to the FastAPI gateway.
 
-signal-cli must be running in daemon mode with --receive-mode manual:
-    signal-cli -a +NUMBER daemon --http 127.0.0.1:7583 --receive-mode manual
+signal-cli must be running in daemon mode with --receive-mode manual, on its
+private socket (see signal_gate.py, whose gate for the containers runs here too):
+    signal-cli -a +NUMBER daemon --socket ~/.crewai-bridge/signal-cli/socket --receive-mode manual
 
 Environment variables:
-    GATEWAY_SECRET        — shared secret for authenticating with the gateway
-    SIGNAL_CLI_HTTP_URL   — signal-cli HTTP endpoint (default: http://127.0.0.1:7583)
+    GATEWAY_SECRET        — shared secret for authenticating with the gateway, both ways
+    SIGNAL_OWNER_NUMBER   — the only number the gate lets the gateway write to
+    SIGNAL_CLI_HTTP_URL   — signal-cli before its move to the socket (default: http://127.0.0.1:7583)
     GATEWAY_URL           — gateway inbound endpoint (default: http://127.0.0.1:8765/signal/inbound)
+    BRIDGE_URL            — host bridge, for command approvals (default: http://127.0.0.1:9100)
     FORWARDER_OUTBOX_DB   — SQLite path for the durable outbox (default: ~/.crewai-bridge/signal_outbox.sqlite)
 
 Durable outbox: every payload pulled from signal-cli is persisted to a local
@@ -19,15 +22,25 @@ acks — the outbox closes that loss window.
 """
 import json
 import os
+import re
+import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import requests
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import signal_gate  # noqa: E402
 
 SIGNAL_CLI_URL = os.environ.get("SIGNAL_CLI_HTTP_URL", "http://127.0.0.1:7583")
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://127.0.0.1:8765/signal/inbound")
 GATEWAY_SECRET = os.environ.get("GATEWAY_SECRET", "")
+BRIDGE_URL = os.environ.get("BRIDGE_URL", "http://127.0.0.1:9100")
+# Written by host_bridge/main.py. Proves to the bridge that an approval came
+# through this process and not from an agent.
+APPROVAL_SECRET_FILE = os.path.expanduser("~/.crewai-bridge/approval_secret")
 OUTBOX_DB = os.environ.get(
     "FORWARDER_OUTBOX_DB",
     os.path.expanduser("~/.crewai-bridge/signal_outbox.sqlite"),
@@ -36,6 +49,7 @@ OUTBOX_DB = os.environ.get(
 _signal_session = requests.Session()
 _signal_session.headers["Content-Type"] = "application/json"
 _gateway_session = requests.Session()
+_bridge_session = requests.Session()
 
 # Backoff ladder for redelivery attempts; capped so a long gateway outage
 # doesn't push the next retry hours into the future.
@@ -315,6 +329,18 @@ def _reschedule(conn: sqlite3.Connection, row_id: int, attempts: int, err: str) 
         log(f"Outbox row {row_id} attempt {new_attempts} failed ({err}); retry in {delay}s")
 
 
+def _ask_signal_cli(method: str, params: dict, timeout: float) -> dict:
+    """Ask signal-cli over its private socket, or at its old address until it has moved."""
+    if signal_gate.in_use():
+        return signal_gate.call(method, params, timeout)
+    response = _signal_session.post(
+        SIGNAL_CLI_URL.rstrip("/") + "/api/v1/rpc",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        timeout=timeout,
+    )
+    return response.json()
+
+
 def _receive_messages():
     """Single receive call with short timeout.
 
@@ -324,17 +350,7 @@ def _receive_messages():
     or ``None`` (connection error — daemon likely down).
     """
     try:
-        resp = _signal_session.post(
-            SIGNAL_CLI_URL.rstrip("/") + "/api/v1/rpc",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "receive",
-                "params": {"timeout": 1},
-            },
-            timeout=10,
-        )
-        data = resp.json()
+        data = _ask_signal_cli("receive", {"timeout": 1}, timeout=10)
         if "error" in data:
             err = data["error"].get("message", "")
             if "already being received" in err:
@@ -343,9 +359,9 @@ def _receive_messages():
             log(f"receive error: {err}")
             return []
         return data.get("result", [])
-    except requests.exceptions.ConnectionError:
+    except (requests.exceptions.ConnectionError, ConnectionError, FileNotFoundError):
         return None  # Signal connection error — distinct from empty
-    except requests.exceptions.ReadTimeout:
+    except (requests.exceptions.ReadTimeout, socket.timeout):
         # The receive RPC didn't return within the request timeout — the
         # receive is hung, NOT empty. This is the wedge the watchdog targets.
         return _STALL
@@ -357,12 +373,7 @@ def _receive_messages():
 def _check_signal_cli_alive() -> bool:
     """Quick health check on signal-cli."""
     try:
-        resp = _signal_session.post(
-            SIGNAL_CLI_URL.rstrip("/") + "/api/v1/rpc",
-            json={"jsonrpc": "2.0", "id": 1, "method": "version"},
-            timeout=3,
-        )
-        return resp.status_code == 200
+        return "error" not in _ask_signal_cli("version", {}, timeout=3)
     except Exception:
         return False
 
@@ -435,6 +446,41 @@ def _kick_signal_cli() -> bool:
         return False
 
 
+_APPROVAL_REPLY = re.compile(r"\s*([0-9a-f]{8})\s+(yes|no)[\s.!]*", re.IGNORECASE)
+
+
+def _answer_command_approval(sender: str, message: str) -> bool:
+    """Pass a "<id> yes" or "<id> no" reply to the host bridge.
+
+    Returns True if the bridge recorded it as the owner's answer. Anything else
+    (not such a reply, nothing waiting under that id, bridge down) returns False
+    and the message goes to the gateway like any other. The bridge, not this
+    function, decides whether the sender is the owner.
+    """
+    reply = _APPROVAL_REPLY.fullmatch(message)
+    if not reply:
+        return False
+    try:
+        with open(APPROVAL_SECRET_FILE) as f:
+            secret = f.read().strip()
+        response = _bridge_session.post(
+            f"{BRIDGE_URL}/approval/respond",
+            json={
+                "approval_id": reply.group(1).lower(),
+                "approved": reply.group(2).lower() == "yes",
+                "sender": sender,
+            },
+            headers={"X-Approval-Secret": secret},
+            timeout=5,
+        )
+        status = response.json().get("status")
+    except Exception as e:
+        log(f"Command approval reply not delivered: {type(e).__name__}")
+        return False
+    log(f"Command approval reply {reply.group(1).lower()}: {status}")
+    return status == "recorded"
+
+
 def _process_envelope(envelope: dict) -> None:
     """Extract message data from an envelope and forward to the gateway."""
     data_msg = envelope.get("dataMessage")
@@ -469,6 +515,8 @@ def _process_envelope(envelope: dict) -> None:
         return
 
     message = data_msg.get("message", "")
+    if _answer_command_approval(envelope.get("sourceNumber") or sender, message or ""):
+        return
     timestamp = data_msg.get("timestamp") or envelope.get("timestamp", 0)
 
     attachments = []
@@ -534,7 +582,8 @@ def poll_loop():
     Each iteration also drains the durable outbox so any queued payload from
     a prior gateway hang gets retried as soon as the gateway is healthy again.
     """
-    log(f"Polling signal-cli at {SIGNAL_CLI_URL} every ~1.5s")
+    where = "its private socket" if signal_gate.in_use() else SIGNAL_CLI_URL
+    log(f"Polling signal-cli at {where} every ~1.5s")
     log(f"Forwarding to {GATEWAY_URL}")
     log(f"Outbox at {OUTBOX_DB}")
     _consecutive_errors = 0
@@ -604,16 +653,13 @@ def poll_loop():
 def main():
     if not GATEWAY_SECRET:
         log("WARNING: GATEWAY_SECRET not set — requests will be rejected by gateway")
+    threading.Thread(target=signal_gate.run_gate, daemon=True).start()
 
     log("Waiting for signal-cli...")
     while True:
         try:
-            resp = _signal_session.post(
-                SIGNAL_CLI_URL.rstrip("/") + "/api/v1/rpc",
-                json={"jsonrpc": "2.0", "id": 1, "method": "version"},
-                timeout=5,
-            )
-            version = resp.json().get("result", {}).get("version", "?")
+            reply = _ask_signal_cli("version", {}, timeout=5)
+            version = reply.get("result", {}).get("version", "?")
             log(f"signal-cli v{version} is ready")
             break
         except Exception:

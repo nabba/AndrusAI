@@ -1,119 +1,149 @@
-"""docker_broker.policy — the create-body allowlist (the security core).
+"""Which container the gateway may start: the rules of the Docker filter.
 
-Pure, dependency-free, exhaustively unit-tested. :func:`validate_create_body`
-is the single decision point for a Docker ``POST /containers/create`` JSON body:
-it returns ``(allowed, reason)``. Everything that would let a container escape
-to the host is refused; the locked-down shape that
-``app.self_improvement.evolver_spawn.build_create_payload`` produces (and the
-ollama fleet's create) passes.
+IMMUTABLE: this file is in TIER_IMMUTABLE (app/auto_deployer.py).
 
-Default-deny posture: an unrecognised image, or a ``HostConfig`` carrying any
-host-access field, is refused. Adding a legitimately-needed image is an explicit
-operator action via ``DOCKER_BROKER_IMAGE_ALLOWLIST`` — never an accident.
+Works the way an allowlist does. Every field has to be listed below, spelled
+exactly like this, with a harmless value. Anything else is refused, so a Docker
+option nobody thought of stays closed. Docker itself reads field names without
+regard to case and merges repeated ones, so the filter never passes the
+caller's text on: it sends the cleaned body that this module returns.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
+from collections.abc import Callable
+from typing import Any
 
-# Repository prefixes the gateway legitimately spawns containers from. Matched
-# on a tag/digest boundary (NOT a loose prefix) so a look-alike repo like
-# ``botarmy-evolver-evil/x`` cannot ride in. Override (comma-separated) with
-# ``DOCKER_BROKER_IMAGE_ALLOWLIST`` — keep it in sync with every image the
-# system actually creates containers from:
-#   botarmy-evolver  — verified mutation engine / research / pdf sandbox
-#   ollama/ollama    — the local model fleet
-_DEFAULT_IMAGE_ALLOWLIST = ("botarmy-evolver", "ollama/ollama")
+# botarmy-evolver: self-improvement, research experiments, PDF and map jobs.
+# crewai-sandbox:  the run-code tools.
+_DEFAULT_IMAGES = ("botarmy-evolver", "crewai-sandbox")
 
-# HostConfig keys that grant host access / break isolation — refused when
-# present-and-truthy (the legitimate create payloads never set them).
-_FORBIDDEN_TRUTHY_KEYS = (
-    "Binds",             # bind mounts → host filesystem
-    "Mounts",            # bind/volume mounts → host filesystem
-    "Devices",           # host device passthrough
-    "DeviceRequests",    # GPU / device passthrough
-    "DeviceCgroupRules",
-    "CapAdd",            # added Linux capabilities
-    "Sysctls",           # kernel-parameter writes
-)
+_TAG_AND_DIGEST = re.compile(r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?")
 
-# Namespace-mode keys: "host" (or "container:<id>") shares a host/peer namespace
-# and is an escape. Empty / private values are fine.
-_NS_MODE_KEYS = ("PidMode", "UsernsMode", "CgroupnsMode", "UTSMode")
+_NO_NEW_PRIVILEGES = ["no-new-privileges:true"]
 
-_IPC_ALLOWED = ("private", "none", "shareable")
+_OWN_LABEL = "botarmy.docker-broker"
+
+
+class Refused(ValueError):
+    """The request is not one the filter allows."""
+
+
+def own_label() -> tuple[str, str]:
+    """Return the label that marks every container this filter starts.
+
+    Callers cannot set it. The value is the name of this installation, because
+    another one may use the same Docker.
+    """
+    return _OWN_LABEL, os.environ["DOCKER_BROKER_OWNER"]
 
 
 def image_allowlist() -> tuple[str, ...]:
-    """Effective image allowlist (env override → default)."""
-    raw = os.environ.get("DOCKER_BROKER_IMAGE_ALLOWLIST", "").strip()
-    if not raw:
-        return _DEFAULT_IMAGE_ALLOWLIST
-    items = tuple(p.strip() for p in raw.split(",") if p.strip())
-    return items or _DEFAULT_IMAGE_ALLOWLIST
+    """Return the images a container may be started from, without tags."""
+    configured = os.environ.get("DOCKER_BROKER_IMAGE_ALLOWLIST", "")
+    return tuple(name.strip() for name in configured.split(",") if name.strip()) or _DEFAULT_IMAGES
 
 
-def _image_allowed(image: str, allow: tuple[str, ...]) -> bool:
-    if not image or not isinstance(image, str):
-        return False
-    # Boundary match: exact repo, or repo followed by a tag (":") or digest ("@").
-    # NOT a loose startswith — "botarmy-evolver-evil" must not match "botarmy-evolver".
-    return any(
-        image == a or image.startswith(a + ":") or image.startswith(a + "@")
-        for a in allow
+def is_allowed_image(image: object) -> bool:
+    """True for an allowed image name, with or without a tag or digest."""
+    return isinstance(image, str) and any(
+        image.startswith(name) and _TAG_AND_DIGEST.fullmatch(image[len(name):])
+        for name in image_allowlist()
     )
 
 
-def _is_host_or_container_mode(value) -> bool:
-    if not isinstance(value, str):
-        return False
-    low = value.strip().lower()
-    return low == "host" or low.startswith("container:")
+def _is_flag(value: object) -> bool:
+    return isinstance(value, bool)
 
 
-def validate_create_body(body) -> tuple[bool, str]:
-    """Return ``(allowed, reason)`` for a Docker create body.
+def _is_amount(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
-    Refuses anything that could reach the host filesystem, escalate privilege,
-    share a host namespace, drop the seccomp/apparmor confinement, or run an
-    image outside the allowlist. Otherwise allows.
+
+def _is_text_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _is_app_label(value: object) -> bool:
+    # Other labels could make "docker compose" on the Mac mistake the container
+    # for one of its own services.
+    return isinstance(value, dict) and set(value) == {"app"} and isinstance(value["app"], str)
+
+
+_Rules = dict[str, Callable[[Any], bool]]
+
+_CONTAINER_FIELDS: _Rules = {
+    "Image": is_allowed_image,
+    "Cmd": _is_text_list,
+    "Entrypoint": _is_text_list,
+    "Env": _is_text_list,
+    "Labels": _is_app_label,
+    "NetworkDisabled": _is_flag,
+    "Tty": _is_flag,
+    "OpenStdin": _is_flag,
+    "StdinOnce": _is_flag,
+    "AttachStdin": _is_flag,
+    "AttachStdout": _is_flag,
+    "AttachStderr": _is_flag,
+}
+
+_HOST_FIELDS: _Rules = {
+    "AutoRemove": _is_flag,
+    "CapDrop": _is_text_list,
+    "Memory": _is_amount,
+    "NanoCpus": _is_amount,
+    # "default" is Docker's name for "bridge". Any other name would join the
+    # container to the databases or to another container.
+    "NetworkMode": lambda value: value in ("none", "bridge", "default"),
+    "OomScoreAdj": _is_amount,
+    "PidsLimit": _is_amount,
+    "ReadonlyRootfs": _is_flag,
+    "SecurityOpt": lambda value: value == _NO_NEW_PRIVILEGES,
+}
+
+
+def _clean(fields: object, rules: _Rules, where: str) -> dict[str, Any]:
+    if not isinstance(fields, dict):
+        raise Refused(f"{where} is not an object")
+    cleaned = {}
+    for name, value in fields.items():
+        if value is None:  # the same as leaving it out
+            continue
+        if name not in rules:
+            raise Refused(f"{where} field {name!r} is not allowed")
+        if not rules[name](value):
+            raise Refused(f"{where} field {name!r} has a value that is not allowed")
+        cleaned[name] = value
+    return cleaned
+
+
+def _without_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise Refused("a field appears twice")
+    return fields
+
+
+def clean_create_body(raw: bytes) -> dict[str, Any]:
+    """Return the body to send to Docker for a "create container" request.
+
+    Raises Refused when the request asks for anything that is not allowed.
     """
+    try:
+        body = json.loads(raw, object_pairs_hook=_without_repeats)
+    except Refused:
+        raise
+    except (ValueError, RecursionError):
+        raise Refused("the body is not valid JSON") from None
     if not isinstance(body, dict):
-        return False, "create body is not a JSON object"
-
-    allow = image_allowlist()
-    image = body.get("Image")
-    if not _image_allowed(image if isinstance(image, str) else "", allow):
-        return False, f"image {image!r} not in allowlist {allow}"
-
-    hc = body.get("HostConfig")
-    if hc is None:
-        hc = {}
-    if not isinstance(hc, dict):
-        return False, "HostConfig is not an object"
-
-    if hc.get("Privileged"):
-        return False, "HostConfig.Privileged is forbidden"
-
-    for key in _FORBIDDEN_TRUTHY_KEYS:
-        if hc.get(key):
-            return False, f"HostConfig.{key} is forbidden"
-
-    for key in _NS_MODE_KEYS:
-        if _is_host_or_container_mode(hc.get(key)):
-            return False, f"HostConfig.{key}={hc.get(key)!r} (host/container namespace) is forbidden"
-
-    nm = hc.get("NetworkMode")
-    if _is_host_or_container_mode(nm):
-        return False, f"HostConfig.NetworkMode={nm!r} (host/container network) is forbidden"
-
-    ipc = hc.get("IpcMode")
-    if isinstance(ipc, str) and ipc.strip() and ipc.strip().lower() not in _IPC_ALLOWED:
-        return False, f"HostConfig.IpcMode={ipc!r} is forbidden (only {_IPC_ALLOWED})"
-
-    secopt = hc.get("SecurityOpt") or []
-    if isinstance(secopt, list):
-        for entry in secopt:
-            if isinstance(entry, str) and "unconfined" in entry.lower():
-                return False, f"HostConfig.SecurityOpt {entry!r} (unconfined) is forbidden"
-
-    return True, "ok"
+        raise Refused("the body is not an object")
+    host = _clean(body.pop("HostConfig", None) or {}, _HOST_FIELDS, "HostConfig")
+    container = _clean(body, _CONTAINER_FIELDS, "container")
+    if "Image" not in container:
+        raise Refused("no image given")
+    name, value = own_label()
+    return {**container,
+            "Labels": {**container.get("Labels", {}), name: value},
+            "HostConfig": {**host, "SecurityOpt": _NO_NEW_PRIVILEGES}}

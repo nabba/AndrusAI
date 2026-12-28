@@ -5,7 +5,7 @@ Runs as ``python3 -m app.research.experiment_job`` inside the SAME throwaway
 sandbox image the verified mutation engine uses (``Dockerfile.evolver``), but
 with the container's ENTRYPOINT overridden to this module. It owns no
 infrastructure: ``app.research.experiment`` (gateway side) spawns the
-container through the existing docker-proxy via the generic
+container through the Docker filter via the generic
 ``evolver_spawn.run_container_job`` transport, passing this module as the
 entrypoint and ``AAI_EXPERIMENT_JOB`` as the job env-var.
 
@@ -16,8 +16,8 @@ share only the Docker transport mechanics. Distinct sentinels
 ``app.self_improvement`` internals — the only contract between them is the
 generic create → start → wait → logs → extract → remove transport.
 
-I/O contract (container-native — no shared volume, per ``VOLUMES: 0`` on the
-docker-proxy):
+I/O contract (container-native — no shared volume: the Docker filter refuses
+them):
   * **Input**: the job spec arrives as JSON in ``$AAI_EXPERIMENT_JOB``
     (``{"script": <python source>, "timeout_s"?: int}``).
   * **Output**: a single JSON object on stdout, sentinel-wrapped so the

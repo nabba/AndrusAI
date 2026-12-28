@@ -4,11 +4,10 @@ calendar_tools.py — macOS Calendar automation via AppleScript through bridge.
 Integrates with Calendar.app which syncs with iCloud, Google, Exchange.
 Zero external dependencies.
 
-IMPORTANT: AppleScript's `date "..."` parser is locale-dependent — an English
-date string like "April 19, 2026" fails on a Mac configured for Finnish or
-Estonian locale with a cryptic "Invalid date and time" syntax error.  All
-date construction here uses numeric component assignment (year/month/day/
-hours/minutes/seconds) which is locale-independent.
+The scripts themselves live in host_bridge/scripts/, where agents cannot edit
+them. This module only names an operation and passes values as arguments, so a
+title or calendar name can never become script code. A new operation has to be
+added to host_bridge/command_policy.py first.
 
 Usage:
     from app.tools.calendar_tools import create_calendar_tools
@@ -56,50 +55,14 @@ _CALENDAR_SKIP_LIST = [
 ]
 
 
-def _escape_applescript_string(s: str) -> str:
-    """Escape a string for embedding inside AppleScript double-quotes.
-
-    AppleScript accepts `\\\"` for a literal quote and `\\\\` for a literal
-    backslash; everything else passes through unchanged. Newlines are stripped
-    because they terminate statements.
-    """
-    return (
-        s.replace("\\", "\\\\")
-         .replace('"', '\\"')
-         .replace("\n", " ")
-         .replace("\r", " ")
-    )
+def _iso(dt: datetime) -> str:
+    """Format a date the way the bridge's calendar scripts expect it."""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def _applescript_date_from_components(
-    varname: str, dt: datetime, at_midnight: bool = True,
-) -> str:
-    """Build a locale-independent AppleScript snippet that creates a date.
-
-    Returns a multi-line AppleScript string that assigns a `date` value to
-    the given variable name using numeric component assignment.  This avoids
-    the locale trap of `date "April 19, 2026"` which fails on non-English
-    Macs.
-
-    Args:
-        varname: AppleScript variable name (e.g. "startDate").
-        dt: Python datetime to convert.
-        at_midnight: If True, force time to 00:00:00 regardless of dt's time.
-                     If False, use dt's actual hour/minute/second.
-    """
-    if at_midnight:
-        hours, minutes, seconds = 0, 0, 0
-    else:
-        hours, minutes, seconds = dt.hour, dt.minute, dt.second
-    return (
-        f"set {varname} to current date\n"
-        f"set year of {varname} to {dt.year}\n"
-        f"set month of {varname} to {dt.month}\n"
-        f"set day of {varname} to {dt.day}\n"
-        f"set hours of {varname} to {hours}\n"
-        f"set minutes of {varname} to {minutes}\n"
-        f"set seconds of {varname} to {seconds}\n"
-    )
+def _one_line(text: str) -> str:
+    """Event titles, locations and calendar names are single-line fields."""
+    return text.replace("\n", " ").replace("\r", " ")
 
 
 def _parse_natural_date(text: str) -> datetime | None:
@@ -163,9 +126,9 @@ def create_calendar_tools(agent_id: str) -> list:
     except ImportError:
         return []
 
-    def _run_applescript(script: str, timeout: int = 30) -> str:
-        """Execute AppleScript via bridge and return output."""
-        result = bridge.execute(["osascript", "-e", script], timeout=timeout)
+    def _run_script(operation: str, *values: str, timeout: int = 30) -> str:
+        """Run one of the bridge's fixed calendar scripts and return its output."""
+        result = bridge.execute(["botarmy-script", operation, *values], timeout=timeout)
         if "error" in result:
             return f"Error: {result.get('detail', result['error'])}"
         output = result.get("stdout", "").strip()
@@ -184,20 +147,6 @@ def create_calendar_tools(agent_id: str) -> list:
     # permission check on every tool invocation.
     _swift_probe_state: dict = {"available": None}
 
-    def _swift_script_host_path() -> str:
-        """Return the host-filesystem path to the Swift helper.
-
-        The script lives in workspace/scripts/ which is volume-mounted,
-        so `workspace_host_path` + '/scripts/calendar_events.swift' is the
-        host path the bridge can actually read.
-        """
-        from app.config import get_settings
-        s = get_settings()
-        host_ws = getattr(s, "workspace_host_path", "") or ""
-        if not host_ws:
-            return ""
-        return f"{host_ws.rstrip('/')}/scripts/calendar_events.swift"
-
     def _swift_query_events(
         start_dt: datetime, end_dt: datetime, calendar_name: str = "",
     ) -> list[dict] | None:
@@ -210,19 +159,9 @@ def create_calendar_tools(agent_id: str) -> list:
         if _swift_probe_state["available"] is False:
             return None  # already failed once, don't retry every call
 
-        script_path = _swift_script_host_path()
-        if not script_path:
-            _swift_probe_state["available"] = False
-            logger.debug("calendar_tools: workspace_host_path unset, can't locate Swift helper")
-            return None
-
-        cmd = [
-            "swift", script_path, "list",
-            "--start", start_dt.strftime("%Y-%m-%dT%H:%M:%S"),
-            "--end", end_dt.strftime("%Y-%m-%dT%H:%M:%S"),
-        ]
+        cmd = ["botarmy-script", "calendar-events", _iso(start_dt), _iso(end_dt)]
         if calendar_name:
-            cmd += ["--calendar", calendar_name]
+            cmd.append(calendar_name)
 
         try:
             result = bridge.execute(cmd, timeout=20)
@@ -291,16 +230,7 @@ def create_calendar_tools(agent_id: str) -> list:
         Cached per-tool-factory call — the calendar list rarely changes
         during a single session.
         """
-        script = '''
-tell application "Calendar"
-    set out to ""
-    repeat with c in calendars
-        set out to out & (name of c) & linefeed
-    end repeat
-    return out
-end tell
-'''
-        raw = _run_applescript(script, timeout=15)
+        raw = _run_script("calendar-names", timeout=15)
         if raw.startswith("Error:") or raw.startswith("Calendar error:"):
             return []
         return [line.strip() for line in raw.splitlines() if line.strip()]
@@ -315,37 +245,9 @@ end tell
         bridge.execute() with its own 15s timeout, so one slow calendar
         doesn't block the others.
         """
-        start_script = _applescript_date_from_components("startDate", start_dt, at_midnight=True)
-        end_script = _applescript_date_from_components("endDate", end_dt, at_midnight=False)
-        safe_name = _escape_applescript_string(cal_name)
-        script = f'''
-with timeout of 12 seconds
-tell application "Calendar"
-    {start_script}
-    {end_script}
-    set output to ""
-    try
-        set cal to calendar "{safe_name}"
-        set evts to (every event of cal whose start date >= startDate and start date <= endDate)
-        repeat with evt in evts
-            set evtStart to start date of evt
-            set evtTitle to summary of evt
-            set evtLoc to location of evt
-            if evtLoc is missing value then set evtLoc to ""
-            set output to output & (evtStart as string) & " | " & evtTitle
-            if evtLoc is not "" then
-                set output to output & " @ " & evtLoc
-            end if
-            set output to output & linefeed
-        end repeat
-    on error errMsg
-        return ""
-    end try
-    return output
-end tell
-end timeout
-'''
-        result = _run_applescript(script, timeout=15)
+        result = _run_script(
+            "calendar-list", cal_name, _iso(start_dt), _iso(end_dt), timeout=15,
+        )
         if result.startswith("Error:") or result.startswith("Calendar error:"):
             return cal_name, ""
         return cal_name, result
@@ -521,35 +423,10 @@ end timeout
             if not end_dt:
                 return f"Calendar error: could not parse end_date '{end_date}'. Try ISO format like '2026-04-20 15:00'."
 
-            # Escape quotes for AppleScript
-            title_esc = title.replace('"', '\\"')
-            location_esc = location.replace('"', '\\"')
-            notes_esc = notes.replace('"', '\\"')
-
-            cal_target = "first calendar"
-            if calendar_name:
-                cal_target = f'calendar "{calendar_name}"'
-
-            start_script = _applescript_date_from_components("startDate", start_dt, at_midnight=False)
-            end_script = _applescript_date_from_components("endDate", end_dt, at_midnight=False)
-
-            props = f'summary:"{title_esc}", start date:startDate, end date:endDate'
-            if location:
-                props += f', location:"{location_esc}"'
-            if notes:
-                props += f', description:"{notes_esc}"'
-
-            script = f'''
-tell application "Calendar"
-    {start_script}
-    {end_script}
-    tell {cal_target}
-        make new event with properties {{{props}}}
-    end tell
-    return "Event created: {title_esc} at " & (startDate as string)
-end tell
-'''
-            return _run_applescript(script)
+            return _run_script(
+                "calendar-create", _one_line(title), _iso(start_dt), _iso(end_dt),
+                _one_line(calendar_name), _one_line(location), notes,
+            )
 
     class _SearchEventsInput(BaseModel):
         query: str = Field(description="Search keyword to match in event titles")
@@ -652,49 +529,14 @@ end tell
             if not target_dt:
                 return f"Calendar error: could not parse date '{date}'. Try ISO format like '2026-04-20'."
 
-            title_escaped = title.replace('"', '\\"')
             start_of_day = target_dt.replace(hour=0, minute=0, second=0, microsecond=0)
             end_of_day = target_dt.replace(hour=23, minute=59, second=59, microsecond=0)
 
-            start_script = _applescript_date_from_components("targetDate", start_of_day, at_midnight=True)
-            end_script = _applescript_date_from_components("endDate", end_of_day, at_midnight=False)
-
-            # Iterate per-calendar to find the event; delete on first hit.
-            skip_list_str = ", ".join(f'"{_escape_applescript_string(s)}"' for s in _CALENDAR_SKIP_LIST)
-            script = f'''
-with timeout of 60 seconds
-tell application "Calendar"
-    {start_script}
-    {end_script}
-    set skipList to {{{skip_list_str}}}
-    set deletedFrom to ""
-    repeat with cal in calendars
-        set calName to name of cal
-        if calName is in skipList then
-            -- skipped
-        else
-            try
-                with timeout of 10 seconds
-                    set matched to (every event of cal whose summary is "{title_escaped}" and start date >= targetDate and start date <= endDate)
-                    if (count of matched) > 0 then
-                        delete item 1 of matched
-                        set deletedFrom to calName
-                        exit repeat
-                    end if
-                end timeout
-            on error
-                -- continue searching other calendars
-            end try
-        end if
-    end repeat
-    if deletedFrom is "" then
-        return "No event found: {title_escaped} on {date}"
-    end if
-    return "Deleted event: {title_escaped} on {date} from [" & deletedFrom & "]"
-end tell
-end timeout
-'''
-            return _run_applescript(script)
+            # Looks through each calendar in turn; deletes the first match.
+            return _run_script(
+                "calendar-delete", _one_line(title), _iso(start_of_day), _iso(end_of_day),
+                *_CALENDAR_SKIP_LIST,
+            )
 
     return [
         ListEventsTool(),

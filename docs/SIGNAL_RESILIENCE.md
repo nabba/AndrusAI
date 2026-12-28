@@ -103,6 +103,53 @@ memory limit — a *separate* lever from the boot fix), docker `RestartCount`
 (a Docker-level crash loop), or "running, StartedAt=…" (still booting).
 Diagnostics are best-effort and never crash the watchdog.
 
+## Private socket and gate
+
+signal-cli has no login: whoever reaches it can read and write messages as the
+bot. The owner's answers to command approvals travel that way, so containers must
+not reach it.
+
+```
+programs on the Mac ──────────────► ~/.crewai-bridge/signal-cli/socket → signal-cli
+containers → 127.0.0.1:7583 (gate) ─┘
+```
+
+Only the Mac user can open the socket's folder. The gate (`signal/signal_gate.py`,
+run by the forwarder) wants the gateway secret and passes on three things: the
+version, and messages and reactions **to the owner**. It refuses reading and
+editing messages. Attachments must be files in `workspace/`; the gate reads them
+itself and follows no links. It also refuses texts that plainly imitate a command
+approval, but a disguised one can get through. An imitation approves nothing: only
+an answer with an id from the bridge does.
+
+The forwarder's LaunchAgent needs `GATEWAY_SECRET` (the same as in `.env`) and
+`SIGNAL_OWNER_NUMBER`. Refusals are in its log as `[signal-gate] REFUSED …`.
+`WORKSPACE_HOST_PATH` in `.env` must be spelled like the forwarder's own folder in
+its LaunchAgent, or attachments are refused.
+
+### Moving signal-cli to the socket
+
+The programs use the socket as soon as its folder exists, and the old address
+until then. So do these steps in one go:
+
+1. Create the folder: `mkdir -m 700 ~/.crewai-bridge/signal-cli`
+2. In signal-cli's LaunchAgent, replace the program and its arguments by the lines
+   below. The `rm` removes a socket left behind by a crash, which would stop
+   signal-cli from starting.
+
+   ```xml
+   <string>/bin/sh</string>
+   <string>-c</string>
+   <string>S="$HOME/.crewai-bridge/signal-cli/socket"; rm -f "$S"; exec /opt/homebrew/bin/signal-cli -a +NUMBER daemon --socket "$S" --receive-mode manual</string>
+   ```
+3. Reload that agent and the forwarder's (`launchctl bootout`, then `bootstrap`; a
+   plain restart does not read a changed LaunchAgent). Restart the bridge and the
+   watchdog.
+4. Check the forwarder's log for `[signal-gate] listening on ('127.0.0.1', 7583)`,
+   then send the bot a message and wait for the reply.
+
+To go back: restore the old arguments, delete the folder and reload the agents.
+
 ## Installation
 
 ```bash

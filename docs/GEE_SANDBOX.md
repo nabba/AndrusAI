@@ -29,8 +29,8 @@ switch** — `sandboxed_gee_exec_enabled` (default OFF) — separate from pdf's.
 
 So containerizing **strictly shrinks the blast radius**: a sandbox escape sees
 only the EE key + internet — which it already had in-process — and loses
-everything else. With the docker-broker (PR #151) active, the bridge-network
-gee container also can't be created with binds/privileged. The residual (EE-key
+everything else. The Docker filter also
+refuses host folders and privileges for the gee container. The residual (EE-key
 exfil + egress) is the reason it's an explicit opt-in.
 
 ## Activation

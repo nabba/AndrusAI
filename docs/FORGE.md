@@ -563,7 +563,7 @@ see the full timeline of audits. The corresponding `audit_log` event has
 | Source type | Where it runs | What it can do |
 |---|---|---|
 | `declarative` | Gateway-side interpreter ([declarative.py](../app/forge/runtime/declarative.py)) | Single capability-guarded HTTP call. URL templating with parameter substitution, query/body, timeout, JSON-path projection. |
-| `python_sandbox` | Existing Docker sandbox ([python_sandbox.py](../app/forge/runtime/python_sandbox.py)) | Pure compute. Network disabled, RO filesystem, mem/CPU caps. JSON IO via stdin/stdout. **No I/O in the current phase** — a future phase will add a capability-mediated I/O bridge. |
+| `python_sandbox` | Existing Docker sandbox ([python_sandbox.py](../app/forge/runtime/python_sandbox.py)) | Pure compute. Network disabled, RO filesystem, mem/CPU caps. Code and params travel inside the start request, the result comes back on stdout. **No I/O in the current phase** — a future phase will add a capability-mediated I/O bridge. |
 
 In-process Python is **forbidden**. Forged code never enters the gateway's
 address space. This is the single most load-bearing safety property: a

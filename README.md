@@ -127,7 +127,7 @@ The regression test replays the full 6-turn failure and demands it resolve corre
                           ┌──────────────────┐
                           │  Signal (phone)  │
                           └────────┬─────────┘
-                                   │ signal-cli daemon :7583
+                                   │ signal-cli daemon (private socket)
                 ┌──────────────────┼──────────────────┐
                 │                  ▼                  │
                 │   FastAPI gateway :8765 (127.0.0.1) │
@@ -321,7 +321,7 @@ Per-project isolation:
 
 ## Signal-first interface
 
-The primary interface is Signal on a phone. signal-cli runs as a daemon (port 7583) on the host. The gateway:
+The primary interface is Signal on a phone. signal-cli runs as a daemon on the host and listens only on a private socket; containers reach it through a gate on port 7583 ([docs/SIGNAL_RESILIENCE.md](docs/SIGNAL_RESILIENCE.md)). The gateway:
 
 1. Reacts 👀 within ~1 s (before any LLM call).
 2. Tries ~70 deterministic commands — `project status`, `budget override researcher 100`, `evolve`, `kb add <url>`, `watch <YouTube URL>`, `schedule check sales daily at 9am` — each handled in < 50 ms with no LLM call.
@@ -461,7 +461,7 @@ remediation sat strictly outside the safety perimeter.
 - macOS on Apple Silicon (tested on M4 Max 48 GB).
 - Docker Desktop with ≥ 16 GB RAM allocated.
 - Native Ollama: `brew install ollama && ollama pull qwen3:30b-a3b`.
-- signal-cli registered with your Signal account: `signal-cli daemon --http 7583`.
+- signal-cli registered with your Signal account.
 - Python 3.13 on host with `mlx-lm` for QLoRA training.
 - Firebase Firestore project (for dashboard listeners).
 - API keys: Anthropic, OpenRouter, Google, Brave (optional).
@@ -483,7 +483,10 @@ cp host_bridge/capabilities.example.json host_bridge/capabilities.json
 # but missing from capabilities.json yields "403 Invalid capability token".
 
 # Start host services
-signal-cli daemon --http 7583 &
+mkdir -m 700 -p ~/.crewai-bridge/signal-cli
+signal-cli daemon --socket ~/.crewai-bridge/signal-cli/socket --receive-mode manual &
+set -a; . ./.env; set +a
+python signal/forwarder.py &   # passes messages on, both ways
 ollama serve &
 python -m host_bridge.main &   # FastAPI on 127.0.0.1:9100
 

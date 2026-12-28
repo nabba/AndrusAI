@@ -29,11 +29,14 @@ class MockBridge:
         self._execute_results: dict[str, dict] = {}
         self._default_execute = {"stdout": "", "stderr": "", "exit_code": 0}
         self._files: dict[str, str] = {}
+        self.commands: list[list[str]] = []
 
     def is_available(self) -> bool:
         return self._available
 
-    def execute(self, cmd: list[str]) -> dict:
+    def execute(self, cmd: list[str], working_dir: str = "/tmp",
+                timeout: int = 30, env: dict | None = None) -> dict:
+        self.commands.append(cmd)
         full_cmd = " ".join(cmd)
         # Try prefix matching: longest match first
         for key in sorted(self._execute_results, key=len, reverse=True):

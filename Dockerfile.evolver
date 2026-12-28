@@ -1,6 +1,6 @@
 # Dockerfile.evolver — ephemeral sandbox image for the verified mutation engine.
 #
-# The gateway spawns a throwaway container from this image (via docker-proxy)
+# The gateway spawns a throwaway container from this image (via docker-broker)
 # for each self-improvement run. Unlike the gateway image, this one bakes the
 # repo's .git so it can cut git worktrees from HEAD, and installs pytest so it
 # can run the real test suite against a candidate edit — all inside its OWN
