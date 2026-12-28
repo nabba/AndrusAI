@@ -340,13 +340,17 @@ def add_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None
 def put_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None:
     """Store an entry, or the new version of one that is there already."""
     from app.memory.chromadb_manager import embed
+    from app.memory.source_ledger import noted_rows
 
     embedding = embed(text)
     with library_lock(kb):
-        if not _notes_itself(col):
-            _note_changed(kb, col.name, [entry_id], [text], [labels])
-        col.upsert(ids=[entry_id], documents=[text], embeddings=[embedding],
-                   metadatas=only_these_labels(col, [entry_id], [labels]))
+        stored = rows_now(kb, col, [entry_id])
+        noted = {} if stored else noted_rows(kb, col.name)
+        with _taken_back_if_it_fails(kb, col, [entry_id], stored, noted):
+            if not _notes_itself(col):
+                _note_changed(kb, col.name, [entry_id], [text], [labels])
+            col.upsert(ids=[entry_id], documents=[text], embeddings=[embedding],
+                       metadatas=only_these_labels(col, [entry_id], [labels]))
 
 
 def write_passages(
@@ -401,7 +405,7 @@ def replace_passages(
         old_ids = [old for old in dict.fromkeys(find_old()) if old not in kept]
         noted = noted_rows(kb, col.name)
         stored = rows_now(kb, col, [*ids, *old_ids])
-        try:
+        with _taken_back_if_it_fails(kb, col, [*ids, *old_ids], stored, noted):
             for start in range(0, len(ids), _BATCH):
                 part = slice(start, start + _BATCH)
                 rows = [] if _notes_itself(col) else _not_noted(
@@ -417,14 +421,27 @@ def replace_passages(
                 _note_added(kb, col.name, *_columns(
                     row for row in rows if row[0] not in noted))
             delete_passages(kb, col, lambda: old_ids)
-        except Exception:
-            try:
-                _take_back(kb, col, [*ids, *old_ids], stored, noted)
-            except Exception:
-                logger.exception("library_store: a part of a %s text that failed "
-                                 "could not be taken back", kb)
-            raise
     return len(ids)
+
+
+@contextmanager
+def _taken_back_if_it_fails(
+    kb: str,
+    col: Any,
+    ids: list[str],
+    stored: dict[str, tuple[str, dict]],
+    noted: dict[str, tuple[str, dict] | None],
+) -> Iterator[None]:
+    """Store all passages of a text, or none. For the rest see `_take_back`."""
+    try:
+        yield
+    except Exception:
+        try:
+            _take_back(kb, col, ids, stored, noted)
+        except Exception:
+            logger.exception("library_store: a part of a %s text that failed "
+                             "could not be taken back", kb)
+        raise
 
 
 def _take_back(

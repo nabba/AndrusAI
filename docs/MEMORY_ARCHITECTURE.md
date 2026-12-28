@@ -686,17 +686,19 @@ Workflow:
 1.  **Layer 2 novelty check** (decisive): rejects COVERED drafts.
 2.  **classify_kb(draft)** — uses `draft.proposed_kb` if set, otherwise
     invokes a 16-token LLM classifier.
-3.  **Allocate deterministic ID**: `skill_<kb>_<sha256(kb,topic,now)[:16]>`.
+3.  **Allocate an ID**: `skill_<kb>_<16 random hex digits>`.
 4.  **Build provenance** including (when set) trajectory fields:
     * `tip_type` — strategy / recovery / optimization
     * `source_trajectory_id`
     * `agent_role`
 5.  **`_write_to_kb(kb, record)`** — adapter that knows the per-KB
     `add_*` API. Mirrors trajectory-provenance keys into ChromaDB
-    metadata so retrieval can filter on them.
-6.  **Mark supersession** — old records' `status="superseded"`, `superseded_by=new_id`.
-7.  **Persist SkillRecord** to the cross-KB index (`skill_records`
-    collection — the source of truth for enumeration).
+    metadata so retrieval can filter on them. Searches leave the lesson
+    out until it is in the index.
+6.  **Persist SkillRecord** to the cross-KB index (`skill_records`
+    collection — the source of truth for enumeration). If that fails, the
+    passage is removed from the KB again and `integrate` returns None.
+7.  **Mark supersession** — old records' `status="superseded"`, `superseded_by=new_id`.
 8.  **Close the originating gap** with `RESOLVED_NEW` and a notes link
     to the new record.
 

@@ -30,6 +30,7 @@ IMMUTABLE — infrastructure-level module.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import re
@@ -218,6 +219,19 @@ def _write_to_kb(kb: str, record: SkillRecord) -> bool:
         return False
 
 
+def _remove_from_kb(kb: str, record_id: str) -> None:
+    """Remove the passage of a lesson that did not get into the index. No search
+    shows it, but the novelty check would take the lesson for known."""
+    from app.memory.library_store import delete_passages
+
+    try:
+        store = importlib.import_module(f"app.{kb}.vectorstore").get_store()
+        delete_passages(kb, store._collection, lambda: [record_id])
+    except Exception:
+        logger.warning("integrate: the passage of %s stays in %s without its entry "
+                       "in the index", record_id, kb, exc_info=True)
+
+
 # ── Provenance store ─────────────────────────────────────────────────────────
 
 # Lightweight SkillRecord index kept in ChromaDB so we can enumerate all
@@ -266,17 +280,6 @@ def _persist_record(record: SkillRecord) -> bool:
     except Exception:
         logger.debug("_persist_record failed", exc_info=True)
         return False
-
-
-def _forget_record(record_id: str) -> None:
-    """Take a lesson that could not be stored out of the index again."""
-    from app.memory.library_store import delete_passages
-
-    try:
-        delete_passages("memory", _get_records_collection(), lambda: [record_id])
-    except Exception:
-        logger.warning("integrate: %s stays in the index without its passage",
-                       record_id, exc_info=True)
 
 
 def load_record(record_id: str) -> Optional[SkillRecord]:
@@ -460,9 +463,8 @@ def integrate(
         1. Novelty check on content — reject if COVERED.
         2. Classify destination KB (honors draft.proposed_kb if valid).
         3. Allocate an ID of its own.
-        4. Persist SkillRecord to the index. A lesson that is not there is
-           left out of every search.
-        5. Write content to the chosen KB.
+        4. Write content to the chosen KB. No search shows it yet.
+        5. Persist SkillRecord to the index. From here on it is found.
         6. Mark supersession on any old records the draft replaces.
         7. Mark the originating gap as RESOLVED_NEW.
 
@@ -548,15 +550,15 @@ def integrate(
         created_at=now,
     )
 
-    # 4. Persist to index
-    if not _persist_record(record):
-        logger.warning(f"integrate: '{draft.topic}' could not be added to the index")
-        return None
-
-    # 5. Write to KB
+    # 4. Write to KB
     if not _write_to_kb(kb, record):
         logger.warning(f"integrate: write_to_kb[{kb}] failed for '{draft.topic}'")
-        _forget_record(record_id)
+        return None
+
+    # 5. Persist to index
+    if not _persist_record(record):
+        logger.warning(f"integrate: '{draft.topic}' could not be added to the index")
+        _remove_from_kb(kb, record_id)
         return None
 
     # 6. Mark supersession on old records

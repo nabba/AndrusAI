@@ -3600,58 +3600,101 @@ def test_a_new_version_does_not_keep_the_labels_of_the_old_one(worker, way):
     assert col.get()["metadatas"] == [{"part": 2}]
 
 
-@pytest.mark.parametrize("fails", [None, "_persist_record", "_write_to_kb"])
-def test_a_lesson_replaces_another_only_when_it_is_stored(workspace, monkeypatch, fails):
-    """Without its entry in the index a lesson is left out of every search."""
+@pytest.fixture
+def lessons(workspace, monkeypatch) -> SimpleNamespace:
+    """Store lessons in the research library as the self-improver does."""
     from app.episteme import vectorstore
     from app.self_improvement import integrator
     from app.self_improvement.types import SkillDraft
 
-    def draft(text: str, **more: Any) -> SkillDraft:
-        return SkillDraft(id="", topic=text, content_markdown=text, rationale="",
-                          proposed_kb="episteme", **more)
-
-    store = _open("episteme", workspace.root)
+    store, closed = _open("episteme", workspace.root), []
     monkeypatch.setattr(vectorstore, "_store", store)
     monkeypatch.setattr(integrator, "novelty_report", lambda *_a, **_k: SimpleNamespace(
         decision=None, nearest_distance=1.0, nearest_kb=""))
-    closed = []
-    monkeypatch.setattr(integrator, "update_gap_status", lambda *a, **_k: closed.append(a[0]))
-    old = integrator.integrate(draft("refunds take ten days"))
+    monkeypatch.setattr(integrator, "update_gap_status", lambda gap, *_a, **_k: closed.append(gap))
+
+    def learn(text: str, **more: Any) -> Any:
+        return integrator.integrate(SkillDraft(
+            id="", topic="refunds", content_markdown=text, rationale="",
+            proposed_kb="episteme", **more))
+
+    def found() -> list[list[str]]:
+        """What a search in the library, one in the index and the list show."""
+        return [[hit["text"] for hit in store.query("refunds", 5)],
+                [lesson.content_markdown for lesson in integrator.search_skills("refunds", 5)],
+                [lesson.content_markdown for lesson in integrator.list_records()]]
+
+    return SimpleNamespace(learn=learn, found=found, store=store, closed=closed)
+
+
+@pytest.mark.parametrize("fails", [None, "episteme", "skill_records"])
+def test_a_lesson_replaces_another_only_when_it_is_stored(workspace, lessons, monkeypatch, fails):
+    """Neither library nor index may keep a part of one that failed: a rebuild
+    would show it, and the novelty check would take it for known."""
+    old = lessons.learn("refunds take ten days")
+    kept = [lessons.store._collection, workspace.manager.get_client().get_or_create_collection(
+        "skill_records")]
+    real = type(kept[0]).upsert
+    seen = []
+
+    def upsert(self: Any, **rows: Any) -> None:
+        seen.append(lessons.found())
+        if fails and fails in self.name:
+            _disk_full()
+        real(self, **rows)
+
     with monkeypatch.context() as broken:
-        if fails:
-            broken.setattr(integrator, fails, lambda *_: False)
-        new = integrator.integrate(draft(
-            "refunds take five days", supersedes=[old.id], created_from_gap="g1"))
+        broken.setattr(type(kept[0]), "upsert", upsert)
+        new = lessons.learn("refunds take five days", supersedes=[old.id], created_from_gap="g1")
 
-    assert (new is None, closed) == ((True, []) if fails else (False, ["g1"]))
-    found = [hit["text"] for hit in store.query("refunds", 5)]
-    assert found == ["refunds take ten days" if fails else "refunds take five days"]
-    assert [lesson.topic for lesson in integrator.list_records()] == found
+    assert (new is None, lessons.closed) == ((True, []) if fails else (False, ["g1"]))
+    text = "refunds take ten days" if fails else "refunds take five days"
+    assert lessons.found() == [[text]] * 3
+    assert seen[:2] == [[["refunds take ten days"]] * 3] * len(seen[:2]), "found too early"
+    if fails:
+        assert [col.get()["ids"] for col in kept] == [[old.id], [old.id]]
+        for library, col in zip(("episteme", "memory"), kept):
+            assert [name for name, row in _noted(library, col.name).items() if row] == [old.id]
 
 
-def test_a_lesson_that_fails_leaves_another_of_the_same_second_alone(workspace, monkeypatch):
-    from app.episteme import vectorstore
+def test_a_lesson_that_fails_leaves_another_of_the_same_second_alone(lessons, monkeypatch):
     from app.self_improvement import integrator
-    from app.self_improvement.types import SkillDraft
 
     class _Clock(datetime):
         @classmethod
         def now(cls, tz: Any = None) -> datetime:
             return cls(2026, 1, 1, tzinfo=tz)
 
-    store = _open("episteme", workspace.root)
-    monkeypatch.setattr(vectorstore, "_store", store)
     monkeypatch.setattr(integrator, "datetime", _Clock)
-    monkeypatch.setattr(integrator, "novelty_report", lambda *_a, **_k: SimpleNamespace(
-        decision=None, nearest_distance=1.0, nearest_kb=""))
-    first, second = (SkillDraft(id="", topic="refunds", content_markdown=text, rationale="",
-                                proposed_kb="episteme") for text in (
-                         "refunds take ten days", "refunds take five days"))
-    kept = integrator.integrate(first)
+    lessons.learn("refunds take ten days")
     with monkeypatch.context() as broken:
-        broken.setattr(integrator, "_write_to_kb", lambda *_: False)
-        assert integrator.integrate(second) is None
+        broken.setattr(integrator, "_persist_record", lambda *_: False)
+        assert lessons.learn("refunds take five days") is None
 
-    assert [lesson.id for lesson in integrator.list_records()] == [kept.id]
-    assert [hit["text"] for hit in store.query("refunds", 5)] == ["refunds take ten days"]
+    assert lessons.found() == [["refunds take ten days"]] * 3
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_an_entry_that_could_not_be_stored_is_taken_back(workspace, monkeypatch, there):
+    """Its new version was in the ledger, so a rebuild made it what it never was."""
+    from app.memory.library_store import put_entry
+
+    col = _open("philosophy", workspace.root)._collection
+    if there:
+        put_entry("philosophy", col, "x1", "before", {"status": "archived"})
+    with monkeypatch.context() as broken:
+        real, calls = type(col).upsert, []
+
+        def upsert(self: Any, **rows: Any) -> None:
+            calls.append(rows)
+            if len(calls) == 1:
+                _disk_full()
+            real(self, **rows)
+
+        broken.setattr(type(col), "upsert", upsert)
+        with pytest.raises(OSError):
+            put_entry("philosophy", col, "x1", "after", {"status": "active"})
+
+    before = ("before", {"status": "archived"}) if there else None
+    assert _noted("philosophy", col.name).get("x1") == before
+    assert col.get()["documents"] == (["before"] if there else [])
