@@ -485,6 +485,55 @@ def test_a_loss_is_not_a_profit(beliefs, pipeline, loss):
             said.replace("€10 million", right)).decision == GroundingDecision.ALLOW
 
 
+@pytest.mark.parametrize("now", [
+    "actually it is €0.71 today",
+    "actually today's price is €0.71",
+    "actually it's currently €0.71",
+    "actually the current price is €0.71",
+    "actually the latest share price is €0.71",
+    "actually it's €0.71 right now",
+    "actually it is now €0.71",
+    "actually it's now €0.71",
+    "actually it's €0.71 now.",
+    "actually it was €0.71 this morning",
+    "actually it is €0.71 at the moment",
+])
+def test_the_price_of_today_does_not_replace_one_of_the_past(beliefs, pipeline, now):
+    _teach(pipeline, SAID, CORRECTION)
+    assert "NOT SAVED" not in _teach(pipeline, SAID, now)[0]
+
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+    assert pipeline().check_egress(SAID).decision == GroundingDecision.BLOCK
+    assert pipeline().check_egress(TODAY).decision == GroundingDecision.BLOCK
+    assert "0.71" in pipeline().check_egress(TODAY).text
+
+
+@pytest.mark.parametrize("message", [
+    "Now, actually it's €0.595",
+    "I looked it up now, and it was actually €0.595",
+])
+def test_now_is_not_always_the_day_of_the_figure(beliefs, pipeline, message):
+    assert "NOT SAVED" not in _teach(pipeline, SAID, message)[0]
+
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+
+
+def test_a_now_that_may_mean_today_does_not_change_the_past(beliefs, pipeline):
+    _teach(pipeline, SAID, CORRECTION)
+
+    pipeline().observe_user_message("actually now it's €0.71", prior_response=SAID)
+
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+
+
+def test_an_offer_to_help_today_is_not_the_day_of_the_figure(beliefs, pipeline):
+    _teach(pipeline, SAID, CORRECTION)
+
+    said = f"{SAID} What else can I do for you today?"
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+
 def test_a_dash_between_words_is_not_a_minus(beliefs, pipeline):
     _teach(pipeline, SAID, CORRECTION)
 

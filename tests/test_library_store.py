@@ -2455,6 +2455,69 @@ def test_a_change_to_a_document_the_ledger_does_not_have_is_not_lost(worker, fir
     assert ledger.waiting_writes("philosophy") == []
 
 
+@pytest.mark.parametrize("reader", ["gateway", "worker"])
+def test_a_waiting_change_counts_also_without_the_rest_in_the_ledger(worker, reader):
+    from app.memory.library_store import add_entry, matching_ids, rows_now
+
+    stored = worker.store._collection
+    stored.add(ids=["p1", "p2"], documents=["one", "two"],
+               embeddings=[_fake_embed("one"), _fake_embed("two")],
+               metadatas=[{"status": "open"}, {"status": "open"}])
+    worker.gateway.replays = False
+    worker.collection.update(ids=["p1", "gone"], metadatas=[{"status": "resolved"}] * 2)
+    worker.settle()
+    collection = stored if reader == "gateway" else worker.collection
+
+    assert rows_now("philosophy", collection, ["p1", "p2", "gone"]) == {
+        "p1": ("one", {"status": "resolved"}), "p2": ("two", {"status": "open"})}
+    assert matching_ids("philosophy", collection, {"status": "resolved"}) == ["p1"]
+
+    add_entry("philosophy", collection, "p1", "one", {"status": "open"})
+    worker.settle()
+    _daily_pass()
+
+    assert _labels(worker.store)["p1"] == {"status": "resolved"}
+
+
+def test_a_replay_that_ends_while_the_library_is_read_is_not_missed(worker):
+    from app.memory import source_ledger as ledger
+    from app.memory.library_store import rows_now
+
+    stored = worker.store._collection
+    ledger.append_row("philosophy", stored.name, "p1", "one", {"n": 1})
+    ledger.replay_kb("philosophy")
+    worker.gateway.replays = False
+    worker.collection.update(ids=["p1"], metadatas=[{"n": 2}])
+    worker.settle()
+
+    class Slow:
+        name = stored.name
+
+        def get(self, **what: Any) -> dict:
+            found = stored.get(**what)
+            _daily_pass()
+            return found
+
+    assert rows_now("philosophy", Slow(), ["p1"]) == {"p1": ("one", {"n": 2})}
+    assert ledger.waiting_writes("philosophy") == []
+
+
+def test_a_worker_without_the_gateway_keeps_the_labels_of_an_entry(worker):
+    """The gateway not answering looks like an entry that is not there."""
+    from app.memory.library_store import add_entry
+
+    add_entry("philosophy", worker.collection, "p1", "one", {"status": "resolved"})
+    worker.settle()
+    _daily_pass()
+    worker.gateway.up = False
+
+    add_entry("philosophy", worker.collection, "p1", "one", {"status": "open"})
+    worker.settle()
+    _daily_pass()
+
+    assert _labels(worker.store) == {"p1": {"status": "resolved"}}
+
+
 def test_a_change_that_could_not_be_completed_keeps_waiting(worker, monkeypatch):
     from app.memory import source_ledger as ledger
 

@@ -135,7 +135,8 @@ class _ProxyCollection:
 
     def ids_where(self, where: dict) -> list[str]:
         """Ids of the matching documents, asked for in order to delete them.
-        Also of those that are only in the ledger so far.
+        Also of those that are only in the ledger so far. Those of which the
+        ledger has just a change are added by `library_store.matching_ids`.
 
         Raises if the gateway does not answer. A dropped delete would leave
         old text in place, or bring it back on the next replay.
@@ -205,7 +206,8 @@ class _ProxyCollection:
         if not target_ids and where:
             # Resolve ids gateway-side first, then tombstone (this is the one
             # gateway-dependent write; all others are local).
-            target_ids = self.ids_where(where)
+            from app.memory.library_store import matching_ids
+            target_ids = matching_ids(self._kb, self, where)
             if not target_ids:
                 return  # nothing matched
         if target_ids:

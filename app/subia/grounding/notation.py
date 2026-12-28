@@ -67,6 +67,14 @@ _DAY_FORMS: tuple[tuple[re.Pattern, Callable[[re.Match], str]], ...] = tuple(
         (r"\b(\d{4})\s*([qh][1-4])\b", lambda m: f"{m[1]}-{m[2].lower()}"),
         (rf"\b(\d{{1,2}}|{'|'.join(_NUMBERS)})\s+years?\s+ago\b",
          lambda m: _years_ago(m[1])),
+        # "Now" can also open a sentence, or say when the user found out.
+        (r"\b(?:today|tonight|this\s+(?:morning|afternoon|evening)|currently"
+         r"|current(?=\s+(?:\w+\s+){0,2}(?:price|value|quote)\b)"
+         r"|(?:latest|most\s+recent)(?=\s+(?:\w+\s+){0,2}(?:price|quote)\b)"
+         r"|(?:at|as\s+of)\s+(?:the\s+moment|present|now)|right\s+now)\b"
+         r"|(?:(?<=\bis\s)|(?<=['’]s\s))now\b"
+         r"|(?<=\s)now\b(?=\s*(?:[.;!?)]|$))",
+         lambda _: today().isoformat()),
         (r"\byesterday\b",
          lambda _: (today() - timedelta(days=1)).isoformat()),
         (r"\btomorrow\b",

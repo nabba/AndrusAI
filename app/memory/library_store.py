@@ -274,15 +274,21 @@ def remove_file(folder: Path, filename: str) -> None:
 def rows_now(kb: str, col: Any, ids: list[str]) -> dict[str, tuple[str, dict]]:
     """The text and labels of those of the passages that exist, also of what a
     worker process has written and the library does not have yet."""
-    from app.memory.source_ledger import waiting_rows
+    from app.memory.source_ledger import noted_rows, waiting_ids
 
+    # First: a replay can end while the library is read.
+    newer = set(waiting_ids(kb, col.name)).intersection(ids)
     stored: dict[str, tuple[str, dict] | None] = {}
     for start in range(0, len(ids), _BATCH):
         found = col.get(ids=ids[start:start + _BATCH],
                         include=["documents", "metadatas"]) or {}
         stored.update(zip(found.get("ids") or [], zip(
             found.get("documents") or [], found.get("metadatas") or [])))
-    stored.update(waiting_rows(kb, col.name))
+    if _notes_itself(col):      # the gateway may just not have answered
+        newer.update(name for name in ids if name not in stored)
+    if newer:
+        noted = noted_rows(kb, col.name, stored)
+        stored.update({name: noted[name] for name in newer if name in noted})
     return {name: (stored[name][0], stored[name][1] or {})
             for name in ids if stored.get(name)}
 
@@ -380,14 +386,16 @@ def replace_passages(
 def matching_ids(kb: str, col: Any, where: dict) -> list[str]:
     """Ids of the passages whose labels match ``where``, also of those that a
     worker process has written and the library does not have yet."""
-    from app.memory.source_ledger import surviving_ids, waiting_writes
+    from app.memory.source_ledger import waiting_ids
 
+    newer = waiting_ids(kb, col.name)      # first, as in `rows_now`
     if _notes_itself(col):
-        return col.ids_where(where)
-    ids = list((col.get(where=where, include=[]) or {}).get("ids") or [])
-    if waiting_writes(kb):
-        ids += surviving_ids(kb, col.name, where)
-    return list(dict.fromkeys(ids))
+        ids = col.ids_where(where)
+    else:
+        ids = (col.get(where=where, include=[]) or {}).get("ids") or []
+    changed = rows_now(kb, col, newer)
+    return list(dict.fromkeys(
+        [*ids, *(name for name, row in changed.items() if _has_labels(row, where))]))
 
 
 def matching_rows(kb: str, col: Any, where: dict) -> dict[str, tuple[str, dict]]:
@@ -395,8 +403,12 @@ def matching_rows(kb: str, col: Any, where: dict) -> dict[str, tuple[str, dict]]
     of what a worker process has written and the library does not have yet."""
     return {
         name: row for name, row in rows_now(kb, col, matching_ids(kb, col, where)).items()
-        if all(row[1].get(key) == value for key, value in where.items())
+        if _has_labels(row, where)
     }
+
+
+def _has_labels(row: tuple[str, dict], where: dict) -> bool:
+    return all(row[1].get(key) == value for key, value in where.items())
 
 
 def delete_passages(kb: str, col: Any, ids: list[str]) -> int:

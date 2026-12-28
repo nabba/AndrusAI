@@ -1691,24 +1691,30 @@ def count_surviving(kb_name: str, max_rows: Optional[int] = None) -> int:
     return sum(1 for row in state.values() if row is not None)
 
 
-def noted_rows(kb_name: str, collection: str) -> dict[str, Optional[tuple[str, dict]]]:
+def noted_rows(
+    kb_name: str, collection: str, stored: Optional[dict[str, tuple[str, dict]]] = None,
+) -> dict[str, Optional[tuple[str, dict]]]:
     """The text and labels each document of ``collection`` has after a full
-    replay, by doc id. None for one that the replay would delete."""
-    state, _ = _fold_ledger_from(ledger_path(kb_name), 0)
+    replay, by doc id. None for one that the replay would delete.
+
+    Some documents the ledger has updates of, but not the rest. ``stored`` is
+    what the library has: they are left out if it is not given.
+    """
+    known = {(collection, doc_id): (text or "", labels or {}, 0.0)
+             for doc_id, (text, labels) in (stored or {}).items()}
+    state, _ = _fold_ledger_from(ledger_path(kb_name), 0, base_state=known)
     return {doc_id: row and row[:2]
             for (name, doc_id), row in state.items() if name == collection}
 
 
-def waiting_rows(kb_name: str, collection: str) -> dict[str, Optional[tuple[str, dict]]]:
-    """Those of ``noted_rows`` that were noted since the oldest write of a
-    worker process that still waits. For all others the library is right: not
-    every change to it is noted."""
+def waiting_ids(kb_name: str, collection: str) -> list[str]:
+    """The documents noted since the oldest write of a worker process that still
+    waits. For all others the library is right: not every change to it is noted."""
     waiting = waiting_writes(kb_name)
     if not waiting:
-        return {}
-    noted = noted_rows(kb_name, collection)
-    return {row.doc_id: noted[row.doc_id] for row in read_since(kb_name, min(waiting))
-            if row.collection == collection and row.doc_id in noted}
+        return []
+    return list(dict.fromkeys(row.doc_id for row in read_since(kb_name, min(waiting))
+                              if row.collection == collection))
 
 
 def surviving_ids(kb_name: str, collection: str, where: Optional[dict] = None) -> list[str]:
