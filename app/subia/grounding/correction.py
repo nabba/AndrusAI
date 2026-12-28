@@ -395,6 +395,7 @@ class DetectedCorrection:
     measure: str = ""                    # e.g. "revenue"
     subject: str = ""                    # e.g. "tallink"; "" if unclear
     day: str = ""                        # e.g. "2022-04-14"
+    form: str = ""                       # e.g. "group", for "Tallink Grupp"
     attributed_date: str = ""
     matched_pattern: str = ""
     suggested_source_phrase: str = ""    # e.g. "Tallinn Stock Exchange"
@@ -450,6 +451,7 @@ class CorrectionCapture:
                     measure=figure.measure if figure else "",
                     subject=figure.subject if figure else "",
                     day=figure.day if figure else "",
+                    form=figure.form if figure else "",
                     attributed_date=date,
                     matched_pattern=pattern.pattern[:60],
                     suggested_source_phrase=source,
@@ -545,6 +547,7 @@ class CorrectionCapture:
                     "source": "user_correction",
                     "phrase": correction.suggested_source_phrase or "",
                     "url": correction.suggested_source_url or "",
+                    "form": correction.form,
                 }]
                 surviving = self._beliefs.upsert(
                     key, correction.normalized_value, evidence,

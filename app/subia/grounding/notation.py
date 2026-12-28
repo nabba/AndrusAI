@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from datetime import date, timedelta
+from functools import lru_cache
 
 # ── Days ─────────────────────────────────────────────────────────────
 
@@ -136,7 +137,13 @@ def split_days(text: str) -> tuple[set[str], str]:
 
 def days_in(text: str) -> set[str]:
     """The days a text names."""
-    return split_days(text)[0]
+    return set(_days_in(text, today()))
+
+
+# For each of its figures the same long answer is read again.
+@lru_cache(maxsize=32)
+def _days_in(text: str, _today: date) -> frozenset[str]:
+    return frozenset(split_days(text)[0])
 
 
 # ── Amounts ──────────────────────────────────────────────────────────
@@ -176,7 +183,12 @@ AMOUNT = re.compile(
 
 def amounts_in(text: str) -> list[re.Match]:
     """Every amount of money in a text, with its currency."""
-    return [match for match in AMOUNT.finditer(text) if currency_of(match[0])]
+    return list(_amounts_in(text))
+
+
+@lru_cache(maxsize=32)
+def _amounts_in(text: str) -> tuple[re.Match, ...]:
+    return tuple(match for match in AMOUNT.finditer(text) if currency_of(match[0]))
 
 
 def whole_amount(text: str, span: tuple[int, int]) -> tuple[int, int]:

@@ -14,9 +14,11 @@ is derived strictly from the EvidenceCheck.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Optional
 
+from .claims import named
 from .evidence import EvidenceCheck, GroundingDecision, GroundingVerdict
 
 
@@ -89,9 +91,11 @@ def _render_block(check: EvidenceCheck) -> str:
     )[:200]
     # Say which date the value is for: the draft may be about another one.
     date = cb.topic_key.partition("::")[2].replace("_", " ")
+    date = re.sub(r"^(\d{4})-([qh]\d)$", lambda day: f"{day[2].upper()} {day[1]}", date)
+    figure = named(v.claim)
     return (
         f"I started to say {v.claim.normalized_value}, but I have a verified "
-        f"belief that the value is {cb.value}"
+        f"belief that the {figure or 'value'} is {cb.value}"
         + (f" for {date}" if date else "")
         + (f" (source: {src})" if src else "")
         + ". I'll trust the verified belief over the draft and not send the "
@@ -107,7 +111,8 @@ def _render_escalate(check: EvidenceCheck) -> str:
             "for it. I'd rather fetch the data first than send something "
             "I'm not sure about — would you like me to look it up?"
         )
-    topic_phrase = v.claim.topic_hint.replace("_", " ") or "this fact"
+    topic_phrase = (named(v.claim) or v.claim.topic_hint.replace("_", " ")
+                    or "this fact")
     if v.suggested_source:
         return (
             f"I don't have a verified figure for {topic_phrase} yet. I can "

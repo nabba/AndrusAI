@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Optional
 
@@ -37,6 +37,7 @@ class FactualClaim:
     measure: str = ""            # which figure of that topic, e.g. "revenue"
     subject: str = ""            # whose figure, e.g. "tallink"; "" if unclear
     day: str = ""                # of which day, e.g. "2022-04-14"
+    form: str = ""               # of the company, as written: "group"
 
     def is_high_stakes(self) -> bool:
         """High-stakes = numeric + (date OR source) → must be backed."""
@@ -107,6 +108,7 @@ class Figure:
     measure: str      # which figure of that topic: "net_profit"; "" for a price
     subject: str      # whose: "tallinna_sadam"
     day: str          # "2022-04-14"; see notation.split_days
+    form: str = field(default="", compare=False)    # see `same_company`
 
 
 _QUALIFIER = (r"(?:net|gross|operating|adjusted|unadjusted|pre-tax|average|highest|lowest"
@@ -148,6 +150,34 @@ _COMPANY_WORDS = frozenset(
 )
 
 
+# "SoftBank Corp." belongs to "SoftBank Group", and each has a share price.
+_FORMS = {"grupp": "group", "holding": "group", "holdings": "group", "corporation": "corp",
+          "incorporated": "inc", "limited": "ltd"} | {form: form for form in (
+              "group corp inc ltd plc llc as asa ab oy oyj abp se sa nv ag gmbh spa").split()}
+
+
+def forms_of(subject: str, text: str) -> set[str]:
+    """What follows the name of a company in a text: "group as" for "Tallink
+    Grupp AS". One entry for every way it is written there."""
+    name = r"[\s-]+".join(map(re.escape, subject.split("_")))
+    found = set()
+    for match in re.finditer(rf"\b{name}((?:\s+[A-Z][A-Za-z]*\b){{1,3}})", text,
+                             re.IGNORECASE):
+        forms = []
+        for word in match[1].split():
+            if not word[0].isupper() or word.lower() not in _FORMS:
+                break
+            forms.append(_FORMS[word.lower()])
+        if forms:
+            found.add(" ".join(forms))
+    return found
+
+
+def same_company(one: str, other: str) -> bool:
+    """Whether two forms can be of one company. Without one it can be any."""
+    return not (one and other) or not set(one.split()).isdisjoint(other.split())
+
+
 # "Apple Inc.", "Enel S.p.A.", "J.P. Morgan", "E.ON", "Novo Nordisk A/S", "Booking.com".
 _DOTTED_NAME = re.compile(r"""\b(?:
       (?i:inc|corp|ltd|co|bros|intl|plc|llc)\.
@@ -187,19 +217,24 @@ def _starts_a_sentence(text: str, name_before: str) -> bool:
             or bool(_NOT_A_NAME.fullmatch(following[1])))     # not "J.P. Morgan"
 
 
+# How far around a topic word its company and its qualifiers can be. Reading on
+# to the ends of a long text for every one of them would take seconds.
+_AROUND = 400
+
+
 def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
     """Topic and measure of every topic word, and the text around it."""
     text = re.sub(r"\([^()]*\)", " ", text or "")
     for pattern, topic in _TOPIC_HINTS:
         for match in pattern.finditer(text):
-            before = text[:match.start()]
+            before = text[max(0, match.start() - _AROUND):match.start()]
             detail = _QUALIFIER_AFTER.match(text, match.end())
             measure = " ".join((
                 *_qualifiers_before(before),
                 "" if topic == "share_price" else match[0],
                 detail[1] if detail else ""))
             yield (topic, "_".join(measure.lower().split()),
-                   before, text[(detail or match).end():])
+                   before, text[(detail or match).end():][:_AROUND])
 
 
 def _qualifiers_before(before: str) -> list[str]:
@@ -278,6 +313,22 @@ def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str
         name.reverse()
     return "_".join(
         word.lower() for word in name if word.lower() not in _COMPANY_WORDS)
+
+
+def named(claim: FactualClaim) -> str:
+    """The figure of a claim in words: "Tallink adjusted share price". In an
+    answer they tell what a correction of it is about. "" when it is not clear."""
+    if not claim.subject:
+        return ""
+    whose = " ".join(word if word in _JOINS_NAMES else word[0].upper() + word[1:]
+                     for word in claim.subject.split("_"))
+    words = claim.measure.split("_") if claim.measure else []
+    if claim.topic_hint == "share_price":
+        before = [word for word in words if _IS_QUALIFIER.fullmatch(word)]
+        words = [*before, "share price", *(word for word in words if word not in before)]
+    form = claim.form.split(" ")[0]
+    form = form.capitalize() if form in ("group", "corp", "inc", "ltd") else form.upper()
+    return " ".join(word for word in (whose, form, *words) if word)
 
 
 def plain_words(text: str) -> str:
@@ -452,8 +503,8 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     The last text is the whole one, the others are what is said of the figure.
     """
     about = _first_said(topics_in(text) for text in [*texts, question])
-    subject = _first_said([
-        *(subjects_in(text) for text in texts), subjects_in(question, loose=True)])
+    subject = _first_said(subjects_in(text, loose=loose) for text, loose in [
+        *((text, False) for text in texts), (question, True)])
     day = _first_said(days_in(text) for text in [*texts, question])
     if not about or not subject or day in (None, VAGUE):
         return None
@@ -461,8 +512,13 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
         return None
     if about[0] in _ADDS_UP and _for_how_long_is_unclear([*texts, question]):
         return None
+    forms = next((found for text in [*texts, question]
+                  if (found := forms_of(subject, text))), {""})
+    form = max(forms, key=len)
+    if not all(same_company(form, other) for other in forms):
+        return None
     # Said without a day, it is about the day it is said.
-    return Figure(*about, subject, day or today().isoformat())
+    return Figure(*about, subject, day or today().isoformat(), form)
 
 
 # "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70",
@@ -530,6 +586,23 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
         for text in texts)
 
 
+# "€0.30 adjusted for the split", "€5 million (net)".
+_SAID_LATER = re.compile(
+    r"\b(?:(?:un)?adjusted|net|gross|pre-tax|(?:before|after)\s+(?:tax|interest)|average)\b",
+    re.IGNORECASE)
+
+
+def _is_qualified_later(figure: Figure, after: str) -> bool:
+    """Whether the words after an amount make it another figure than ``figure``."""
+    others = [found.start() for pattern, _ in _TOPIC_HINTS if (found := pattern.search(after))]
+    words = after[:min(others, default=None)].split()
+    while others and words and _IS_QUALIFIER.fullmatch(words[-1]):
+        words.pop()     # "and the average share price of Nordea"
+    said = {"_".join(word[0].lower().split())
+            for word in _SAID_LATER.finditer(" ".join(words))}
+    return any(f"_{word}_" not in f"_{figure.measure}_" for word in said)
+
+
 def _sentence_at(text: str, position: int) -> str:
     start = 0
     for end in _SENTENCE_END.finditer(text):
@@ -561,6 +634,9 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
                      and (days_in(sentence) or not days_in(text)))))
         figure = figure_meant([sentence, text], question) if clear else None
         if figure and _is_of_another(figure.subject, sentence, text):
+            figure = None
+        if figure and _is_qualified_later(
+                figure, sentence[sentence.find(amount[0]) + len(amount[0]):]):
             figure = None
         if figure and is_per_share(text, amount.span()):
             figure = for_one_share(figure)
@@ -607,13 +683,14 @@ def extract_claims(draft: str, question: str = "") -> list:
             text=m.group(0),
             kind=ClaimKind.NUMERIC_PRICE,
             span=m.span(),
-            normalized_value=amount_at(draft, m.span()),
+            normalized_value=amount_at(m[0], (0, len(m[0]))),
             attributed_source=attributed_source,
             attributed_date=attributed_date,
             topic_hint=figure.topic if figure else _topic_hint_for(window),
             measure=figure.measure if figure else "",
             subject=figure.subject if figure else "",
             day=figure.day if figure else "",
+            form=figure.form if figure else "",
         ))
 
     return out

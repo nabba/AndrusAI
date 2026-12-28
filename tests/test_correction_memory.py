@@ -171,6 +171,75 @@ def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
     assert "0.595" not in result.text
 
 
+@pytest.mark.parametrize("later", [
+    " adjusted for the split", ", adjusted for dividends,", " (unadjusted)",
+    " on an adjusted basis", " on average",
+])
+def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
+    said = f"Tallink share price was €0.30{later} on April 14, 2022."
+    assert "NOT SAVED" in _teach(pipeline, SAID, f"actually it's €0.30{later}")[0]
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+
+    result = pipeline().check_egress(said)
+
+    assert result.decision == GroundingDecision.ESCALATE
+    assert "0.595" not in result.text
+
+
+def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipeline):
+    adjusted = "Tallink adjusted share price was {} (adjusted for the split) on April 14, 2022."
+    _teach(pipeline, adjusted.format("€0.65"), "actually it's €0.595")
+    assert pipeline().check_egress(adjusted.format("€0.65")).decision == GroundingDecision.BLOCK
+    assert pipeline().check_egress(adjusted.format("€0.595")).decision == GroundingDecision.ALLOW
+
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+    both = SAID + " Tallink net profit was €10 million in Q3 2024."
+    assert "0.595" in pipeline().check_egress(both).text
+
+
+@pytest.mark.parametrize("one, other, same", [
+    ("SoftBank Corp.", "SoftBank Group", False), ("SoftBank Group", "SoftBank Corp.", False),
+    ("Porsche AG", "Porsche SE", False), ("Tallink Grupp AS", "Tallink", True),
+    ("Tallink", "Tallink Grupp", True), ("Tallink Grupp", "Tallink Group AS", True),
+    ("Apple Inc.", "Apple", True),
+])
+def test_a_group_is_not_the_company_that_it_owns(beliefs, pipeline, one, other, same):
+    """Most companies are called with and without "Group"."""
+    price = "{} share price was {} on April 14, 2022."
+    _teach(pipeline, price.format(one, "€200"), "actually it's €210")
+
+    wrong, right = (pipeline().check_egress(price.format(other, value))
+                    for value in ("€8000", "€210"))
+
+    if same:
+        assert (wrong.decision, right.decision) == (
+            GroundingDecision.BLOCK, GroundingDecision.ALLOW)
+    else:
+        assert wrong.decision == right.decision == GroundingDecision.ESCALATE
+        assert "€210" not in wrong.text
+
+
+@pytest.mark.parametrize("said, first, then", [
+    (SAID, "€0.595", "€0.61"),
+    ("Tallink Grupp AS average share price was €0.65 on April 14, 2022.", "€0.595", "€0.61"),
+    ("The share price of Bank of China was €0.40 on April 14, 2022.", "€0.45", "€0.46"),
+    ("Tallink's net profit was €10 million in Q3 2024.", "€12 million", "€13 million"),
+    ("Tallinna Sadam profit before tax was €10 million in Q3 2024.", "€12 million", "€13 million"),
+    ("Tallink profit was €0.20 per share in Q3 2024.", "€0.25", "€0.26"),
+])
+def test_a_correction_can_follow_the_answer_that_was_held_back(
+        beliefs, pipeline, said, first, then):
+    """That answer has to say which figure it is about."""
+    _teach(pipeline, said, f"actually it's {first}")
+    held_back = pipeline().check_egress(said)
+    assert held_back.decision == GroundingDecision.BLOCK
+
+    assert "NOT SAVED" not in _teach(pipeline, held_back.text, f"no, it was {then}")[0]
+
+    assert _values(beliefs) == [then]
+    assert then in pipeline().check_egress(said).text
+
+
 @pytest.mark.parametrize("draft", [
     "It was {} on April 14, 2022.",
     "Tallink was {} on April 14, 2022.",
@@ -1108,3 +1177,16 @@ def test_a_long_gap_in_a_text_does_not_hold_up_the_reply(pipeline):
     pipeline().observe_user_message(f"{CORRECTION}{gap}x", prior_response=SAID)
     pipeline().check_egress(f"Tallink share price was €0.595{gap}x")
     assert time.perf_counter() - started < 3
+
+
+@pytest.mark.parametrize("line", [
+    "Tallink Grupp share price was €0.65 on April 14, 2022. ", "Tallink share price was €0.65. ",
+    "| Tallink Grupp | share price | €0.65 | 2022-04-14 |\n", "with €5 million more it grew ",
+])
+def test_a_long_answer_with_many_figures_is_checked_fast(beliefs, pipeline, line):
+    """A table of 150 prices held the reply back for five seconds."""
+    started = time.process_time()
+
+    pipeline().check_egress("On April 14, 2022:\n" + line * 600, user_message=PRICE_QUESTION)
+
+    assert time.process_time() - started < 15

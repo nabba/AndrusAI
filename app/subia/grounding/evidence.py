@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter, GroundedBelief
-from .claims import FactualClaim
+from .claims import FactualClaim, same_company
 from .notation import ABOUT, days_in, same_amount
 from .source_registry import SourceRegistry
 
@@ -63,6 +63,13 @@ def _about(claim: FactualClaim) -> str:
     return about
 
 
+def _same_company(claim: FactualClaim, belief: GroundedBelief) -> bool:
+    """The key has no "Group" or "Corp.": most companies are called with and
+    without it."""
+    return all(same_company(claim.form, source.get("form", ""))
+               for source in belief.evidence_sources if isinstance(source, dict))
+
+
 def _belief_for(
     claim: FactualClaim, belief_adapter: BeliefAdapter,
 ) -> Optional[GroundedBelief]:
@@ -74,11 +81,14 @@ def _belief_for(
     if not (claim.topic_hint and claim.subject):
         return None
     if not claim.day.startswith(ABOUT):
-        return belief_adapter.find(topic_key_for(claim))
+        belief = belief_adapter.find(topic_key_for(claim))
+        return belief if belief and _same_company(claim, belief) else None
     # "4 years ago": the belief of the nearest day, if there is one near it.
     meant = date.fromisoformat(claim.day.removeprefix(ABOUT))
     near = []
     for belief in belief_adapter.find_all_days(_about(claim)):
+        if not _same_company(claim, belief):
+            continue
         try:
             day = date.fromisoformat(belief.topic_key.partition("::")[2])
         except ValueError:
