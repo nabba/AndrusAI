@@ -93,6 +93,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from operator import ge, gt, le, lt
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -1715,9 +1716,44 @@ def surviving_ids(kb_name: str, collection: str, where: Optional[dict] = None) -
     them that have the labels ``where``."""
     return [
         doc_id for doc_id, row in noted_rows(kb_name, collection).items()
-        if row is not None
-        and all(row[1].get(key) == value for key, value in (where or {}).items())
+        if row is not None and matches(row[1], where)
     ]
+
+
+def matches(labels: dict, where: Optional[dict]) -> bool:
+    """Whether labels match a ChromaDB filter, judged as ChromaDB does it.
+
+    For rows that the library does not have yet. A filter that is not known
+    here raises: a deletion must not pass over rows in silence.
+    """
+    def meets(key: str, wanted: Any) -> bool:
+        if key == "$and":
+            return all(matches(labels, part) for part in wanted)
+        if key == "$or":
+            return any(matches(labels, part) for part in wanted)
+        conditions = wanted if isinstance(wanted, dict) else {"$eq": wanted}
+        return all(_compare(labels.get(key), operator, operand)
+                   for operator, operand in conditions.items())
+
+    return all(meets(key, wanted) for key, wanted in (where or {}).items())
+
+
+_IN_ORDER = {"$gt": gt, "$gte": ge, "$lt": lt, "$lte": le}
+
+
+def _compare(value: Any, operator: str, operand: Any) -> bool:
+    if operator == "$ne":       # also true without the label, as in ChromaDB
+        return not _compare(value, "$eq", operand)
+    if operator == "$nin":
+        return not _compare(value, "$in", operand)
+    if operator == "$in":
+        return any(_compare(value, "$eq", one) for one in operand)
+    if operator == "$eq":       # True is not 1 there
+        return value == operand and isinstance(value, bool) == isinstance(operand, bool)
+    if operator in _IN_ORDER:
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and _IN_ORDER[operator](value, operand))
+    raise ValueError(f"a filter with {operator} cannot be applied to the ledger")
 
 
 def compact_ledger(kb_name: str, force: bool = False) -> CompactionResult:

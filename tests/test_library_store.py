@@ -3414,3 +3414,49 @@ def test_a_withdrawn_lesson_stays_away_when_the_search_fails(workspace, monkeypa
 
     found = [lesson.id for lesson, _ in integrator.search_skills_scored("refunds")]
     assert found == (["r2"] if broken == "embed" else [])
+
+
+@pytest.mark.parametrize("where, matching", [
+    ({"status": "active"}, {"p1"}),
+    ({"status": {"$eq": "active"}}, {"p1"}),
+    ({"status": {"$ne": "active"}}, {"p2", "p3"}),
+    ({"status": {"$in": ["active", "shadow"]}}, {"p1", "p2"}),
+    ({"status": {"$nin": ["shadow"]}}, {"p1", "p3"}),
+    ({"part": {"$gt": 1}}, {"p2", "p3"}),
+    ({"part": {"$gte": 2}}, {"p2", "p3"}),
+    ({"part": {"$lt": 2}}, {"p1"}),
+    ({"part": {"$lte": 2}}, {"p1", "p2"}),
+    ({"$and": [{"part": {"$gt": 1}}, {"status": "shadow"}]}, {"p2"}),
+    ({"$or": [{"part": 3}, {"status": "active"}]}, {"p1", "p3"}),
+    ({"$and": [{"part": {"$gt": 0}}, {"$or": [{"part": 1}, {"part": 3}]}]}, {"p1", "p3"}),
+])
+def test_a_filter_means_the_same_for_what_the_library_does_not_have_yet(
+        worker, where, matching):
+    from app.memory.library_store import matching_ids
+
+    worker.gateway.replays = False
+    worker.collection.add(
+        ids=["p1", "p2", "p3"], documents=["one", "two", "three"],
+        metadatas=[{"part": 1, "status": "active"}, {"part": 2, "status": "shadow"}, {"part": 3}])
+    worker.settle()
+    assert _texts(worker.store) == set()
+    for collection in (worker.store._collection, worker.collection):
+        assert set(matching_ids("philosophy", collection, where)) == matching
+
+    worker.gateway.replays = True
+    _daily_pass()
+    assert set(worker.store._collection.get(where=where)["ids"]) == matching
+    worker.collection.delete(where=where)
+    worker.settle()
+    assert set(worker.store._collection.get()["ids"]) == {"p1", "p2", "p3"} - matching
+
+
+def test_a_filter_that_is_not_known_deletes_nothing(worker):
+    worker.gateway.replays = False
+    worker.collection.add(ids=["p1"], documents=["one"], metadatas=[{"part": 1}])
+    worker.settle()
+
+    with pytest.raises(ValueError):
+        worker.collection.delete(where={"part": {"$like": "1"}})
+
+    assert _replayed("philosophy", worker.store._collection.name) == {"p1"}

@@ -403,7 +403,7 @@ def replace_passages(
 def matching_ids(kb: str, col: Any, where: dict) -> list[str]:
     """Ids of the passages whose labels match ``where``, also of those that a
     worker process has written and the library does not have yet."""
-    from app.memory.source_ledger import waiting_ids
+    from app.memory.source_ledger import matches, waiting_ids
 
     newer = waiting_ids(kb, col.name)      # first, as in `rows_now`
     if _notes_itself(col):
@@ -414,20 +414,18 @@ def matching_ids(kb: str, col: Any, where: dict) -> list[str]:
     changed = rows_now(kb, col, newer)
     waiting = set(newer)
     return [*(name for name in ids if name not in waiting),
-            *(name for name, row in changed.items() if _has_labels(row, where))]
+            *(name for name, row in changed.items() if matches(row[1], where))]
 
 
 def matching_rows(kb: str, col: Any, where: dict) -> dict[str, tuple[str, dict]]:
     """The text and labels of the passages whose labels match ``where``, also
     of what a worker process has written and the library does not have yet."""
+    from app.memory.source_ledger import matches
+
     return {
         name: row for name, row in rows_now(kb, col, matching_ids(kb, col, where)).items()
-        if _has_labels(row, where)
+        if matches(row[1], where)
     }
-
-
-def _has_labels(row: tuple[str, dict], where: dict) -> bool:
-    return all(row[1].get(key) == value for key, value in where.items())
 
 
 def delete_passages(kb: str, col: Any, find: Callable[[], list[str]]) -> int:
