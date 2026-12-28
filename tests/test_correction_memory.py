@@ -176,6 +176,7 @@ def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
 @pytest.mark.parametrize("later", [
     " adjusted for the split", ", adjusted for dividends,", " (unadjusted)",
     " on an adjusted basis", " on average", " adjusted downwards", " adjusted retroactively",
+    " on a weighted average basis", ", the 30-day moving average", " (average)",
 ])
 def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
     said = f"Tallink share price was €0.30{later} on April 14, 2022."
@@ -221,7 +222,7 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
 
     for what_else in ("with average volume rising", "and net debt fell", "at gross margins of 5%",
                       "up 3% from the average", "after tax changes", "before interest rates rose",
-                      "while adjusted volume increased"):
+                      "while adjusted volume increased", "above average", "higher than average"):
         said = f"Tallink share price was €0.65 on April 14, 2022, {what_else}."
         assert "0.595" in pipeline().check_egress(said).text
 
@@ -303,6 +304,43 @@ def test_a_correction_without_the_form_is_of_the_company_that_is_known(either_pi
     for company, value in ("Porsche AG", "€86"), ("Porsche SE", "€65"):
         assert either_pipeline().check_egress(
             PRICE.format(company, value)).decision == GroundingDecision.ALLOW
+
+
+@pytest.mark.parametrize("message", [
+    "Actually it was €86. Show me Porsche SE.", "no, €86. What was it on May 2, 2023?",
+    "Show me the Porsche SE share price. No, it was €86.", "Actually it was €86. How about today?",
+])
+def test_what_else_the_user_asks_for_is_not_what_they_correct(either_pipeline, message):
+    _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
+    said = PRICE.format("Porsche AG", "€80")
+
+    assert "NOT SAVED" not in _teach(either_pipeline, said, message)[0]
+
+    assert "€86" in either_pipeline().check_egress(said).text
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche SE", "€65")).decision == GroundingDecision.ALLOW
+
+
+def test_a_company_form_in_small_letters_is_one_too(either_pipeline):
+    _teach(either_pipeline, PRICE.format("Porsche AG", "€80"), "actually it's €85")
+    _teach(either_pipeline, PRICE.format("Porsche se", "€60"), "actually it was €65")
+
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche AG", "€85")).decision == GroundingDecision.ALLOW
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche SE", "€65")).decision == GroundingDecision.ALLOW
+
+
+def test_a_belief_stored_under_a_fuller_name_replaces_the_older_one(beliefs, pipeline):
+    _teach(pipeline, PRICE.format("Tallink", "€0.65"), "actually it's €0.60")
+    _teach(pipeline, PRICE.format("Tallink Grupp", "€0.60"), "actually it's €0.595")
+
+    (old, status, replaced_by), = beliefs.execute(
+        "SELECT belief_id, belief_status, superseded_by FROM beliefs"
+        " WHERE belief_status != 'ACTIVE'").fetchall()
+    (new,), = beliefs.execute(
+        "SELECT belief_id FROM beliefs WHERE belief_status = 'ACTIVE'").fetchall()
+    assert status == "RETRACTED" and replaced_by == new != old
 
 
 def test_the_user_can_say_which_company_of_that_name_was_meant(either_pipeline):

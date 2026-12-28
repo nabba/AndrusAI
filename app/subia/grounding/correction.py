@@ -190,6 +190,10 @@ _ASKS_FOR_SOMETHING = re.compile(r"""
          |note)\b
       |(?:what(?!\s+if\b)|where|when|who|why|how|which)\b(?=.*\?))
     """, re.VERBOSE | re.IGNORECASE)
+# "Please fix the price of May 2" can say which figure was meant, "show me" not.
+_ASKS_TO_CHANGE = re.compile(
+    r"\b(?:redo|recalculate|recompute|repeat|rewrite|write|update|fix|correct|change"
+    r"|remember|save|note)\b", re.IGNORECASE)
 _CLAUSE_END = re.compile(
     r"[,.;:!?()]|\s[-–—]\s|\b(?:and|but|because|so|since|as|while|though)\b", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.!?]+(?:\s+|$)|\n+")
@@ -322,11 +326,36 @@ def _names_another(message: str, value: re.Match, prior_response: str) -> bool:
     return names_someone(message, known)
 
 
+def _without_requests(message: str, value: re.Match, *, also_to_change: bool) -> str:
+    """The message without the other sentences that ask for something. In "It was
+    €86. What was it on May 2?" the €86 is not of May 2. The rest stands where
+    it stood."""
+    kept, begin = "", 0
+    for stop in [*_SENTENCE_END.finditer(message), None]:
+        end = stop.end() if stop else len(message)
+        said = message[begin:end]
+        if (not begin <= value.start(1) < end and _ASKS_FOR_SOMETHING.match(said.strip())
+                and (also_to_change or not _ASKS_TO_CHANGE.search(said))):
+            said = "\n" * len(said)
+        kept, begin = kept + said, end
+    return kept
+
+
 def _figure_corrected(
     message: str, value: re.Match, prior_response: str,
 ) -> Optional[Figure]:
-    """Which figure the user corrects: what they say, and for the rest what
-    the answer said. None unless it is clear."""
+    """Which figure the user corrects. None unless it is clear."""
+    texts = {_without_requests(message, value, also_to_change=change) for change in (True, False)}
+    figure, *others = (_figure_said(text, value, prior_response) for text in texts)
+    same = all(figure == other and (not figure or figure.form == other.form) for other in others)
+    return figure if same else None
+
+
+def _figure_said(
+    message: str, value: re.Match, prior_response: str,
+) -> Optional[Figure]:
+    """Which figure it is: what the user says, and for the rest what the answer
+    said. None unless it is clear."""
     from .claims import (
         _sentence_at, figure_meant, figures_of, is_another_later, may_be_a_loss,
         says_which_kind, subjects_in, topics_in)
@@ -577,7 +606,8 @@ class CorrectionCapture:
                 )
                 # What was stored before more of its name was known.
                 report["beliefs_superseded"] += sum(
-                    self._beliefs.retract(older.belief_id, "user_correction")
+                    self._beliefs.retract(older.belief_id, "user_correction",
+                                          replaced_by=surviving.belief_id)
                     for older in same
                     if older.day == surviving.day and older.topic_key != key)
             except Exception as exc:

@@ -59,7 +59,7 @@ class BeliefAdapter(Protocol):
         *,
         confidence: float = 0.7,
     ) -> GroundedBelief: ...
-    def retract(self, belief_id: str, reason: str) -> bool: ...
+    def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool: ...
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int: ...
 
 
@@ -111,7 +111,7 @@ class InMemoryBeliefAdapter:
         self._by_key.setdefault(topic_key, []).append(bid)
         return b
 
-    def retract(self, belief_id: str, reason: str) -> bool:
+    def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool:
         b = self._by_id.get(belief_id)
         if not b:
             return False
@@ -197,12 +197,12 @@ class Phase2BeliefAdapter:
             topic_key, value, evidence_sources, confidence,
         ))
 
-    def retract(self, belief_id: str, reason: str) -> bool:
+    def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool:
         """Withdraw a belief."""
         if self._store is None:
             return False
         try:
-            return bool(self._store.retract_belief(belief_id, reason))
+            return bool(self._store.retract_belief(belief_id, reason, replaced_by or None))
         except Exception:
             return False
 

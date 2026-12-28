@@ -157,13 +157,20 @@ _FORMS = {"grupp": "group", "holding": "group", "holdings": "group", "corporatio
               "group corp inc ltd plc llc as asa ab oy oyj abp se sa nv ag gmbh spa").split()}
 
 
+# "Tallink as of April", "Tallink limited its losses"
+_ALSO_WORDS = frozenset("as spa holding holdings limited incorporated".split())
+
+
 def forms_of(subject: str, text: str) -> set[str]:
     """What follows the name of a company in a text: "group_as" for "Tallink
     Grupp AS". One entry for every way it is written there."""
     name = r"[\s-]+".join(map(re.escape, subject.split("_")))
-    said = re.finditer(rf"\b{name}((?:\s+(?:{'|'.join(_FORMS)})\b)+)", text, re.IGNORECASE)
-    found = {full_form(_FORMS[word.lower()] for word in takewhile(
-        lambda word: word[0].isupper(), match[1].split())) for match in said}
+    found = set()
+    for match in re.finditer(rf"\b{name}((?:\s+(?:{'|'.join(_FORMS)})\b)+)", text, re.IGNORECASE):
+        about_a_figure = any(pattern.match(text[match.end():].lstrip())
+                             for pattern, _ in _TOPIC_HINTS)
+        found.add(full_form(_FORMS[word.lower()] for word in takewhile(
+            lambda word: about_a_figure or word not in _ALSO_WORDS, match[1].split())))
     return found - {""}
 
 
@@ -610,9 +617,13 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
 
 # "€0.30 adjusted for the split", "€5 million (net)", "€0.30 on average", but not
 # "€0.30, with average volume", "after tax changes" or "above the average".
+_AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|being|using)\s+)"
+            r"(?:(?:an?|the|its|their)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
+            r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
+            r"average")
 _SAID_LATER = re.compile(
-    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross"
-    r"|(?<!from the )(?<!than the )(?<!above the )(?<!below the )(?<!to the )average)\b"
+    r"(?:\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross)"
+    rf"|{_AVERAGE})\b"
     r"(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
     r"|and|or|but|while|when|with|basis|terms|figures?|prices?|values?|clos(?:e|ing)"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)", re.IGNORECASE)
