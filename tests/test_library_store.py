@@ -3628,3 +3628,30 @@ def test_a_lesson_replaces_another_only_when_it_is_stored(workspace, monkeypatch
     found = [hit["text"] for hit in store.query("refunds", 5)]
     assert found == ["refunds take ten days" if fails else "refunds take five days"]
     assert [lesson.topic for lesson in integrator.list_records()] == found
+
+
+def test_a_lesson_that_fails_leaves_another_of_the_same_second_alone(workspace, monkeypatch):
+    from app.episteme import vectorstore
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillDraft
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return cls(2026, 1, 1, tzinfo=tz)
+
+    store = _open("episteme", workspace.root)
+    monkeypatch.setattr(vectorstore, "_store", store)
+    monkeypatch.setattr(integrator, "datetime", _Clock)
+    monkeypatch.setattr(integrator, "novelty_report", lambda *_a, **_k: SimpleNamespace(
+        decision=None, nearest_distance=1.0, nearest_kb=""))
+    first, second = (SkillDraft(id="", topic="refunds", content_markdown=text, rationale="",
+                                proposed_kb="episteme") for text in (
+                         "refunds take ten days", "refunds take five days"))
+    kept = integrator.integrate(first)
+    with monkeypatch.context() as broken:
+        broken.setattr(integrator, "_write_to_kb", lambda *_: False)
+        assert integrator.integrate(second) is None
+
+    assert [lesson.id for lesson in integrator.list_records()] == [kept.id]
+    assert [hit["text"] for hit in store.query("refunds", 5)] == ["refunds take ten days"]

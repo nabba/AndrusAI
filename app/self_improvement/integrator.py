@@ -30,7 +30,6 @@ IMMUTABLE — infrastructure-level module.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
@@ -460,7 +459,7 @@ def integrate(
     Workflow:
         1. Novelty check on content — reject if COVERED.
         2. Classify destination KB (honors draft.proposed_kb if valid).
-        3. Allocate a stable ID from (kb, topic, created_at).
+        3. Allocate an ID of its own.
         4. Persist SkillRecord to the index. A lesson that is not there is
            left out of every search.
         5. Write content to the chosen KB.
@@ -520,12 +519,9 @@ def integrate(
     # 2. Classify KB destination
     kb = classify_kb(draft)
 
-    # 3. Allocate deterministic ID
+    # 3. Allocate an ID. Two lessons on one topic can come in the same second.
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    digest = hashlib.sha256(
-        f"{kb}::{draft.topic.lower().strip()}::{now}".encode()
-    ).hexdigest()[:16]
-    record_id = f"skill_{kb}_{digest}"
+    record_id = f"skill_{kb}_{uuid.uuid4().hex[:16]}"
 
     provenance: dict = {
         "gap_id": draft.created_from_gap,
