@@ -485,6 +485,57 @@ def test_a_loss_is_not_a_profit(beliefs, pipeline, loss):
             said.replace("€10 million", right)).decision == GroundingDecision.ALLOW
 
 
+PROFIT = "Tallink net profit was €10 million in Q3 2024."
+
+
+@pytest.mark.parametrize("said, correction", [
+    (PROFIT, "actually it was a €12 million loss"),
+    (PROFIT, "actually it was €12 million, but negative"),
+    (PROFIT, "actually it was €12 million. That was a loss."),
+    (PROFIT, "actually it was €12 million in the red"),
+    (PROFIT, "actually it was (€12 million)"),
+    # Is that the loss, or a profit after all?
+    (PROFIT.replace("€10", "-€10"), "actually it was €12 million"),
+    ("Tallink net profit was a €10 million loss in Q3 2024.", "actually it was €12 million"),
+])
+def test_what_may_be_a_loss_is_not_saved_as_a_profit(beliefs, pipeline, said, correction):
+    assert "NOT SAVED" in _teach(pipeline, said, correction)[0]
+
+    assert pipeline().check_egress(
+        PROFIT.replace("€10", "€12")).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("loss", [
+    "Tallink's net profit turned into a €10 million loss in Q3 2024.",
+    "Tallink net profit was (€10 million) in Q3 2024.",
+    "Tallink net profit was negative at €10 million in Q3 2024.",
+])
+def test_a_loss_does_not_confirm_a_profit(beliefs, pipeline, loss):
+    _teach(pipeline, PROFIT.replace("€10", "€5"), "actually it was €10 million")
+    assert pipeline().check_egress(PROFIT).decision == GroundingDecision.ALLOW
+
+    assert pipeline().check_egress(loss).decision == GroundingDecision.ESCALATE
+
+
+def test_a_loss_beside_another_figure_does_not_matter(beliefs, pipeline):
+    revenue = "Tallink revenue was €700 million in Q3 2024."
+    price = "Tallink share price (€0.65) on April 14, 2022 followed a loss."
+    _teach(pipeline, revenue, "actually it was €787 million, despite the loss")
+    _teach(pipeline, SAID, CORRECTION)
+    _teach(pipeline, PROFIT, "actually it was €12 million")
+
+    for wrong in (revenue, price, f"{PROFIT} A year before there was a loss."):
+        assert pipeline().check_egress(wrong).decision == GroundingDecision.BLOCK
+
+
+def test_the_correct_figure_can_be_negative(beliefs, pipeline):
+    assert "NOT SAVED" not in _teach(
+        pipeline, PROFIT, "the correct figure is -€12 million")[0]
+
+    assert pipeline().check_egress(
+        PROFIT.replace("€10", "-€12")).decision == GroundingDecision.ALLOW
+
+
 @pytest.mark.parametrize("now", [
     "actually it is €0.71 today",
     "actually today's price is €0.71",

@@ -33,8 +33,8 @@ logger = logging.getLogger(__name__)
 
 # Enough to find an amount. `whole_amount` says where it starts and ends.
 _NUMBER = r"\b\d[\d.,]*"
-_MONEY = (rf"(?:[€$£¥]|\b(?:{CODES})\b)\s*{MINUS}?\d[\d.,]*"
-          rf"|{_NUMBER}(?:\s*(?:{SCALE}|[kmb])\b)?\s*(?:[€$£¥]|(?:{CODES})\b)")
+_MONEY = (rf"(?:{MINUS}|(?:minus|negative)\s+)?(?:(?:[€$£¥]|\b(?:{CODES})\b)\s*{MINUS}?\d[\d.,]*"
+          rf"|{_NUMBER}(?:\s*(?:{SCALE}|[kmb])\b)?\s*(?:[€$£¥]|(?:{CODES})\b))")
 
 _CORRECTION_PATTERNS = [
     # Permissive marker-form: "actually <anything> <currency>"
@@ -193,7 +193,8 @@ def _figure_corrected(
 ) -> Optional[Figure]:
     """Which figure the user corrects: what they say, and for the rest what
     the answer said. None unless it is clear."""
-    from .claims import figure_meant, figures_of, subjects_in, topics_in
+    from .claims import (
+        figure_meant, figures_of, may_be_a_loss, subjects_in, topics_in)
     if _names_another(message, value, prior_response):
         return None
     named = subjects_in(message, loose=True)
@@ -210,6 +211,8 @@ def _figure_corrected(
     figure = figure_meant(texts)
     if not figure or figure.day.startswith(ABOUT):
         return None
+    if may_be_a_loss(figure, amount_at(message, value.span(1)), texts[:2]):
+        return None      # "actually it was €12 million", after a loss: is that one?
     return _in_the_unit_meant(figure, message, value, prior_response)
 
 

@@ -201,6 +201,12 @@ def currency_of(amount: str) -> str:
     return _SYMBOLS.get(sign, sign.upper())
 
 
+def is_negative(amount: str) -> bool:
+    """Whether an amount is written with a minus."""
+    match = AMOUNT.search(amount)
+    return bool(match and (match["minus"] or match["minus_after"]))
+
+
 def _readings(amount: str) -> tuple[set[float], set[float]]:
     """The numbers an amount means, and those it could mean instead.
 
@@ -213,7 +219,7 @@ def _readings(amount: str) -> tuple[set[float], set[float]]:
     if match is None:
         return set(), set()
     scale = _SCALES.get((match["word"] or match["letter"] or "").lower(), 1.0)
-    if match["minus"] or match["minus_after"]:
+    if is_negative(amount):
         scale = -scale
     groups = re.split(_SPACE, match["number"])
     shorter = "" if match["before"] else "".join(groups[1:])

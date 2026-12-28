@@ -14,7 +14,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from .notation import (
-    CODES, SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, today)
+    CODES, SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, is_negative, today)
 
 
 class ClaimKind(str, Enum):
@@ -335,6 +335,23 @@ def is_called_wrong(text: str, span: tuple[int, int]) -> bool:
                 or _CALLED_WRONG_AFTER.match(text, span[1]))
 
 
+_LOSS = re.compile(r"\b(?:loss(?:es)?|lost|losing|negative|deficit|minus|in\s+the\s+red)\b",
+                   re.IGNORECASE)
+
+
+def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
+    """Whether an amount without a minus is perhaps meant to have one: "a €10
+    million loss", "negative at €10 million", "(€10 million)"."""
+    if figure.topic != "company_financials" or "revenue" in figure.measure:
+        return False
+    return not is_negative(amount) and any(
+        _LOSS.search(text) or any(
+            is_negative(said[0])
+            or (text[:said.start()].endswith("(") and text.startswith(")", said.end()))
+            for said in amounts_in(text))
+        for text in texts)
+
+
 def _sentence_at(text: str, position: int) -> str:
     start = 0
     for end in _SENTENCE_END.finditer(text):
@@ -367,6 +384,8 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
         figure = figure_meant([sentence, text], question) if clear else None
         if figure and is_per_share(text, amount.span()):
             figure = for_one_share(figure)
+        if figure and may_be_a_loss(figure, amount[0], [sentence]):
+            figure = None
         figures.append((amount, figure))
     return figures
 
