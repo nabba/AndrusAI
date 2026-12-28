@@ -20,10 +20,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter
-from .claims import Figure
+from .claims import _QUALIFIER, Figure
 from .notation import (
-    ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, days_in, days_written, far_apart,
-    same_amount, split_days, whole_amount)
+    ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
+    equal_amounts, far_apart, same_amount, split_days, whole_amount)
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -119,10 +119,10 @@ _WHOSE_VALUE = re.compile(r"\s+(?:for|of|at|is|was)\s+([^\W\d_][\w&-]*)")
 
 
 def _states_the_value(message: str, match: re.Match, prior_response: str) -> bool:
-    from .claims import _NOT_A_NAME, is_exact_value
+    from .claims import _NOT_A_NAME, is_called_wrong, is_exact_value
     value = whole_amount(message, match.span(1))
-    if not is_exact_value(message, value) or _gives_another_value(
-            message, value, prior_response):
+    if (not is_exact_value(message, value) or is_called_wrong(message, value)
+            or _gives_another_value(message, value, prior_response)):
         return False
     between = _plain_words(message[match.start():value[0]])
     known = _LINKING_WORDS | _name_words(prior_response)
@@ -132,6 +132,43 @@ def _states_the_value(message: str, match: re.Match, prior_response: str) -> boo
         or (word[0].isupper() and not _NOT_A_NAME.fullmatch(word))
         for word in re.findall(r"[^\W\d_]+", between)
     )
+
+
+# Where what is said of the value ends: "€0.595 because", "€0.595, please".
+_VALUE_ENDS = re.compile(
+    rf"[,(](?!\s*(?:{_QUALIFIER}|before|after|with|without|excl\w*|incl\w*)\b)"
+    r"|[.;:!?)\n]|\s[-–—]\s|\b(?:and|but|because|as|since|while|so|according|from"
+    r"|per|via|when|where|which|who|instead|rather|despite|not)\b", re.IGNORECASE)
+_AFTER_VALUE = (_LINKING_WORDS | {"day", "time", "then", "back"}) - {
+    "no", "nope", "wrong", "sorry", "around", "about",
+    "net", "gross", "operating", "average", "annual", "quarterly"}
+
+
+def _goes_on_as_expected(rest: str, prior_response: str) -> bool:
+    """Whether the words right after the value leave it as it is. In "€0.65
+    seems off", "0.65 dollars" or "€0.65 below the peak" they do not."""
+    if re.match(r"\s*[%‰]", rest):
+        return False
+    end = _VALUE_ENDS.search(rest)
+    known = _AFTER_VALUE | _name_words(prior_response)
+    return all(
+        word.lower() in known or word[0].isupper()
+        for word in re.findall(
+            r"[^\W\d_]+", _plain_words(rest[:end.start()] if end else rest)))
+
+
+def _repeats_the_answer(figure: Figure, value: str, prior_response: str) -> bool:
+    from .claims import figures_of
+    return any(said == figure and equal_amounts(amount[0], value)
+               for amount, said in figures_of(prior_response))
+
+
+def _in_the_currency_of(prior_response: str, value: str) -> str:
+    """The value with its currency, or "" if that is not clear."""
+    if currency_of(value):
+        return value
+    currencies = {currency_of(said[0]) for said in amounts_in(prior_response)}
+    return f"{value} {currencies.pop()}" if len(currencies) == 1 else ""
 
 
 def _gives_another_value(
@@ -305,9 +342,16 @@ class CorrectionCapture:
             match = pattern.search(user_message)
             if match and _states_the_value(user_message, match, prior_response):
                 figure = _figure_corrected(user_message, match, prior_response)
+                written = amount_at(user_message, match.span(1))
+                value = _in_the_currency_of(prior_response, written)
+                rest = user_message[whole_amount(user_message, match.span(1))[1]:]
+                if not value or not _goes_on_as_expected(rest, prior_response):
+                    figure = None
+                elif figure and _repeats_the_answer(figure, value, prior_response):
+                    continue
                 return DetectedCorrection(
                     raw_value=match.group(1).strip(),
-                    normalized_value=amount_at(user_message, match.span(1)),
+                    normalized_value=value or written,
                     topic_hint=figure.topic if figure else topic,
                     measure=figure.measure if figure else "",
                     subject=figure.subject if figure else "",

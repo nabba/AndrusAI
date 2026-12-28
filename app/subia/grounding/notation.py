@@ -84,7 +84,7 @@ _DAY_FORMS: tuple[tuple[re.Pattern, Callable[[re.Match], str]], ...] = tuple(
          r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
          r"|\b(?:last|previous|prior|this|next|past|first|second|third|fourth)\s+"
          r"(?:day|week|month|quarter|half|year|spring|summer|autumn|fall|winter)\b"
-         rf"|{_WEEKDAY}"
+         rf"|{_WEEKDAY}|\b[qh][1-4]\b"
          r"|\b(?:days?|weeks?|months?|years?|decades?)\s+"
          r"(?:ago|earlier|before|later|after|from\s+now)\b"
          rf"|\bin\s+(?:an?|a\s+few|several|\d{{1,3}}|{'|'.join(_NUMBERS)})\s+"
@@ -258,6 +258,12 @@ def same_amount(one: str, other: str) -> bool | None:
     if _any_equal(left, right):
         return True
     return None if _any_equal(left | left_too, right | right_too) else False
+
+
+def equal_amounts(one: str, other: str) -> bool:
+    """Whether two amounts are exactly equal, however they are written."""
+    return (currency_of(one) == currency_of(other)
+            and _readings(one)[0] == _readings(other)[0] != set())
 
 
 def far_apart(one: str, other: str) -> bool:

@@ -320,14 +320,19 @@ def is_exact_value(text: str, span: tuple[int, int]) -> bool:
                 or _INEXACT_AFTER.match(text, span[1]))
 
 
-# "Not €0.65", "is no longer at €0.65", "the €0.65 I gave was wrong".
+# "Not €0.65", "is no longer at €0.65", "the €0.65 I gave was wrong", "€0.65,
+# that is not right".
+_WRONG = (r"(?:(?:simply|just|clearly|completely|obviously)\s+)?"
+          r"(?:wrong|incorrect|false|outdated|mistaken)|not\s+(?:right|correct|true)")
 _CALLED_WRONG_BEFORE = re.compile(
     r"(?:\b(?:not|never|cannot|no\s+longer|instead\s+of|rather\s+than)|n['’]t)\s+"
     r"(?:(?:be|been|at|the|worth|trading|now|currently|actually)\s+){0,3}$",
     re.IGNORECASE)
 _CALLED_WRONG_AFTER = re.compile(
     r"(?:\s+(?!(?:and|but|while|so)\b)[\w’'-]+){0,5}?\s+(?:is|was)(?:"
-    r"\s+(?:wrong|incorrect|outdated)|(?:\s+not|n['’]t)\s+(?:right|correct|true))\b",
+    rf"\s+(?:{_WRONG})|n['’]t\s+(?:right|correct|true))\b"
+    r"|[^.!?\n]*?[\s,;–—-](?:that|this|which|it)(?:['’]s|\s+(?:is|was))"
+    rf"\s+(?:{_WRONG})\b",
     re.IGNORECASE)
 
 

@@ -485,6 +485,93 @@ def test_a_loss_is_not_a_profit(beliefs, pipeline, loss):
             said.replace("€10 million", right)).decision == GroundingDecision.ALLOW
 
 
+@pytest.mark.parametrize("message", [
+    "Actually €0.65 is wrong",
+    "No, €0.65 was incorrect",
+    "actually €0.65 can't be right",
+    "actually €0.65, that's wrong",
+    "actually €0.65 - that is not right",
+    "No. €0.65. Really?",
+    "actually €0.65 seems off",
+    "actually it was €0.65, as you say",
+])
+def test_the_value_of_the_answer_is_no_correction_of_it(beliefs, pipeline, message):
+    findings = _teach(pipeline, SAID, message)
+
+    assert not findings or "NOT SAVED" in findings[0]
+    assert not _values(beliefs)
+
+
+@pytest.mark.parametrize("message", [
+    "actually €0.71 is wrong",
+    "actually €0.71 can't be right",
+    "actually €0.71, that's wrong",
+    "actually €0.71 and that is not correct",
+    "actually it was €0.71 below the peak",
+    "actually it was €0.71 expected",
+    "actually it was €0.71 according to nobody, that is incorrect",
+    "the correct price is 5%",
+    "the correct price is 0.71 dollars",
+    "the correct price is 0.71 percent",
+])
+def test_what_follows_the_amount_must_be_understood(beliefs, pipeline, message):
+    findings = _teach(pipeline, SAID, message)
+
+    assert not findings or "NOT SAVED" in findings[0]
+    assert not _values(beliefs)
+
+
+@pytest.mark.parametrize("message", [
+    "actually it was €12 million gross",
+    "actually it was €12 million (adjusted)",
+    "actually it was €12 million, adjusted",
+    "actually it was €12 million before tax",
+    "actually it was €12 million, excluding one-offs",
+    "actually it was €12 million on average",
+    "actually it was €12 million, Q2 not Q3",
+    "actually it was €12 million in Q2",
+])
+def test_another_kind_of_figure_does_not_replace_this_one(beliefs, pipeline, message):
+    assert "NOT SAVED" in _teach(pipeline, PROFIT, message)[0]
+
+
+@pytest.mark.parametrize("message", [
+    "actually it was €0.595 on that day",
+    "actually €0.595 was the price",
+    "actually €0.595 is correct",
+    "actually it was €0.595 according to Nasdaq Baltic",
+    "actually it was €0.595, please remember that",
+    "actually it was €0.595 because the market fell",
+    "actually it was €0.595 and you were wrong",
+    "no, €0.595 for Tallink",
+])
+def test_what_is_added_to_a_correction_does_not_spoil_it(beliefs, pipeline, message):
+    assert "NOT SAVED" not in _teach(pipeline, SAID, message)[0]
+
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+
+
+@pytest.mark.parametrize("message", [
+    "The correct price is 0.595",
+    "I think the price was 0.595",
+])
+def test_a_correction_without_a_currency_has_that_of_the_answer(beliefs, pipeline, message):
+    assert "NOT SAVED" not in _teach(pipeline, SAID, message)[0]
+
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+    assert pipeline().check_egress(SAID).decision == GroundingDecision.BLOCK
+    other = CORRECT.replace("€", "$")
+    assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE
+
+
+def test_a_correction_in_an_unknown_currency_is_not_saved(beliefs, pipeline):
+    said = SAID.replace("€0.65", "€0.65 ($0.71)")
+    findings = _teach(pipeline, said, "The correct price is 0.595")
+
+    assert not findings or "NOT SAVED" in findings[0]
+    assert not _values(beliefs)
+
+
 @pytest.mark.parametrize("bound", [
     ">€787 million", "> €787 million", ">=€787 million", "≥ €787 million",
     "<€787 million", "≤€787 million", "≈€787 million", "±€787 million",
