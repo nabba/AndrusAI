@@ -18,7 +18,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable, Sequence
+import time
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -680,26 +681,497 @@ def test_an_agents_own_memory_measures_distance_as_before(workspace, by_platform
 # ── Uploading fiction again ──────────────────────────────────────────
 
 
-def test_only_passages_the_new_book_did_not_renew_are_dropped(workspace):
-    pytest.importorskip("fastapi")
-    from app.api.fiction import _drop_replaced, _ingest_times
+def test_a_new_version_of_a_book_leaves_nothing_of_the_old_one(workspace, upload):
+    from app.api.fiction import save_book
+    from app.fiction_inspiration import _get_collection
 
-    col = workspace.manager.get_client().get_or_create_collection("fiction_inspiration")
+    col = _get_collection()
+    # Stored before the ids were made from the text.
+    col.add(ids=["0123456789abcdef"], documents=["an old part"],
+            embeddings=[_fake_embed("old")], metadatas=[{"source_file": "book.md"}])
+    save_book(_book("apples"), "book.md")
+    save_book("The other book stays. " * 40, "other.md")
 
-    def put(doc_id: str, day: str) -> None:
-        col.upsert(ids=[doc_id], documents=[f"{doc_id} {day}"],
-                   embeddings=[_fake_embed(doc_id)],
-                   metadatas=[{"source_file": "book.md", "ingested_at": day}])
+    save_book("A shorter version about pears. " * 40, "book.md")
 
-    for doc_id in ("start", "middle", "end"):
-        put(doc_id, "monday")
-    before = _ingest_times(col, "book.md")
-    put("start", "tuesday")   # the new version is shorter
-    put("extra", "tuesday")
+    texts = {labels["source_file"]: text for text, labels in
+             zip(*[col.get()[part] for part in ("documents", "metadatas")])}
+    assert set(texts) == {"book.md", "other.md"} and "pears" in texts["book.md"]
+    assert not any("apples" in text or "old part" in text
+                   for text in col.get()["documents"])
+    assert _replayed("memory", col.name) == set(col.get()["ids"])
 
-    _drop_replaced(col, "book.md", before)
 
-    assert set(col.get()["ids"]) == {"start", "extra"}
+def test_reading_an_unchanged_book_again_adds_nothing_to_the_ledger(
+        workspace, fiction_folder):
+    from app.api.fiction import save_book
+    from app.fiction_inspiration import ingest_library
+    from app.memory.source_ledger import count_rows
+
+    folder = fiction_folder / "texts"
+    save_book(_book("apples"), "book.md")
+    rows = count_rows("memory")
+
+    assert ingest_library(folder)["total_chunks"] == rows
+    assert count_rows("memory") == rows
+
+    (folder / "book.md").write_text("---\nauthor: Someone Else\n---\n" + _book("apples"))
+    ingest_library(folder)
+    assert count_rows("memory") == 2 * rows     # the new labels
+
+
+@pytest.fixture
+def fiction_folder(workspace, upload, monkeypatch) -> Path:
+    """The folder of the fiction library, with the one for uploads in it."""
+    import app.api.fiction as fiction
+
+    folder = workspace.root / "fiction_library"
+    monkeypatch.setattr(fiction, "FICTION_LIBRARY_DIR", folder)
+    monkeypatch.setattr("app.fiction_inspiration.FICTION_LIBRARY_DIR", folder)
+    monkeypatch.setattr(fiction, "FICTION_TEXTS_DIR", folder / "texts")
+    return folder
+
+
+def _books(workspace: SimpleNamespace) -> set[str]:
+    """The names under which passages of fiction are stored."""
+    from app.fiction_inspiration import _get_collection
+
+    return {labels["source_file"] for labels in _get_collection().get()["metadatas"]}
+
+
+def _one_passage(sentence: str) -> str:
+    """The text of a short book, which is stored as one passage."""
+    return " ".join([sentence] * 40)
+
+
+def _store_as_before(name: str, title: str, text: str = "An old passage.") -> None:
+    """A passage from before the folder of a book counted."""
+    from app.fiction_inspiration import _get_collection
+    from app.memory.library_store import write_passages
+
+    write_passages(
+        "memory", _get_collection(), [hashlib.sha256(title.encode()).hexdigest()[:16]],
+        [text], [{"source_file": name, "book_title": title}])
+
+
+def test_books_of_the_same_file_name_in_two_folders_are_two_books(workspace, fiction_folder):
+    from app.api.fiction import remove_book, save_book
+    from app.fiction_inspiration import ingest_library
+
+    folder = fiction_folder
+    save_book("The uploaded one. " * 40, "book.md")
+    for author in ("a", "b"):
+        (folder / author).mkdir()
+        (folder / author / "book.md").write_text(f"The one of author {author}. " * 40)
+
+    ingest_library(folder)
+    assert _books(workspace) == {"book.md", "a/book.md", "b/book.md"}
+    ingest_library(folder)
+    assert _books(workspace) == {"book.md", "a/book.md", "b/book.md"}
+
+    remove_book("a/book.md")
+
+    assert _books(workspace) == {"book.md", "b/book.md"}
+    assert not (folder / "a" / "book.md").exists()
+    assert (folder / "texts" / "book.md").exists()
+
+
+def test_a_book_in_a_folder_replaces_what_was_stored_without_it(workspace, fiction_folder):
+    from app.api.fiction import save_book
+    from app.fiction_inspiration import ingest_library
+
+    save_book("Uploaded. " * 40, "both.md")
+    (fiction_folder / "a").mkdir()
+    for name in ("alone.md", "both.md"):
+        (fiction_folder / "a" / name).write_text(_one_passage("In a folder."))
+    _store_as_before("alone.md", "alone", _one_passage("In a folder."))
+    assert _books(workspace) == {"alone.md", "both.md"}
+
+    ingest_library(fiction_folder)
+
+    assert _books(workspace) == {"a/alone.md", "a/both.md", "both.md"}
+
+
+@pytest.mark.parametrize("read", ["a", "elsewhere"])
+def test_reading_another_folder_keeps_the_books_of_the_library(
+        workspace, fiction_folder, read):
+    from app.api.fiction import save_book
+    from app.fiction_inspiration import ingest_library
+
+    save_book("Uploaded. " * 40, "book.md")
+    folders = {"a": fiction_folder / "a", "b": fiction_folder / "b",
+               "elsewhere": workspace.root / "elsewhere"}
+    for name, folder in folders.items():
+        (folder / "part").mkdir(parents=True)
+        (folder / "part" / "book.md").write_text(f"In {name}. " * 40)
+        (folder / "part" / "alone.md").write_text(_one_passage(f"In {name}."))
+    _store_as_before("alone.md", "alone", _one_passage("In b."))
+
+    ingest_library(folders[read])
+
+    # A book that is not in the library is known by where it is.
+    under = "a/part" if read == "a" else (folders[read] / "part").resolve()
+    assert _books(workspace) == {
+        "book.md", "alone.md", f"{under}/book.md", f"{under}/alone.md"}
+    ingest_library(fiction_folder)
+    assert {"book.md", "a/part/book.md", "b/part/book.md"} <= _books(workspace)
+    assert "alone.md" not in _books(workspace)
+
+
+@pytest.mark.parametrize("folder", ["elsewhere", "fiction_library/../elsewhere"])
+def test_a_book_from_elsewhere_does_not_replace_one_of_its_name(
+        workspace, fiction_folder, folder):
+    from app.api.fiction import remove_book, save_book
+    from app.fiction_inspiration import _get_collection, ingest_library
+
+    save_book("Uploaded. " * 40, "book.md")
+    save_book("Its file was moved. " * 40, "moved.md")
+    (fiction_folder / "texts" / "moved.md").unlink()
+    (workspace.root / "elsewhere").mkdir()
+    for name in ("book.md", "moved.md"):
+        (workspace.root / "elsewhere" / name).write_text("From elsewhere. " * 40)
+
+    ingest_library(workspace.root / folder)
+
+    assert {"book.md", "moved.md"} < _books(workspace)
+
+    stored = " ".join(_get_collection().get()["documents"])
+    assert "Uploaded." in stored and "From elsewhere." in stored
+    remove_book("book.md")
+    assert "Uploaded." not in " ".join(_get_collection().get()["documents"])
+    assert (workspace.root / "elsewhere" / "book.md").exists()
+
+
+@pytest.mark.parametrize("name", [
+    "book.md", "./book.md", "texts/book.md", "a/book.md", "./a/book.md",
+    "a/../texts/book.md", "link/book.md", "{library}/a/book.md",
+])
+def test_a_book_goes_together_with_its_file(workspace, fiction_folder, name):
+    from app.api.fiction import remove_book, save_book
+    from app.fiction_inspiration import ingest_library
+
+    save_book("Uploaded. " * 40, "book.md")
+    (fiction_folder / "a").mkdir()
+    (fiction_folder / "a" / "book.md").write_text("In a folder. " * 40)
+    (fiction_folder / "link").symlink_to(fiction_folder / "a")
+    ingest_library(fiction_folder)
+    files = {"book.md": fiction_folder / "texts" / "book.md",
+             "a/book.md": fiction_folder / "a" / "book.md"}
+    assert _books(workspace) == set(files)
+
+    save_book("Uploaded again. " * 40, "book.md", replaces="texts/book.md")
+    assert _books(workspace) == set(files)
+    assert remove_book(name.format(library=fiction_folder)) > 0
+
+    assert len(_books(workspace)) == 1
+    assert {book for book, file in files.items() if file.exists()} == _books(workspace)
+
+
+def test_only_the_book_that_failed_is_left_out_for_a_while(workspace, fiction_folder, monkeypatch):
+    import app.fiction_inspiration as fiction
+
+    for author in ("a", "b"):
+        (fiction_folder / author).mkdir(parents=True)
+        (fiction_folder / author / "book.md").write_text("A book. " * 40)
+    ingest_book = fiction.ingest_book
+    _store_as_before("book.md", "book")
+
+    def fail_for_a(path: Path, **options: Any) -> dict:
+        if path.parent.name == "a":
+            raise RuntimeError("cannot be read")
+        return ingest_book(path, **options)
+
+    monkeypatch.setattr(fiction, "ingest_book", fail_for_a)
+    fiction.ingest_library(fiction_folder)
+
+    # What is stored as book.md can be the only copy of the one that failed.
+    assert _books(workspace) == {"b/book.md", "book.md"}
+    assert set(fiction._load_skip_list(fiction_folder)) == {"./a/book.md"}
+
+
+@pytest.mark.parametrize("again", ["read", "upload"])
+def test_what_is_stored_of_a_book_that_failed_outlives_its_namesake(
+        workspace, fiction_folder, monkeypatch, again):
+    """Before the folders counted, both were stored as book.md. With the same
+    title nothing says which of the two a passage is from."""
+    import app.fiction_inspiration as fiction
+    from app.api.fiction import save_book
+
+    save_book("Uploaded. " * 40, "book.md")
+    (fiction_folder / "a").mkdir()
+    only_copy = _one_passage("In a folder.")
+    (fiction_folder / "a" / "book.md").write_text(only_copy)
+    col = fiction._get_collection()
+    _store_as_before("book.md", "book", only_copy)
+    ingest_book = fiction.ingest_book
+
+    def fail_for_a(path: Path, **options: Any) -> dict:
+        if path.parent.name == "a":
+            raise RuntimeError("cannot be read")
+        return ingest_book(path, **options)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(fiction, "ingest_book", fail_for_a)
+        fiction.ingest_library(fiction_folder)
+    assert _books(workspace) == {"book.md"}
+    if again == "upload":
+        save_book("Uploaded again. " * 40, "book.md")
+    texts = col.get()["documents"]
+    assert only_copy in texts
+    # What was stored since then says whose it is.
+    assert len(texts) == 2 and any(
+        text.startswith("Uploaded again." if again == "upload" else "Uploaded.")
+        for text in texts)
+
+    (fiction_folder / fiction._SKIP_LIST_FILENAME).unlink()
+    fiction.ingest_library(fiction_folder)
+
+    assert _books(workspace) == {"book.md", "a/book.md"}
+    assert col.get()["documents"].count(only_copy) == 1
+
+
+def _namesakes(folder: Path) -> tuple[Any, str]:
+    """Two books of one file name, and a passage of the one in a folder that
+    was stored before the folders counted."""
+    import app.fiction_inspiration as fiction
+    from app.api.fiction import save_book
+
+    save_book("Uploaded. " * 40, "book.md")
+    (folder / "a").mkdir()
+    text = "\n\n".join(f"In a folder, part {n}. " + "And so on. " * 200 for n in range(160))
+    (folder / "a" / "book.md").write_text(text)
+    passage = fiction._chunk_fiction(text)[0]["text"]
+    _store_as_before("book.md", "book", passage)
+    return fiction._get_collection(), passage
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_book_whose_file_is_gone_stays_until_it_is_deleted(
+        workspace, fiction_folder, before):
+    from app.api.fiction import remove_book, save_book
+    from app.fiction_inspiration import _get_collection, ingest_library
+
+    if before:
+        _store_as_before("book.md", "Its Own Title", "Uploaded.")
+    else:
+        save_book("Uploaded. " * 40, "book.md")
+        (fiction_folder / "texts" / "book.md").unlink()
+    (fiction_folder / "a").mkdir(parents=True)
+    (fiction_folder / "a" / "book.md").write_text(_one_passage("In a folder."))
+    _store_as_before("book.md", "book", _one_passage("In a folder."))
+
+    ingest_library(fiction_folder)
+
+    texts = _get_collection().get()["documents"]
+    assert any(text.startswith("Uploaded.") for text in texts)
+    assert texts.count(_one_passage("In a folder.")) == 1
+    assert _replayed("memory", _get_collection().name) == set(_get_collection().get()["ids"])
+
+    remove_book("book.md")
+
+    assert _books(workspace) == {"a/book.md"}
+
+
+def test_a_title_does_not_say_that_an_old_passage_is_stored_again(workspace, fiction_folder):
+    """The book it is of can have the same file name and title, and be gone."""
+    from app.fiction_inspiration import _get_collection, ingest_library
+
+    (fiction_folder / "a").mkdir(parents=True)
+    (fiction_folder / "a" / "book.md").write_text(_one_passage("In a folder."))
+    _store_as_before("book.md", "book", "All there is of the other book.")
+
+    ingest_library(fiction_folder)
+
+    assert set(_get_collection().get()["documents"]) == {
+        "All there is of the other book.", _one_passage("In a folder.")}
+
+
+@pytest.mark.parametrize("change", ["delete", "upload"])
+@pytest.mark.parametrize("title", ["The Other", "1984"])
+def test_old_passages_of_a_namesake_stay(workspace, fiction_folder, change, title):
+    from app.api.fiction import remove_book, save_book
+    from app.fiction_inspiration import _get_collection
+
+    (fiction_folder / "a").mkdir(parents=True)
+    (fiction_folder / "a" / "book.md").write_text(f"---\ntitle: {title}\n---\nWords.")
+    _store_as_before("book.md", title, "Of the other.")
+    _store_as_before("book.md", "The Uploaded", "Of the uploaded.")
+
+    if change == "delete":
+        remove_book("book.md")
+    else:
+        save_book("Uploaded again. " * 40, "book.md")
+
+    texts = " ".join(_get_collection().get()["documents"])
+    assert "Of the other." in texts
+    # With a title that is a number the file cannot be taken in, nor compared.
+    assert ("Of the uploaded." in texts) == (title == "1984")
+
+
+def test_a_half_stored_book_does_not_cost_what_was_stored_before(
+        workspace, fiction_folder, monkeypatch):
+    import app.fiction_inspiration as fiction
+    from app.api.fiction import save_book
+
+    col, passage = _namesakes(fiction_folder)
+    upsert, calls = type(col).upsert, []
+
+    def fail_the_second_time(self: Any, **rows: Any) -> None:
+        calls.append(rows)
+        if len(calls) == 2:
+            _disk_full()
+        upsert(self, **rows)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(type(col), "upsert", fail_the_second_time)
+        fiction.ingest_library(fiction_folder)
+    parts = len(fiction._chunk_fiction((fiction_folder / "a" / "book.md").read_text()))
+    assert 0 < len(col.get(where={"source_file": "a/book.md"})["ids"]) < parts
+
+    save_book("Uploaded again. " * 40, "book.md")
+
+    assert col.get()["documents"].count(passage) == 2
+
+    (fiction_folder / fiction._SKIP_LIST_FILENAME).unlink()
+    fiction.ingest_library(fiction_folder)
+
+    assert col.get()["documents"].count(passage) == 1
+    assert _books(workspace) == {"book.md", "a/book.md"}
+
+
+def test_deleting_a_book_leaves_what_can_be_of_its_namesake(workspace, fiction_folder):
+    import app.fiction_inspiration as fiction
+    from app.api.fiction import remove_book
+
+    col, passage = _namesakes(fiction_folder)
+
+    assert remove_book("book.md") == 1
+
+    assert col.get()["documents"] == [passage]
+    assert not (fiction_folder / "texts" / "book.md").exists()
+
+    fiction.ingest_library(fiction_folder)
+
+    assert _books(workspace) == {"a/book.md"}
+
+
+def test_a_book_that_failed_before_the_folders_counted_is_still_left_out(
+        workspace, fiction_folder):
+    import app.fiction_inspiration as fiction
+
+    for name in ("a/failed.md", "both.md", "a/both.md", "a/good.md"):
+        (fiction_folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (fiction_folder / name).write_text("A book. " * 40)
+    marks = {"failed.md": time.time(), "both.md": time.time()}
+    fiction._save_skip_list(fiction_folder, marks)
+
+    # The mark does not say which of the two it is of, so both wait.
+    for _ in range(2):
+        fiction.ingest_library(fiction_folder)
+        assert _books(workspace) == {"a/good.md"}
+        assert fiction._load_skip_list(fiction_folder) == marks
+
+    week_ago = time.time() - 8 * 86400
+    fiction._save_skip_list(fiction_folder, dict.fromkeys(marks, week_ago))
+    fiction.ingest_library(fiction_folder)
+    assert _books(workspace) == {"a/good.md", "a/failed.md", "both.md", "a/both.md"}
+
+
+def test_two_books_with_one_title_are_listed_as_two(workspace, fiction_folder, monkeypatch):
+    from app.fiction_inspiration import ingest_library, list_fiction_catalog
+    from app.firebase import publish
+
+    for name, author in (("one.md", "Writer One"), ("two.md", "Writer Two")):
+        fiction_folder.mkdir(exist_ok=True)
+        (fiction_folder / name).write_text(
+            f"---\ntitle: The Title\nauthor: {author}\n---\n" + "Words. " * 40)
+    ingest_library(fiction_folder)
+    reported: dict = {}
+    db = SimpleNamespace(collection=lambda _: SimpleNamespace(
+        document=lambda _: SimpleNamespace(set=reported.update)))
+    monkeypatch.setattr(publish, "_get_db", lambda: db)
+
+    publish.report_fiction_library()
+
+    assert {(book["filename"], book["author"]) for book in reported["books"]} == {
+        ("one.md", "Writer One"), ("two.md", "Writer Two")}
+    catalog = list_fiction_catalog()
+    assert "Books: 2" in catalog
+    assert "Writer One" in catalog and "Writer Two" in catalog
+
+
+def test_a_book_that_waits_for_its_turn_is_not_marked_as_failed(workspace, fiction_folder):
+    import app.fiction_inspiration as fiction
+    from app.memory.library_store import text_turn
+
+    fiction_folder.mkdir()
+    (fiction_folder / "book.md").write_text("A book. " * 40)
+    reading = threading.Thread(target=fiction.ingest_library, args=(fiction_folder,))
+    with text_turn("fiction"):
+        reading.start()
+        reading.join(timeout=0.3)
+        assert reading.is_alive()
+        waiting = fiction._load_skip_list(fiction_folder)
+    reading.join(timeout=10)
+
+    assert waiting == {}
+    assert _books(workspace) == {"book.md"}
+
+
+def test_a_pass_that_ends_keeps_the_mark_another_has_just_made(
+        workspace, fiction_folder, monkeypatch):
+    """It has to be on disk in case the program is killed at that book."""
+    import app.fiction_inspiration as fiction
+    from app.memory import library_store
+
+    fiction_folder.mkdir()
+    for name in ("one.md", "two.md"):
+        (fiction_folder / name).write_text("A book. " * 40)
+    text_turn = library_store.text_turn
+
+    @contextlib.contextmanager
+    def turn_that_another_takes_next(library: str) -> Iterator[None]:
+        with text_turn(library):
+            yield
+        fiction._save_skip_list(fiction_folder, {
+            **fiction._load_skip_list(fiction_folder), "./one.md": time.time()})
+
+    monkeypatch.setattr(library_store, "text_turn", turn_that_another_takes_next)
+    fiction.ingest_library(fiction_folder)
+
+    assert set(fiction._load_skip_list(fiction_folder)) == {"./one.md"}
+
+
+def test_a_book_name_cannot_lead_out_of_the_library(workspace, fiction_folder):
+    from app.api.fiction import remove_book
+
+    outside = fiction_folder.parent / "notes.md"
+    outside.write_text("mine")
+
+    fiction_folder.mkdir(exist_ok=True)
+    (fiction_folder / "elsewhere").symlink_to(fiction_folder.parent)
+
+    remove_book("../notes.md")
+    remove_book("elsewhere/notes.md")
+    remove_book(str(outside))
+
+    assert outside.read_text() == "mine"
+
+
+def test_removing_a_book_that_is_a_link_leaves_the_book_it_leads_to(
+        workspace, fiction_folder):
+    from app.api.fiction import remove_book
+
+    for author in ("a", "b"):
+        (fiction_folder / author).mkdir(parents=True, exist_ok=True)
+    book, link = (fiction_folder / author / "book.md" for author in ("a", "b"))
+    book.write_text("A book.")
+    link.symlink_to(book)
+
+    remove_book("b/book.md")
+
+    assert book.read_text() == "A book."
+    assert not link.is_symlink()
 
 
 # ── Searching ────────────────────────────────────────────────────────
@@ -892,6 +1364,36 @@ def test_nothing_is_deleted_if_the_ledger_cannot_note_it(workspace, monkeypatch)
     assert _texts(store) == {"kept"}
 
 
+def test_a_text_stored_again_after_a_failed_deletion_survives_a_rebuild(workspace, monkeypatch):
+    store = _open("episteme", workspace.root)
+    text = ("a.md", ["kept"], [{"source_file": "a.md"}])
+    store.replace_source(*text)
+    with monkeypatch.context() as broken:
+        broken.setattr(type(store._collection), "delete", _disk_full)
+        with pytest.raises(OSError):
+            store.remove_by_source("a.md")
+
+    store.replace_source(*text)
+
+    assert _replayed("episteme", store._collection.name) == set(store._collection.get()["ids"])
+
+
+def test_new_labels_the_ledger_could_not_note_are_noted_the_next_time(workspace, monkeypatch):
+    from app.memory import source_ledger
+
+    store = _open("episteme", workspace.root)
+    store.replace_source("a.md", ["kept"], [{"source_file": "a.md", "author": "wrong"}])
+    corrected = ("a.md", ["kept"], [{"source_file": "a.md", "author": "right"}])
+    with monkeypatch.context() as broken:
+        broken.setattr(source_ledger, "_safe_append", _disk_full)
+        store.replace_source(*corrected)
+
+    store.replace_source(*corrected)
+
+    assert source_ledger.surviving_ids(
+        "episteme", store._collection.name, {"author": "right"})
+
+
 def test_a_refused_deletion_leaves_no_trace_in_the_ledger(workspace, monkeypatch):
     """The next rebuild would delete the passages noted before the disk was full."""
     from app import safe_io
@@ -935,7 +1437,7 @@ def test_a_text_missing_from_the_ledger_is_reported(workspace, monkeypatch, capl
     assert "1 of 1 episteme passages not in ledger" in caplog.text
 
 
-def _disk_full(*_args: Any) -> None:
+def _disk_full(*_args: Any, **_kwargs: Any) -> None:
     raise OSError("no space left on device")
 
 
@@ -1087,16 +1589,8 @@ def upload(workspace, monkeypatch) -> Callable[..., Awaitable[dict]]:
     knowledge = _open("knowledge", workspace.root)
     monkeypatch.setattr(kb, "_get_kb_store", lambda: knowledge)
 
-    books = workspace.manager.get_client().get_or_create_collection("fiction_inspiration")
-
-    def ingest_book(path: Path, _concepts: bool) -> dict:
-        text = path.read_text()
-        books.upsert(ids=["p1"], documents=[text], embeddings=[workspace.manager.embed(text)],
-                     metadatas=[{"source_file": path.name, "ingested_at": text}])
-        return {"ingested": 1}
-
-    monkeypatch.setattr(fiction_inspiration, "_get_collection", lambda: books)
-    monkeypatch.setattr(fiction_inspiration, "ingest_book", ingest_book)
+    # Would ask a language model for the title and the author.
+    monkeypatch.setattr(fiction_inspiration, "_enrich_metadata", lambda *_: {})
     monkeypatch.setattr(fiction_inspiration, "_report_fiction_status", lambda: None,
                         raising=False)
     monkeypatch.setattr(fiction, "FICTION_LIBRARY_DIR", workspace.root)
@@ -1223,14 +1717,12 @@ def test_of_two_first_uploads_under_one_name_the_second_is_refused(
 
 
 def test_the_ledger_has_the_new_text_of_an_overwritten_passage(workspace):
-    from app.memory.library_store import note_stored
+    from app.memory.library_store import replace_passages
     from app.memory.source_ledger import read_all
 
     col = workspace.manager.get_client().get_or_create_collection("fiction_inspiration")
     for text in ("old text", "new text"):
-        col.upsert(ids=["p1"], documents=[text], embeddings=[_fake_embed(text)],
-                   metadatas=[{"source_file": "book.md"}])
-        note_stored("memory", col, {"source_file": "book.md"})
+        replace_passages("memory", col, list, ["p1"], [text], [{"source_file": "book.md"}])
     assert [row.text for row in read_all("memory")][-1] == "new text"
 
 
@@ -1475,9 +1967,11 @@ def test_a_text_deleted_through_the_queue_does_not_come_back(workspace, queue, l
 
     assert not (workspace.root / f"{library}_texts" / "guide.md").exists()
     assert library != "fiction" or not copy.exists()
-    kb, name = ("memory", "fiction_inspiration") if library == "fiction" else (
-        library, _open(library, workspace.root)._collection.name)
-    assert _replayed(kb, name) == set()
+    if library == "fiction":
+        from app.fiction_inspiration import _get_collection
+        assert _replayed("memory", _get_collection().name) == set()
+    else:
+        assert _replayed(library, _open(library, workspace.root)._collection.name) == set()
 
 
 def test_a_worker_process_waits_for_the_turn_too(workspace, monkeypatch):
@@ -2266,3 +2760,89 @@ def test_filling_the_ledger_waits_for_a_deletion(workspace):
         store._collection.delete(ids=["p1"])
     filling.join(timeout=10)
     assert _replayed("philosophy", store._collection.name) == set()
+
+
+# ── The fiction library itself ───────────────────────────────────────
+
+
+def test_fiction_with_other_vectors_is_kept(workspace, caplog):
+    from app import fiction_inspiration as fiction
+
+    col = workspace.manager.get_client().get_or_create_collection(
+        fiction.LITERATURE_COLLECTION_NAME)
+    col.add(ids=["a"], documents=["a chapter"], embeddings=[[0.1] * 384])
+
+    with caplog.at_level(logging.ERROR):
+        kept = fiction._get_collection()
+
+    assert kept.get()["documents"] == ["a chapter"]
+    assert "dimension mismatch" in caplog.text
+
+
+def _book(topic: str) -> str:
+    """Long enough for more than one round of storing."""
+    return "\n\n".join(
+        f"# Chapter {n}\n\n" + f"The {topic} story goes on in part {n}. " * 60
+        for n in range(130))
+
+
+def test_a_book_is_replaced_as_a_whole_or_not_at_all(workspace, upload, monkeypatch):
+    from app import fiction_inspiration as fiction
+    from app.api.fiction import save_book
+
+    assert save_book(_book("apples"), "book.md") > 100
+    col = fiction._get_collection()
+    before = set(col.get()["documents"])
+
+    # The embedding model goes down near the end of the book.
+    left = iter(range(110))
+
+    def embed(text: str) -> list[float]:
+        if next(left, None) is None:
+            raise RuntimeError("embedding model is down")
+        return _fake_embed(text)
+
+    monkeypatch.setattr(workspace.manager, "embed", embed)
+    with pytest.raises(RuntimeError):
+        save_book(_book("pears"), "book.md")
+
+    assert set(col.get()["documents"]) == before
+
+
+def test_reading_the_books_again_skips_one_deleted_meanwhile(
+        workspace, fiction_folder, monkeypatch):
+    from app import fiction_inspiration as fiction
+    from app.api.fiction import remove_book, save_book
+
+    folder = fiction_folder / "texts"
+    for name in ("a.md", "b.md"):
+        save_book(f"The text of {name}. " * 40, name)
+    ingest = fiction.ingest_book
+
+    def ingest_and_delete_the_next(path: Path, **options: Any) -> dict:
+        remove_book("b.md")
+        return ingest(path, **options)
+
+    monkeypatch.setattr(fiction, "ingest_book", ingest_and_delete_the_next)
+    result = fiction.ingest_library(folder)
+
+    assert result["books_ingested"] == 1
+    assert {labels["source_file"] for labels in
+            fiction._get_collection().get()["metadatas"]} == {"a.md"}
+
+
+def test_reading_the_books_again_waits_for_an_upload(workspace, upload):
+    from app import fiction_inspiration as fiction
+    from app.memory.library_store import text_turn
+
+    folder = workspace.root / "fiction_texts"
+    folder.mkdir(exist_ok=True)
+    (folder / "a.md").write_text("The old text. " * 60)
+    reading = threading.Thread(target=fiction.ingest_library, args=(folder,))
+    with text_turn("fiction"):
+        reading.start()
+        reading.join(timeout=0.3)
+        assert reading.is_alive()
+        (folder / "a.md").write_text("The new text. " * 60)
+    reading.join(timeout=10)
+    assert all("new" in text for text in fiction._get_collection().get()["documents"])

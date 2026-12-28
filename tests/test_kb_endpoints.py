@@ -82,7 +82,7 @@ class TestUploadHandlersDoNotBlockLoop:
         ("app/aesthetics/api.py",    ["add_pattern"]),
         ("app/tensions/api.py",      ["add_tension"]),
         ("app/experiential/api.py",  ["add_entry"]),
-        ("app/api/fiction.py",       ["save_book", "remove_book", "ingest_library"]),
+        ("app/api/fiction.py",       ["save_book", "ingest_library"]),
         ("app/philosophy/api.py",    ["save_text", "remove_text"]),
     ])
     def test_blocking_calls_use_to_thread(self, path, blocking_calls):

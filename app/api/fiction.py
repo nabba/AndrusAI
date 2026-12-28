@@ -29,39 +29,20 @@ def _ensure_dirs():
     FICTION_TEXTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _ingest_times(col: Any, filename: str) -> dict[str, str]:
-    """When each stored passage of a file was taken in, by passage id."""
-    found = col.get(where={"source_file": filename}, include=["metadatas"])
-    return {
-        doc_id: (labels or {}).get("ingested_at", "")
-        for doc_id, labels in zip(found["ids"], found["metadatas"])
-    }
+def _stored_name(filename: str) -> str:
+    """The ``book_name`` of a file in the library: "texts/book.md" is "book.md"."""
+    from app.fiction_inspiration import book_name
 
-
-def _drop_replaced(col: Any, filename: str, before: dict[str, str]) -> None:
-    """Delete the passages of a replaced file that the new text did not renew.
-
-    Passage ids come from the title and position, so the new text has usually
-    overwritten some of the old passages. Those have a new time.
-    """
-    from app.memory.library_store import delete_passages
-
-    now = _ingest_times(col, filename)
-    # Fiction is a collection of the main memory store.
-    delete_passages("memory", col, [
-        doc_id for doc_id, taken_in in before.items() if now.get(doc_id) == taken_in
-    ])
+    return filename if Path(filename).name == filename \
+        else book_name(FICTION_LIBRARY_DIR / filename)
 
 
 def _book_files(filename: str) -> list[Path]:
-    """Where a book's file can be: uploads from the queue used to go elsewhere.
-
-    Nowhere for a name with a folder in it. What is stored of a book is not
-    found by that either, and has to stay together with its file.
-    """
-    if Path(filename).name != filename:
-        return []
-    return [FICTION_TEXTS_DIR / filename, FICTION_LIBRARY_DIR / filename]
+    """Where the file of a book with this ``book_name`` can be: uploads from
+    the queue used to go elsewhere. Nowhere if it is not in the library."""
+    if Path(filename).name == filename:
+        return [FICTION_TEXTS_DIR / filename, FICTION_LIBRARY_DIR / filename]
+    return [] if Path(filename).is_absolute() else [FICTION_LIBRARY_DIR / filename]
 
 
 def save_book(text: str, filename: str, replaces: str | None = None) -> int:
@@ -71,37 +52,32 @@ def save_book(text: str, filename: str, replaces: str | None = None) -> int:
     once the new text is stored. Raises ``NothingToStore`` if there is no
     passage to store.
     """
-    from app.fiction_inspiration import _get_collection, ingest_book
-    from app.memory.library_store import NothingToStore, note_stored, saved_file
-
-    col = _get_collection()
-    before = {name: _ingest_times(col, name) for name in {filename, replaces or filename}}
+    from app.fiction_inspiration import ingest_book
+    from app.memory.library_store import NothingToStore, saved_file
 
     saved = FICTION_TEXTS_DIR / filename
     with saved_file(saved, text):
         # It adds what it finds out about the book to the file.
-        chunks = ingest_book(saved, False).get("ingested", 0)
+        chunks = ingest_book(saved, False, source_file=filename).get("ingested", 0)
         if not chunks:
             raise NothingToStore
 
-    for name, passages in before.items():
-        _drop_replaced(col, name, passages)
-        for file in _book_files(name):
-            if file != saved:
-                file.unlink(missing_ok=True)
-    # ingest_book does not write to the ledger, and an overwritten passage is
-    # there with its old text.
-    note_stored("memory", col, {"source_file": filename})
+    for file in _book_files(filename):
+        if file != saved:
+            file.unlink(missing_ok=True)
+    if replaces and _stored_name(replaces) != filename:
+        remove_book(replaces)
     return chunks
 
 
 def remove_book(filename: str) -> int:
     """Remove a book's passages and then its file. Call it in ``text_turn``."""
-    from app.fiction_inspiration import _get_collection
-    from app.memory.library_store import delete_passages, matching_ids
+    from app.fiction_inspiration import _get_collection, passages_of
+    from app.memory.library_store import delete_passages
 
+    filename = _stored_name(filename)
     col = _get_collection()
-    removed = delete_passages("memory", col, matching_ids("memory", col, {"source_file": filename}))
+    removed = delete_passages("memory", col, passages_of(col, filename))
     # A file left behind would bring the book back when the folder is read again.
     for file in _book_files(filename):
         file.unlink(missing_ok=True)

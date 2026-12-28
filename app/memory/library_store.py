@@ -339,6 +339,7 @@ def replace_passages(
     which can take minutes, so that it sees what another upload has stored.
     """
     from app.memory.chromadb_manager import embed
+    from app.memory.source_ledger import noted_rows
 
     if not (len(ids) == len(passages) == len(metadatas)):
         raise ValueError(
@@ -349,6 +350,7 @@ def replace_passages(
     with library_lock(kb):
         kept = set(ids)
         old_ids = [old for old in find_old() if old not in kept]
+        noted = noted_rows(kb, col.name)
         for start in range(0, len(ids), _BATCH):
             part = slice(start, start + _BATCH)
             col.upsert(
@@ -358,7 +360,8 @@ def replace_passages(
                 embeddings=embeddings[part],
             )
             if not _notes_itself(col):
-                _note_added(kb, col.name, ids[part], passages[part], metadatas[part])
+                _note_added(kb, col.name, *_not_noted(
+                    noted, ids[part], passages[part], metadatas[part]))
         delete_passages(kb, col, old_ids)
     return len(ids)
 
@@ -396,14 +399,6 @@ def delete_passages(kb: str, col: Any, ids: list[str]) -> int:
             _note_deleted(kb, col.name, ids)
         col.delete(ids=ids)
     return len(ids)
-
-
-def note_stored(kb: str, col: Any, where: dict) -> None:
-    """Note passages in the ledger that were stored without it."""
-    found = col.get(where=where, include=["documents", "metadatas"]) or {}
-    ids = list(found.get("ids") or [])
-    _note_added(kb, col.name, ids, found.get("documents") or [],
-                found.get("metadatas") or [])
 
 
 def update_labels(kb: str, col: Any, doc_ids: list[str], changes: dict) -> list[dict]:
@@ -457,6 +452,23 @@ def _notes_itself(col: Any) -> bool:
     """Whether this is a worker process, whose writes all go to the ledger. A row
     noted beside them would not be marked as waiting for the gateway."""
     return hasattr(col, "ids_where")
+
+
+def _not_noted(
+    noted: dict[str, tuple[str, dict] | None],
+    ids: list[str], passages: list[str], metadatas: list[dict],
+) -> tuple[list[str], list[str], list[dict]]:
+    """The passages that differ from what the ledger has in more than the time.
+
+    The books are read again every day. Noting them all would fill the ledger.
+    """
+    def content(text: str, labels: dict | None) -> tuple[str, dict]:
+        return text, {key: value for key, value in (labels or {}).items()
+                      if value is not None and key != "ingested_at"}
+
+    new = [row for row in zip(ids, passages, metadatas)
+           if not noted.get(row[0]) or content(*noted[row[0]]) != content(*row[1:])]
+    return [row[0] for row in new], [row[1] for row in new], [row[2] for row in new]
 
 
 def _note_added(
