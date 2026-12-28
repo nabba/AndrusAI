@@ -375,6 +375,24 @@ def test_overlapping_tasks_keep_their_own_items(tiers):
     assert significance[TASK] > 0.5 > significance[OTHER]
 
 
+@pytest.mark.parametrize("operation", ["task_execute", "routine_check"])
+def test_tasks_that_end_meanwhile_do_not_make_an_episode_less_important(tiers, operation):
+    """Items in the shared scene fade with every task that ends."""
+    gate = CompetitiveGate(capacity=5, fade=True)
+    loop = _loop(tiers, scene_gate=gate)
+    item = WorkspaceItem(item_id="i", content=TASK, salience_score=0.9)
+    first = loop.pre_task(agent_role="researcher", task_description=TASK,
+                          operation_type=operation, input_items=[item])
+
+    for _ in range(14):
+        loop.post_task(agent_role="researcher", task_description=OTHER,
+                       task_result={"summary": "done"}, episode_items=[])
+
+    assert item.salience_score < 0.5
+    assert [kept.salience_score for kept in first.episode_items] == [0.9]
+    assert first.episode_items[0].id == "i"
+
+
 def test_a_short_task_keeps_its_items_out_of_the_one_it_interrupts(tiers):
     loop = _loop(tiers)
     first = loop.pre_task(agent_role="researcher", task_description=TASK)

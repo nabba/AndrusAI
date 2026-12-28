@@ -134,20 +134,16 @@ def _states_the_value(message: str, match: re.Match, prior_response: str) -> boo
     )
 
 
-_CALLED_WRONG = re.compile(
-    r"(?:\b(?:not|instead\s+of|rather\s+than)|n['’]t(?:\s+be)?)\s+$", re.IGNORECASE)
-
-
 def _gives_another_value(
     message: str, value: tuple[int, int], prior_response: str,
 ) -> bool:
     """Whether a second amount in the message could be the right one as well:
     "it was €0.595, €0.71". Not one that it calls wrong, or the answer's own."""
-    from .claims import is_exact_value
+    from .claims import is_called_wrong, is_exact_value
     known = [message[slice(*value)], *(said[0] for said in amounts_in(prior_response))]
     return any(
         is_exact_value(message, other.span())
-        and not _CALLED_WRONG.search(message[:other.start()])
+        and not is_called_wrong(message, other.span())
         and not any(same_amount(other[0], amount) for amount in known)
         for other in amounts_in(message))
 

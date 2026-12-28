@@ -2352,6 +2352,74 @@ def test_what_a_worker_deletes_while_the_gateway_is_down_is_deleted_later(worker
     assert ledger.compact_ledger("philosophy", force=True).skipped_reason == ""
 
 
+@pytest.mark.parametrize("first", ["replay", "fill"])
+def test_a_change_to_a_document_the_ledger_does_not_have_is_not_lost(worker, first):
+    """An update tells only what is new, so the rest comes from the library."""
+    from app.memory import source_ledger as ledger
+
+    stored = worker.store._collection
+    stored.add(ids=["p1", "p2"], documents=["one", "two"],
+               embeddings=[_fake_embed("one"), _fake_embed("two")],
+               metadatas=[{"n": 1}, {"n": 2}])
+    worker.gateway.up = False
+    worker.collection.update(ids=["p1"], metadatas=[{"n": 11}])
+    worker.collection.update(ids=["p2", "gone"], documents=["two again", "of nothing"])
+    worker.settle()
+
+    if first == "fill":
+        ledger.bootstrap_kb("philosophy")
+    _daily_pass()
+
+    expected = {"p1": ("one", {"n": 11}), "p2": ("two again", {"n": 2})}
+    found = stored.get()
+    assert dict(zip(found["ids"], zip(found["documents"], found["metadatas"]))) == expected
+    assert ledger.noted_rows("philosophy", stored.name) == expected
+    assert ledger.waiting_writes("philosophy") == []
+
+
+def test_a_change_that_could_not_be_completed_keeps_waiting(worker, monkeypatch):
+    from app.memory import source_ledger as ledger
+
+    stored = worker.store._collection
+    stored.add(ids=["p1"], documents=["one"], embeddings=[_fake_embed("one")],
+               metadatas=[{"n": 1}])
+    worker.gateway.up = False
+    worker.collection.update(ids=["p1"], metadatas=[{"n": 11}])
+    worker.settle()
+
+    with monkeypatch.context() as broken:
+        broken.setattr(type(stored), "get", _disk_full)
+        assert ledger.replay_kb("philosophy", since_ts=0).rows_failed == 1
+        _daily_pass()
+    assert ledger.waiting_writes("philosophy")
+
+    _daily_pass()
+
+    assert _labels(worker.store) == {"p1": {"n": 11}}
+    assert ledger.waiting_writes("philosophy") == []
+
+
+def test_a_document_deleted_meanwhile_is_not_completed(worker, monkeypatch):
+    from app.memory import source_ledger as ledger
+
+    stored = worker.store._collection
+    stored.add(ids=["p1"], documents=["one"], embeddings=[_fake_embed("one")],
+               metadatas=[{"n": 1}])
+    ledger.append_update("philosophy", stored.name, "p1", new_metadata={"n": 11})
+    read_all = ledger.read_all
+
+    def delete_after_reading(kb: str) -> Any:
+        rows = list(read_all(kb))
+        monkeypatch.setattr(ledger, "read_all", read_all)
+        ledger.append_delete(kb, stored.name, "p1")
+        return iter(rows)
+
+    monkeypatch.setattr(ledger, "read_all", delete_after_reading)
+    ledger.replay_kb("philosophy")
+
+    assert ledger.noted_rows("philosophy", stored.name) == {"p1": None}
+
+
 def test_a_worker_write_that_arrives_does_not_wait(worker):
     from app.memory import source_ledger as ledger
 

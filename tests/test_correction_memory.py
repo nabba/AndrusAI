@@ -218,6 +218,31 @@ def test_a_current_figure_without_source_or_date_is_held_against_a_correction(
     assert pipeline().check_egress("Nordea share price is €9.10.").skipped
 
 
+@pytest.mark.parametrize("said", [
+    "Tallink share price is not €0.65.",
+    "Tallink share price isn't €0.65.",
+    "Tallink share price is no longer €0.65.",
+    "Tallink share price was never at €0.65.",
+    "Tallink share price is not the €0.65 I gave.",
+    "The Tallink share price of €0.65 I gave was wrong.",
+    "€0.65 is not correct as the Tallink share price.",
+])
+def test_a_value_that_is_called_wrong_is_not_claimed(beliefs, pipeline, said):
+    _teach(pipeline, "Tallink share price is €0.65.", CORRECTION)
+
+    assert pipeline().check_egress(said).text == said
+
+
+@pytest.mark.parametrize("said", [
+    "Tallink share price is not only up, it is €0.65.",
+    "Tallink share price is €0.65 and the old one was wrong.",
+])
+def test_a_value_beside_something_wrong_is_still_claimed(beliefs, pipeline, said):
+    _teach(pipeline, "Tallink share price is €0.65.", CORRECTION)
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+
 def test_an_answer_that_promises_something_is_still_about_today(beliefs, pipeline):
     _teach(pipeline, TODAY, CORRECTION)
 

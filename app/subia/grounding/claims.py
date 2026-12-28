@@ -318,6 +318,23 @@ def is_exact_value(text: str, span: tuple[int, int]) -> bool:
                 or _INEXACT_AFTER.match(text, span[1]))
 
 
+# "Not €0.65", "is no longer at €0.65", "the €0.65 I gave was wrong".
+_CALLED_WRONG_BEFORE = re.compile(
+    r"(?:\b(?:not|never|cannot|no\s+longer|instead\s+of|rather\s+than)|n['’]t)\s+"
+    r"(?:(?:be|been|at|the|worth|trading|now|currently|actually)\s+){0,3}$",
+    re.IGNORECASE)
+_CALLED_WRONG_AFTER = re.compile(
+    r"(?:\s+(?!(?:and|but|while|so)\b)[\w’'-]+){0,5}?\s+(?:is|was)(?:"
+    r"\s+(?:wrong|incorrect|outdated)|(?:\s+not|n['’]t)\s+(?:right|correct|true))\b",
+    re.IGNORECASE)
+
+
+def is_called_wrong(text: str, span: tuple[int, int]) -> bool:
+    """Whether the text says that the amount is not the value."""
+    return bool(_CALLED_WRONG_BEFORE.search(text[:span[0]])
+                or _CALLED_WRONG_AFTER.match(text, span[1]))
+
+
 def _sentence_at(text: str, position: int) -> str:
     start = 0
     for end in _SENTENCE_END.finditer(text):
@@ -341,10 +358,12 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
     sentences = [_sentence_at(text, amount.start()) for amount in amounts]
     figures = []
     for amount, sentence in zip(amounts, sentences):
-        clear = is_exact_value(text, amount.span()) and (len(amounts) == 1 or (
-            len(amounts_in(sentence)) == 1
-            and topics_in(sentence) and subjects_in(sentence)
-            and (days_in(sentence) or not days_in(text))))
+        clear = (is_exact_value(text, amount.span())
+                 and not is_called_wrong(text, amount.span())
+                 and (len(amounts) == 1 or (
+                     len(amounts_in(sentence)) == 1
+                     and topics_in(sentence) and subjects_in(sentence)
+                     and (days_in(sentence) or not days_in(text)))))
         figure = figure_meant([sentence, text], question) if clear else None
         if figure and is_per_share(text, amount.span()):
             figure = for_one_share(figure)

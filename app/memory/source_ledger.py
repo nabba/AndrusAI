@@ -1158,16 +1158,29 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
         recent = {(row.collection, row.doc_id) for row in read_since(kb_name, since_ts)}
         rows_iter = (row for row in rows_iter if (row.collection, row.doc_id) in recent)
 
+    incomplete: set[tuple[str, str]] = set()
     for row in rows_iter:
         result.rows_seen += 1
         if max_rows is not None and result.rows_seen > max_rows:
             break
         if row.op == OP_UPDATE and state.get((row.collection, row.doc_id)) is None:
-            # Update with no prior add — we can't reconstruct the original
-            # text. This is the legitimate case where the add row was deleted
-            # from the ledger or never captured (rare). Counted as skipped.
+            # Update with no prior add — the add row was deleted from the
+            # ledger or never captured (rare). Counted as skipped, unless the
+            # live KB still has the document: see below.
             result.rows_skipped += 1
+            incomplete.add((row.collection, row.doc_id))
         _apply_row_to_state(state, row)
+    incomplete -= state.keys()
+    if live and incomplete:
+        try:
+            if _note_updated_in_full(kb_name, client):
+                return replay_kb(kb_name, since_ts, max_rows=max_rows)
+        except Exception as exc:
+            logger.warning("source_ledger.replay_kb: updates in %s wait, their "
+                           "documents could not be noted: %s", kb_name, exc)
+            result.rows_failed += len(incomplete)
+            if _is_client_wedged_exc(exc):
+                result.client_wedged_errors += 1
     current = dict(state)  # kept up to date with later changes
 
     def as_read(key: tuple[str, str]) -> bool:
@@ -1303,6 +1316,49 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 # ── Bootstrap (back-fill ledger from existing chromadb contents) ─────────
 
 
+def _note_updated_in_full(kb_name: str, client: Any) -> int:
+    """Note the documents of a live KB of which the ledger has updates only.
+
+    An update tells what is new. Without the rest, a rebuild leaves the
+    document out, and what a worker process has changed never reaches the KB.
+    Returns how many documents were noted; raises if that is not possible.
+    """
+    from app.memory.library_store import replay_lock
+
+    noted = 0
+    # Nobody may delete such a document before it is noted.
+    with replay_lock(kb_name), _append_lock(kb_name, ledger_path(kb_name)):
+        known: set[tuple[str, str]] = set()
+        updates: dict[str, dict[str, list[LedgerRow]]] = {}
+        for row in read_all(kb_name):
+            if (row.collection, row.doc_id) in known:
+                continue
+            if row.op == OP_UPDATE:
+                updates.setdefault(row.collection, {}).setdefault(
+                    row.doc_id, []).append(row)
+            else:
+                known.add((row.collection, row.doc_id))
+                updates.get(row.collection, {}).pop(row.doc_id, None)
+        for col in client.list_collections() if any(updates.values()) else ():
+            rows = updates.get(col.name)
+            if not rows:
+                continue
+            found = col.get(ids=list(rows), include=["documents", "metadatas"])
+            documents = []
+            for doc_id, text, labels in zip(
+                    found["ids"], found["documents"], found["metadatas"]):
+                state = {(col.name, doc_id): (text or "", labels or {}, 0.0)}
+                for row in rows[doc_id]:
+                    _apply_row_to_state(state, row)
+                text, labels, _ts = state[(col.name, doc_id)]
+                if text:    # else there is nothing to embed
+                    documents.append((doc_id, text, labels))
+            if len(_append_rows(kb_name, OP_ADD, col.name, documents)) < len(documents):
+                raise OSError(f"the ledger of {kb_name} could not be written")
+            noted += len(documents)
+    return noted
+
+
 def bootstrap_kb(kb_name: str, max_rows: Optional[int] = None) -> dict:
     """One-time back-fill: walks every collection in the KB, dumps all
     rows to the ledger if not already present.
@@ -1355,6 +1411,7 @@ def _fill_ledger(kb_name: str, max_rows: Optional[int], info: dict) -> dict:
 
     try:
         client = chromadb_manager.get_kb_client(kb_name)
+        info["rows_added"] = _note_updated_in_full(kb_name, client)
         collections = client.list_collections()
     except Exception as exc:
         info["error"] = f"list_collections: {exc}"

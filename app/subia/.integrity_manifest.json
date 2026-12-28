@@ -137,12 +137,12 @@
       "size": 7739
     },
     "app/subia/grounding/claims.py": {
-      "sha256": "a3f0b32996065d8869ecf7e861e97dbbf6576f85481fcfbe4cf95dd37aa03124",
-      "size": 16809
+      "sha256": "db77864055782b0904e0508ce5c3d71357381e913f2402e6660b68fa4860d349",
+      "size": 17677
     },
     "app/subia/grounding/correction.py": {
-      "sha256": "b8b9712659fd307eae0cd4bbd1d5263eee7b6610d5505a334564202b0005a1ad",
-      "size": 21816
+      "sha256": "6f1a6d1c6b5b4cc00f92ae1fdabc467dfba91584bf7cc13674b10cb6ccec85f0",
+      "size": 21709
     },
     "app/subia/grounding/evidence.py": {
       "sha256": "c09e654214de26cda4164567bfce8c941b0b125f995a8dbac8a17618b8e46499",
@@ -301,8 +301,8 @@
       "size": 22905
     },
     "app/subia/loop.py": {
-      "sha256": "b1bef41781daa49a4c34669a89ebdf830733c8f3f01bf41f766076c839f61138",
-      "size": 57770
+      "sha256": "a447aa2f470ac93a7c5132fc858200d39c86452d2aef7642140c318e520f4e45",
+      "size": 58130
     },
     "app/subia/memory/__init__.py": {
       "sha256": "f0074922981104b9498b0b4fccd4ffcb071e9951d6797cd147f302ba4354df8d",

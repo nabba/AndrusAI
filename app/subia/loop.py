@@ -34,6 +34,7 @@ Infrastructure-level. Not agent-modifiable. See PROGRAM.md Phase 4.
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from dataclasses import dataclass, field
@@ -303,6 +304,7 @@ class SubIALoop:
             except Exception:
                 logger.debug("phase14 quick_bind_compressed failed", exc_info=True)
 
+            self._keep_items_as_they_are()
             result.context_for_agent = self._build_compressed_context()
             result.total_elapsed_ms = (self._now() - t_start) * 1000.0
             result.within_budget = result.total_elapsed_ms <= budget_ms
@@ -327,6 +329,7 @@ class SubIALoop:
                       operation_type=operation_type,
                   ))
 
+        self._keep_items_as_they_are()
         result.context_for_agent = self._build_full_context()
         result.total_elapsed_ms = (self._now() - t_start) * 1000.0
         result.within_budget = result.total_elapsed_ms <= budget_ms
@@ -481,6 +484,11 @@ class SubIALoop:
             self._candidates.extend(reminders)
             details["reminders"] = len(reminders)
         return details
+
+    def _keep_items_as_they_are(self) -> None:
+        """Copy the items of the episode. Those in the shared scene fade with
+        every task that ends, and that says nothing about this one."""
+        self._episode_items[:] = map(copy.copy, self._episode_items)
 
     def _reminders(self, task_description: str) -> list:
         """Significant episodes similar to this task, as gate candidates.
