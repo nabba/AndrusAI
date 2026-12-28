@@ -388,8 +388,12 @@ def search_skills_scored(query: str, n: int = 6) -> list[tuple[SkillRecord, floa
     if col is None:
         return []
 
-    def usable(records: list[SkillRecord]) -> list[SkillRecord]:
-        return [r for r in records if not r.provenance.get("transfer_scope")]
+    def usable(found: list[tuple[SkillRecord, float]]) -> list[tuple[SkillRecord, float]]:
+        # What a worker process changed can still be on the way to the index.
+        statuses = lesson_statuses([rec.id for rec, _ in found])
+        return [(rec, distance) for rec, distance in found
+                if statuses.get(rec.id) == "active"
+                and not rec.provenance.get("transfer_scope")]
 
     try:
         if hasattr(col, "query"):
@@ -404,19 +408,18 @@ def search_skills_scored(query: str, n: int = 6) -> list[tuple[SkillRecord, floa
                 )
                 docs = res.get("documents", [[]])[0]
                 dists = res.get("distances", [[]])[0] or [0.0] * len(docs)
-                found = {rec.id: (rec, float(dist)) for doc, dist in zip(docs, dists)
-                         if (rec := _record_from_doc(doc)) is not None}
-                kept = usable([rec for rec, _ in found.values()])
+                kept = usable([(rec, float(dist)) for doc, dist in zip(docs, dists)
+                               if (rec := _record_from_doc(doc)) is not None])
                 if len(kept) >= n or len(docs) < asked:
-                    break
-                asked *= 2      # those of transfer memory took the places
-            # What a worker process changed can still be on the way.
-            statuses = lesson_statuses([rec.id for rec in kept])
-            return [found[rec.id] for rec in kept
-                    if statuses.get(rec.id) == "active"][:n]
+                    return kept[:n]
+                asked *= 2      # those that are not for use took the places
     except Exception:
         logger.debug("search_skills_scored failed", exc_info=True)
-    return [(r, 0.0) for r in usable(list_records())[:n]]
+    try:
+        return usable([(rec, 0.0) for rec in list_records()])[:n]
+    except Exception:
+        logger.warning("Lessons are left out, their index cannot be read", exc_info=True)
+        return []
 
 
 def search_skills(query: str, n: int = 6) -> list[SkillRecord]:

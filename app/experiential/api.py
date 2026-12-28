@@ -144,7 +144,7 @@ async def delete_entry(entry_id: str):
     from app.memory.library_store import delete_passages
     store = get_store()
     try:
-        await asyncio.to_thread(delete_passages, "experiential", store._collection, [entry_id])
+        await asyncio.to_thread(delete_passages, "experiential", store._collection, lambda: [entry_id])
         _report_async()
         return {"status": "ok", "deleted": entry_id}
     except Exception as e:

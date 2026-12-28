@@ -116,7 +116,7 @@ async def delete_pattern(pattern_id: str):
     from app.memory.library_store import delete_passages
     store = get_store()
     try:
-        await asyncio.to_thread(delete_passages, "aesthetics", store._collection, [pattern_id])
+        await asyncio.to_thread(delete_passages, "aesthetics", store._collection, lambda: [pattern_id])
         _report_async()
         return {"status": "ok", "deleted": pattern_id}
     except Exception as e:

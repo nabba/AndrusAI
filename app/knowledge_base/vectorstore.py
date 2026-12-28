@@ -233,7 +233,8 @@ class KnowledgeStore:
         from app.memory.library_store import delete_passages
 
         self._ensure_collection()
-        removed = delete_passages("knowledge", self._collection, self._ids_of(source))
+        removed = delete_passages(
+            "knowledge", self._collection, lambda: self._ids_of(source))
         if removed:
             logger.info(f"Removed {removed} chunks from '{source}'")
         return removed

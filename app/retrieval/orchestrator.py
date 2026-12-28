@@ -120,15 +120,12 @@ class RetrievalOrchestrator:
             self.config.rerank_top_k_input if self.config.rerank_enabled else top_k
         )
         raw_results = self._parallel_retrieve(
-            sub_queries, collections, n_first_stage, where_filter, min_score
+            sub_queries, collections, n_first_stage, where_filter, min_score,
+            current_lessons_only,
         )
 
         if not raw_results:
             return []
-
-        if current_lessons_only:
-            from app.self_improvement.lessons import without_outdated
-            raw_results = without_outdated(raw_results)
 
         # Step 3: Deduplicate by text content hash.
         deduped = self._deduplicate(raw_results)
@@ -312,6 +309,7 @@ class RetrievalOrchestrator:
         n: int,
         where_filter: dict | None,
         min_score: float,
+        current_lessons_only: bool = False,
     ) -> list[dict]:
         """Fetch candidates from all (sub_query, collection) pairs in parallel.
 
@@ -325,7 +323,8 @@ class RetrievalOrchestrator:
         for sq in sub_queries:
             for col_name in collections:
                 fut = self._pool.submit(
-                    self._retrieve_one, sq, col_name, n, where_filter, min_score
+                    self._retrieve_one, sq, col_name, n, where_filter, min_score,
+                    current_lessons_only,
                 )
                 futures[fut] = (sq, col_name)
 
@@ -365,15 +364,16 @@ class RetrievalOrchestrator:
         n: int,
         where_filter: dict | None,
         min_score: float,
+        current_lessons_only: bool = False,
     ) -> list[dict]:
         """Retrieve from a single ChromaDB collection.
 
         The filter is applied in the search itself, in the library that holds
         the collection.
         """
-        try:
-            from app.memory.library_store import store_for_collection
+        from app.memory.library_store import store_for_collection
 
+        def search(n: int) -> list[dict]:
             library = store_for_collection(collection_name)
             if library is not None:
                 return [
@@ -407,6 +407,12 @@ class RetrievalOrchestrator:
                     "provenance": {"semantic_score": round(score, 4)},
                 })
             return results
+
+        try:
+            if current_lessons_only:
+                from app.self_improvement.lessons import best_current
+                return best_current(search, n)
+            return search(n)
         except Exception as exc:
             logger.warning(
                 "retrieval.orchestrator._retrieve_one(%s): %s", collection_name, exc

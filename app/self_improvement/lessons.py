@@ -7,6 +7,7 @@ knows the project and what is switched on.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from app.transfer_memory.types import TransferScope
 
@@ -22,6 +23,18 @@ _FREE_TO_USE = (
 def free_to_use(where: dict | None = None) -> dict:
     """The filter for a search in the libraries, on top of ``where``."""
     return {"$and": [*([where] if where else []), *_FREE_TO_USE]}
+
+
+def best_current(search: Callable[[int], list[dict]], n: int) -> list[dict]:
+    """The best ``n`` hits without outdated lessons. ``search`` returns the best
+    hits, as many as it is asked for if there are so many."""
+    asked = n
+    while True:
+        hits = search(asked)
+        kept = without_outdated(hits)
+        if len(kept) >= n or len(hits) < asked:
+            return kept[:n]
+        asked *= 2      # outdated ones took the places
 
 
 def without_outdated(hits: list[dict]) -> list[dict]:

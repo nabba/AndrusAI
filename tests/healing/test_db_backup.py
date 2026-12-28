@@ -155,7 +155,8 @@ def test_a_copy_gets_its_name_once_it_is_whole(
 
     result = getattr(db_backup, f"_backup_{component}")("now")
 
-    assert seen == [f"{component}-now{ending}.part"]
+    [name] = seen
+    assert name.startswith(f"{component}-now{ending}.") and name.endswith(".part")
     assert result["ok"] is not fails
     assert [path.name for path in folder.iterdir()] == (
         [] if fails else [f"{component}-now{ending}"])

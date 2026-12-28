@@ -396,7 +396,7 @@ def replace_passages(
             )
             _note_added(kb, col.name, *_columns(
                 row for row in rows if row[0] not in noted))
-        delete_passages(kb, col, old_ids)
+        delete_passages(kb, col, lambda: old_ids)
     return len(ids)
 
 
@@ -430,13 +430,17 @@ def _has_labels(row: tuple[str, dict], where: dict) -> bool:
     return all(row[1].get(key) == value for key, value in where.items())
 
 
-def delete_passages(kb: str, col: Any, ids: list[str]) -> int:
-    """Delete passages. Raises, and deletes nothing, if the ledger cannot
-    note it: the next replay would bring them back."""
-    ids = list(dict.fromkeys(ids))      # ChromaDB refuses an id given twice
-    if not ids:
-        return 0
+def delete_passages(kb: str, col: Any, find: Callable[[], list[str]]) -> int:
+    """Delete the passages whose ids ``find`` returns. Raises, and deletes
+    nothing, if the ledger cannot note it: the next replay would bring them back.
+
+    ``find`` is called while nobody else changes the library. Ids found before
+    can by then be those of a new version that has some passages in common.
+    """
     with library_lock(kb):
+        ids = list(dict.fromkeys(find()))      # ChromaDB refuses an id given twice
+        if not ids:
+            return 0
         if not _notes_itself(col):
             _note_deleted(kb, col.name, ids)
         col.delete(ids=ids)
@@ -479,7 +483,7 @@ def empty_collection(kb: str, client: Any, col: Any) -> Any:
     name = col.name
     with library_lock(kb):
         if _notes_itself(col):      # a worker process cannot drop it
-            delete_passages(kb, col, matching_ids(kb, col, {}))
+            delete_passages(kb, col, lambda: matching_ids(kb, col, {}))
             return col
         ids = set((col.get(include=[]) or {}).get("ids") or [])
         ids.update(surviving_ids(kb, name))

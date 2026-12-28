@@ -102,10 +102,11 @@ class EpistemeStore:
         min_score: float = config.MIN_RELEVANCE_SCORE,
     ) -> list[dict]:
         """Search. Leaves out lessons that are not to be used in an answer."""
-        from app.self_improvement.lessons import free_to_use, without_outdated
+        from app.self_improvement.lessons import best_current, free_to_use
 
-        return without_outdated(self.search_all(
-            query_text, n_results, free_to_use(where_filter), min_score))
+        return best_current(
+            lambda n: self.search_all(query_text, n, free_to_use(where_filter), min_score),
+            n_results)
 
     def search_all(
         self,
@@ -172,8 +173,9 @@ class EpistemeStore:
         """Remove all chunks from a specific source file."""
         from app.memory.library_store import delete_passages, matching_ids
 
-        ids = matching_ids("episteme", self._collection, {"source_file": source_file})
-        removed = delete_passages("episteme", self._collection, ids)
+        removed = delete_passages(
+            "episteme", self._collection,
+            lambda: matching_ids("episteme", self._collection, {"source_file": source_file}))
         logger.info("Removed %d chunks from '%s'", removed, source_file)
         return removed
 

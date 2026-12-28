@@ -120,7 +120,7 @@ async def delete_tension(tension_id: str):
     from app.tensions.vectorstore import get_store
     store = get_store()
     try:
-        await asyncio.to_thread(delete_passages, "tensions", store._collection, [tension_id])
+        await asyncio.to_thread(delete_passages, "tensions", store._collection, lambda: [tension_id])
         _report_async()
         return {"status": "ok", "deleted": tension_id}
     except Exception as e:

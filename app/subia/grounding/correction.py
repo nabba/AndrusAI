@@ -20,10 +20,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter
-from .claims import Figure
+from .claims import Figure, names_someone, plain_words, without_topics
 from .notation import (
     ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
-    equal_amounts, far_apart, same_amount, split_days, whole_amount)
+    equal_amounts, far_apart, same_amount, whole_amount)
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -93,6 +93,9 @@ _SOURCE_URL_MAP = {
 }
 
 
+SOURCE_WORDS = frozenset(word for name in _SOURCE_URL_MAP for word in name.split())
+
+
 def _resolve_source_to_url(name: str) -> Optional[str]:
     norm = re.sub(r"\s+homepage$|\s+website$|\s+page$|\s+site$",
                   "", name.strip().lower())
@@ -124,7 +127,7 @@ def _states_the_value(message: str, match: re.Match, prior_response: str) -> boo
     if (not is_exact_value(message, value) or is_called_wrong(message, value)
             or _gives_another_value(message, value, prior_response)):
         return False
-    between = _plain_words(message[match.start():value[0]])
+    between = plain_words(message[match.start():value[0]])
     known = _LINKING_WORDS | _name_words(prior_response)
     # With a capital it can be a name, but "Actually NOT €0.65" has none.
     return all(
@@ -258,7 +261,7 @@ def _is_understood(text: str, known: frozenset[str], prior_response: str) -> boo
     return all(
         _BESIDE.fullmatch(" ".join(clause.split()))
         or all(word.lower() in known
-               for word in re.findall(r"[^\W_]+|[#%‰]", _without_topics(clause)))
+               for word in re.findall(r"[^\W_]+|[#%‰]", without_topics(clause)))
         for clause in _CLAUSE_END.split(text))
 
 
@@ -297,18 +300,6 @@ def _gives_another_value(
         for other in amounts_in(message))
 
 
-def _plain_words(text: str) -> str:
-    """The text without its days, amounts and topic words."""
-    return _without_topics(split_days(text)[1])
-
-
-def _without_topics(text: str) -> str:
-    from .claims import _TOPIC_HINTS
-    for topic_words, _ in _TOPIC_HINTS:
-        text = topic_words.sub(" ", text)
-    return text
-
-
 def _name_words(text: str) -> set[str]:
     from .claims import subjects_in
     return {word for name in subjects_in(text) for word in name.split("_")}
@@ -319,25 +310,11 @@ def _names_another(message: str, value: re.Match, prior_response: str) -> bool:
     in a place where `subjects_in` does not look: "no, Nordea was €9.10"."""
     from .claims import _COMPANY_WORDS, _NOT_A_NAME
     known = (_LINKING_WORDS | _COMPANY_WORDS | _name_words(message)
-             | _name_words(prior_response)
-             | {word for name in _SOURCE_URL_MAP for word in name.split()})
-
-    def unknown(word: str) -> bool:
-        return not (word.lower() in known or _NOT_A_NAME.fullmatch(word))
-
+             | _name_words(prior_response) | SOURCE_WORDS)
     whose = _WHOSE_VALUE.match(message, whole_amount(message, value.span(1))[1])
-    if whose and unknown(whose[1]):
+    if whose and not (whose[1].lower() in known or _NOT_A_NAME.fullmatch(whose[1])):
         return True
-    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", _plain_words(message)):
-        words = re.findall(r"[^\W\d_][\w&-]*|:", sentence)
-        for place, word in enumerate(words):
-            # Any word may open a sentence with a capital.
-            following = words[place + 1] if place + 1 < len(words) else ""
-            is_name = place > 0 or following in ("is", "was", "had", ":") \
-                or following.lower() in _COMPANY_WORDS
-            if word[0].isupper() and is_name and unknown(word):
-                return True
-    return False
+    return names_someone(message, known)
 
 
 def _figure_corrected(

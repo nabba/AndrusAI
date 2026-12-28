@@ -77,7 +77,7 @@ def remove_book(filename: str) -> int:
 
     filename = _stored_name(filename)
     col = _get_collection()
-    removed = delete_passages("memory", col, passages_of(col, filename))
+    removed = delete_passages("memory", col, lambda: passages_of(col, filename))
     # A file left behind would bring the book back when the folder is read again.
     for file in _book_files(filename):
         file.unlink(missing_ok=True)

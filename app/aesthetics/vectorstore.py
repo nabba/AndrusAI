@@ -79,10 +79,11 @@ class AestheticStore:
         min_score: float = config.MIN_RELEVANCE_SCORE,
     ) -> list[dict]:
         """Search. Leaves out lessons that are not to be used in an answer."""
-        from app.self_improvement.lessons import free_to_use, without_outdated
+        from app.self_improvement.lessons import best_current, free_to_use
 
-        return without_outdated(self.search_all(
-            query_text, n_results, free_to_use(where_filter), min_score))
+        return best_current(
+            lambda n: self.search_all(query_text, n, free_to_use(where_filter), min_score),
+            n_results)
 
     def search_all(
         self,

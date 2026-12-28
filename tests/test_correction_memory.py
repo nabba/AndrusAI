@@ -99,6 +99,59 @@ def test_a_correction_is_not_used_for_another_company_or_day(beliefs, pipeline):
         assert "0.595" not in result.text
 
 
+PRICE_QUESTION = "What was the Tallink share price on April 14, 2022?"
+
+
+@pytest.mark.parametrize("draft", [
+    "Nordea was €9.10 on April 14, 2022.",
+    "Nordea closed at €9.10 on April 14, 2022.",
+    "Nordea on April 14, 2022 closed at €9.10.",
+    "Nordea: €9.10 on April 14, 2022.",
+    "Nordea at €9.10 on April 14, 2022.",
+    "Nordea's shares closed at €9.10 on April 14, 2022.",
+    "Hello! Nordea Bank was €9.10 on April 14, 2022.",
+    "Nordea is a bank. It was €9.10 on April 14, 2022.",
+    "It was €9.10 for Nordea on April 14, 2022.",
+    "Unlike the Tallink share price, Nordea was €9.10 on April 14, 2022.",
+    "I don't have the Tallink share price. Nordea closed at €9.10 on April 14, 2022.",
+    "Tallink's share price is not known. Nordea has one. It was €9.10 on April 14, 2022.",
+])
+def test_another_company_in_the_answer_is_not_the_one_in_the_question(
+        beliefs, pipeline, draft):
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+
+    result = pipeline().check_egress(draft, user_message=PRICE_QUESTION)
+
+    assert result.decision == GroundingDecision.ESCALATE
+    assert "0.595" not in result.text
+
+
+@pytest.mark.parametrize("draft", [
+    "It was {} on April 14, 2022.",
+    "Tallink was {} on April 14, 2022.",
+    "Tallink Grupp closed at {} on April 14, 2022.",
+    "On April 14, 2022, it was {}.",
+    "Since April 14, 2022 it has been {}.",
+    "Shares closed at {} on April 14, 2022.",
+    "Here's the price: {} on April 14, 2022.",
+    "Hi Mari, it was {} on April 14, 2022.",
+    "It was {} on April 14, 2022 (Source: Morningstar).",
+    "According to Nasdaq Baltic, it was {} on April 14, 2022.",
+    "The price on the Tallinn Stock Exchange was {} on April 14, 2022.",
+    "The Tallink share price in Helsinki was {} on April 14, 2022.",
+    "The Tallink share price on Thursday, April 14, 2022 was {}.",
+])
+def test_an_answer_need_not_repeat_the_company_of_the_question(beliefs, pipeline, draft):
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+
+    def decision(value: str) -> GroundingDecision:
+        return pipeline().check_egress(
+            draft.format(value), user_message=PRICE_QUESTION).decision
+
+    assert decision("€0.595") == GroundingDecision.ALLOW
+    assert decision("€0.65") == GroundingDecision.BLOCK
+
+
 def test_a_newer_correction_replaces_the_older_one(beliefs, pipeline):
     pipeline().observe_user_message("actually it's €0.61", prior_response=SAID)
     pipeline().observe_user_message(CORRECTION, prior_response=SAID)
@@ -692,6 +745,7 @@ def test_another_kind_of_figure_does_not_replace_this_one(beliefs, pipeline, mes
     "Actually it was €0.595. You were wrong. Can you redo the total?",
     "Actually it was €0.595. €0.65 is wrong. Please update the report.",
     "Actually it was €0.595. Source: Nasdaq Baltic.",
+    "Why €0.65? The correct price is €0.595.",
     "Actually it was €0.595. It was not €0.65.",
     "Actually it was €0.595. That was on April 14, 2022. Thanks for your help.",
     "Good work. You looked at the wrong day. Actually it was €0.595.",

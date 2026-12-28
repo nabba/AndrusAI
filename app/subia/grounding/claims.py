@@ -8,7 +8,7 @@ chitchat and paraphrase aren't downgraded to ESCALATE.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Optional
@@ -217,6 +217,80 @@ def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str
         word.lower() for word in name if word.lower() not in _COMPANY_WORDS)
 
 
+def plain_words(text: str) -> str:
+    """The text without its days, amounts and topic words."""
+    return without_topics(split_days(text)[1])
+
+
+def without_topics(text: str) -> str:
+    for topic_words, _ in _TOPIC_HINTS:
+        text = topic_words.sub(" ", text)
+    return text
+
+
+# With a capital at the start of a sentence, or in a day or a currency, and they
+# still name nobody.
+_NAMES_NOBODY = frozenset(
+    "here there let who where answer answers result results note data shares stocks"
+    " price prices value figure amount trading market markets session quote exchange"
+    " why maybe perhaps probably apparently did does do has have will would can could"
+    " should once while exactly only just since until till from after before during"
+    " with monday tuesday wednesday thursday friday saturday sunday".split()
+) | set(CODES.lower().split("|"))
+# What follows the name of whom a sentence is about: "Nordea was", "Nordea: ~",
+# "Nordea on ~ closed at". "~" is a day or an amount.
+_SAYS_OF_IT = re.compile(r"""
+    (?:\ (?:on|in|for|as\ of|by)\ ~)?,?
+    (?:\ ?[:(]|\ (?:(?:at|[-–—])\ )?~
+      |(?:\ (?:also|then|last|first|\w+ly))?\ (?:is|was|were|has|had|closed?s?|opened|ended
+        |finished|traded|trades|stood|stands|costs?|sold|fell|rose|reached|hit|made|earned
+        |posted|reported|recorded|announced|paid)\b)
+    """, re.VERBOSE | re.IGNORECASE)
+_WHERE = re.compile(r"\b(?:in|on|at|from|by|to|via|per)\ (?:the\ )?(?:[A-Z][\w&-]*\ ){0,4}$")
+_SOURCE_IN_BRACKETS = re.compile(r"\((?:source|via|per)\b[^()]*\)", re.IGNORECASE)
+_GREETING = re.compile(
+    r"\A\s*(?:hi|hello|hey|dear|good\s(?:morning|afternoon|evening))"
+    r"[\s,]{1,3}[A-Z][\w-]*(?=\s?[,.!])", re.IGNORECASE)
+
+
+def names_someone(text: str, known: Collection[str], *, as_subject: bool = False) -> bool:
+    """Whether a text has a name that is not one of ``known``.
+
+    Any word can open a sentence with a capital. There it only counts if the
+    sentence is about it: "Nordea was". With ``as_subject`` that is so for every
+    name, and one after "in" or "on" does not count.
+    """
+    known = {*known, *_NAMES_NOBODY, *_COMPANY_WORDS}
+    text = _GREETING.sub(" ", _SOURCE_IN_BRACKETS.sub(" ", text), count=1)
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", plain_words(text)):
+        said = " ".join(re.sub(r"\s{4,}", " ~ ", sentence).split())
+        for word in re.finditer(r"[^\W\d_][\w&-]*", said):
+            if (not word[0][0].isupper() or word[0].lower() in known
+                    or _NOT_A_NAME.fullmatch(word[0])):
+                continue
+            rest = said[word.end():word.end() + 80]
+            following = _WORD.match(rest.strip())
+            is_about = bool(_SAYS_OF_IT.match(rest) or (
+                following and following[0].lower() in _COMPANY_WORDS))
+            if as_subject:
+                if is_about and not _WHERE.search(said[max(0, word.start() - 80):word.start()]):
+                    return True
+            elif is_about or word.start() > 0 or re.match(r"['’]s\b", rest):
+                return True
+    return False
+
+
+def _is_of_another(subject: str, sentence: str, text: str) -> bool:
+    """Whether the amount in a sentence can be of another than ``subject``:
+    "Nordea was €9.10", when only the question speaks of Tallink's price."""
+    from .correction import SOURCE_WORDS
+    known = {*subject.split("_"), *SOURCE_WORDS}
+    if subjects_in(sentence):
+        return names_someone(sentence, known, as_subject=True)
+    # "It was €9.10" can be about anyone named before.
+    return names_someone(text, known, as_subject=bool(subjects_in(text)))
+
+
 def _first_said(found: Iterable[set]) -> Any:
     """What the first text that says something says. "" when none does, None
     when that text says several things."""
@@ -423,6 +497,8 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
                      and topics_in(sentence) and subjects_in(sentence)
                      and (days_in(sentence) or not days_in(text)))))
         figure = figure_meant([sentence, text], question) if clear else None
+        if figure and _is_of_another(figure.subject, sentence, text):
+            figure = None
         if figure and is_per_share(text, amount.span()):
             figure = for_one_share(figure)
         if figure and may_be_a_loss(figure, amount[0], [sentence]):

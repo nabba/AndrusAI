@@ -161,7 +161,7 @@ def test_new_text_is_stored_after_a_deletion(workspace, library, add):
     for text in ("one", "two", "three"):
         assert add(store, text)
     first = store._collection.get(where_document={"$contains": "one"})["ids"]
-    delete_passages(library, store._collection, first)
+    delete_passages(library, store._collection, lambda: first)
 
     assert add(store, "four")
 
@@ -356,7 +356,7 @@ def test_deletions_do_not_look_like_lost_data(workspace):
     store = _open("episteme", workspace.root)
     ids = [f"p{n}" for n in range(10)]
     write_passages("episteme", store._collection, ids, ids, [{"k": "v"}] * 10)
-    delete_passages("episteme", store._collection, ids[:5])
+    delete_passages("episteme", store._collection, lambda: ids[:5])
 
     drift = check_drift("episteme")
 
@@ -2261,7 +2261,7 @@ def test_without_the_lock_for_other_processes_no_library_is_changed(workspace, m
         with pytest.raises(OSError):
             write_passages("philosophy", col, ["p2"], ["two"], [{"n": 2}])
         with pytest.raises(OSError):
-            delete_passages("philosophy", col, ["p1"])
+            delete_passages("philosophy", col, lambda: ["p1"])
     assert col.get()["documents"] == ["one"]
     assert bootstrap_kb("philosophy")["error"]
     lock.rmdir()
@@ -2354,7 +2354,7 @@ def test_an_entry_deleted_before_it_is_noted_stays_deleted(
     store = _open(library, workspace.root)
     note = source_ledger.hook_collection_add
     deletion = threading.Thread(
-        target=delete_passages, args=(library, store._collection, ["one"]))
+        target=delete_passages, args=(library, store._collection, lambda: ["one"]))
 
     def delete_first(*row: Any) -> int:
         deletion.start()
@@ -2383,7 +2383,7 @@ def test_an_entry_added_again_after_a_deletion_that_failed_is_noted(
     with monkeypatch.context() as broken:
         broken.setattr(store._collection, "delete", fail, raising=False)
         with pytest.raises(OSError):
-            delete_passages(library, store._collection, ["one"])
+            delete_passages(library, store._collection, lambda: ["one"])
     assert _texts(store) == {"kept"} and _replayed(library, store._collection.name) == set()
 
     assert add(store)
@@ -2869,7 +2869,7 @@ def test_all_a_worker_notes_of_a_text_is_marked_as_waiting(worker, monkeypatch):
     monkeypatch.setattr(source_ledger, "_safe_append", lambda *args, **kwargs: (
         marks.append(len(source_ledger.waiting_writes("philosophy"))), append(*args, **kwargs))[1])
 
-    delete_passages("philosophy", worker.collection, ["p1"])
+    delete_passages("philosophy", worker.collection, lambda: ["p1"])
     update_labels("philosophy", worker.collection, ["p2"], {"n": 3})
     write_passages("philosophy", worker.collection, ["p3"], ["three"], [{"n": 4}])
 
@@ -3339,3 +3339,78 @@ def test_two_backups_of_one_second_do_not_write_into_one_file(tmp_path):
 
     assert one != other
     assert one.parent == target.parent and {one.suffix, other.suffix} == {_PART}
+
+
+@pytest.mark.parametrize("library", ["knowledge", "episteme", "philosophy"])
+def test_a_deletion_that_waited_for_a_new_version_deletes_that_one(workspace, library):
+    """Both versions share a passage. With the ids of the old one, the rest of
+    the new one would stay, without it."""
+    from app.memory.library_store import library_lock, passage_ids, replace_passages
+
+    store = _open(library, workspace.root)
+    key = "source_path" if library == "knowledge" else "source_file"
+
+    def save(*texts: str) -> None:
+        ids = passage_ids("p", "a.md", list(texts))
+        replace_passages(library, store._collection, lambda: [
+            name for name in store._collection.get()["ids"] if name not in ids],
+            ids, list(texts), [{key: "a.md", "source": "a.md"}] * len(texts))
+
+    save("shared", "old")
+    remove = store.remove_document if library == "knowledge" else store.remove_by_source
+    deletion = threading.Thread(target=remove, args=("a.md",))
+    with library_lock(library):
+        deletion.start()
+        deletion.join(timeout=0.3)
+        save("shared", "new")
+    deletion.join(timeout=10)
+
+    assert _texts(store) == set()
+    assert _replayed(library, store._collection.name) == set()
+
+
+@pytest.mark.parametrize("library", ["episteme", "experiential", "aesthetics", "tensions"])
+def test_replaced_lessons_take_no_places_in_a_search(workspace, library, monkeypatch):
+    from app.memory import library_store
+    from app.retrieval.orchestrator import RetrievalOrchestrator
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillRecord
+
+    texts = [f"refunds v{n}" for n in range(7)] + ["how refunds are paid back"]
+    store = _open(library, workspace.root)
+    library_store.write_passages(library, store._collection, [f"p{n}" for n in range(8)], texts, [
+        *({"status": "active", "skill_record_id": f"r{n}"} for n in range(7)), {"title": "x"}])
+    for n in range(7):
+        assert integrator.update_record(SkillRecord(
+            id=f"r{n}", topic="refunds", content_markdown="", kb=library, status="superseded"))
+
+    assert [hit["text"] for hit in store.search_all("refunds", 1)] != texts[-1:]
+    assert [hit["text"] for hit in store.query("refunds", 1)] == texts[-1:]
+    monkeypatch.setattr(library_store, "store_for_collection", lambda _name: store)
+    hits = RetrievalOrchestrator._retrieve_one(
+        "refunds", store._collection.name, 1, None, 0.1, current_lessons_only=True)
+    assert [hit["text"] for hit in hits] == texts[-1:]
+
+
+@pytest.mark.parametrize("broken", ["embed", "lesson_statuses"])
+def test_a_withdrawn_lesson_stays_away_when_the_search_fails(workspace, monkeypatch, broken):
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillRecord
+
+    for name in ("r1", "r2"):
+        assert integrator.update_record(SkillRecord(
+            id=name, topic="refunds", content_markdown="", kb="episteme", status="active"))
+    # A worker process withdrew one. The index does not have it yet.
+    real = integrator.lesson_statuses
+    monkeypatch.setattr(integrator, "lesson_statuses", lambda ids: {
+        name: "archived" if name == "r1" else status for name, status in real(ids).items()})
+
+    def fail(*_args: Any) -> None:
+        raise RuntimeError("does not answer")
+
+    monkeypatch.setattr(*(
+        (workspace.manager, "embed", fail) if broken == "embed"
+        else (integrator, "lesson_statuses", fail)))
+
+    found = [lesson.id for lesson, _ in integrator.search_skills_scored("refunds")]
+    assert found == (["r2"] if broken == "embed" else [])

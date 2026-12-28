@@ -617,7 +617,7 @@ def _process_experiential(action: str, data: dict) -> dict:
             raise ValueError("No entry_id")
         from app.experiential.vectorstore import get_store
         from app.memory.library_store import delete_passages
-        delete_passages("experiential", get_store()._collection, [entry_id])
+        delete_passages("experiential", get_store()._collection, lambda: [entry_id])
         return {"deleted": entry_id}
     else:
         text = data.get("content", data.get("text", ""))
@@ -643,7 +643,7 @@ def _process_aesthetics(action: str, data: dict) -> dict:
             raise ValueError("No pattern_id")
         from app.aesthetics.vectorstore import get_store
         from app.memory.library_store import delete_passages
-        delete_passages("aesthetics", get_store()._collection, [pattern_id])
+        delete_passages("aesthetics", get_store()._collection, lambda: [pattern_id])
         return {"deleted": pattern_id}
     else:
         text = data.get("content", data.get("text", ""))
@@ -674,7 +674,7 @@ def _process_tensions(action: str, data: dict) -> dict:
             raise ValueError("No tension_id")
         from app.tensions.vectorstore import get_store
         from app.memory.library_store import delete_passages
-        delete_passages("tensions", get_store()._collection, [tension_id])
+        delete_passages("tensions", get_store()._collection, lambda: [tension_id])
         return {"deleted": tension_id}
     else:
         pole_a = data.get("pole_a", "")
