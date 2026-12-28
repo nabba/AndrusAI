@@ -148,6 +148,45 @@ _COMPANY_WORDS = frozenset(
 )
 
 
+# "Apple Inc.", "Enel S.p.A.", "J.P. Morgan", "E.ON", "Novo Nordisk A/S", "Booking.com".
+_DOTTED_NAME = re.compile(r"""\b(?:
+      (?i:inc|corp|ltd|co|bros|intl|plc|llc)\.
+    | (?:[A-Z](?:\.[A-Z]+)+(?![a-z])|S\.p\.A|p\.l\.c)\.?
+    | A/S\b
+    | [A-Z][\w-]*\.(?:com|net|org|io|ai)\b
+    )(?P<whose>['’]s\b)?""", re.VERBOSE)
+_COMMA_BEFORE_SUFFIX = re.compile(r",(?=\s(?:Inc|Corp|Ltd|Co|LLC|PLC)\b)")
+
+
+def without_dots_in_names(text: str) -> str:
+    """The text with "Apple Inc." as "Apple Inc", so that such a dot does not
+    end a sentence. Every other letter stays where it is."""
+    def plain(match: re.Match) -> str:
+        whose = match["whose"] or ""
+        name = re.sub(r"[./]", "", match[0].removesuffix(whose))
+        if match[0].endswith(".") and _starts_a_sentence(text[match.end():], name):
+            name += "."
+        # Not four spaces in a row: they are what is left of a day.
+        gap = len(match[0]) - len(name + whose)
+        return " " * (gap > 2) + name + whose + " " * (gap - (gap > 2))
+
+    return _DOTTED_NAME.sub(plain, _COMMA_BEFORE_SUFFIX.sub(" ", text))
+
+
+def _starts_a_sentence(text: str, name_before: str) -> bool:
+    following = re.match(r"\s+([A-Z][\w-]*)", text)
+    if not following:
+        return False
+    text = text.strip()
+    if (re.match(r"[QH][1-4]\b", text) or _IS_QUALIFIER.match(text)
+            or following[1].lower() in _COMPANY_WORDS
+            or any(pattern.match(text) for pattern, _ in _TOPIC_HINTS)):
+        return False        # "Apple Inc. Share Price", "Co. Ltd."
+    return (name_before.lower() in _COMPANY_WORDS
+            or following[1].lower() in _NAMES_NOBODY
+            or bool(_NOT_A_NAME.fullmatch(following[1])))     # not "J.P. Morgan"
+
+
 def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
     """Topic and measure of every topic word, and the text around it."""
     text = re.sub(r"\([^()]*\)", " ", text or "")
@@ -224,14 +263,17 @@ def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str
         if name and word in _JOINS_NAMES:
             joining.append(word)
             continue
+        if not name and word.lower() in _COMPANY_WORDS:
+            continue        # "Tesco plc"
         if not word[0].isupper() or _NOT_A_NAME.fullmatch(word):
             break
         if joining == ["the"] or (joining and word.lower() in _COMPANY_WORDS):
             break
         name += [*joining, word]
         joining = []
-    if not name and loose and words and not _NOT_A_NAME.fullmatch(words[0]):
-        name = words[:1]
+    if not name and loose:
+        typed = [word for word in words if word.lower() not in _COMPANY_WORDS][:1]
+        name = [word for word in typed if not _NOT_A_NAME.fullmatch(word)]
     if backwards:
         name.reverse()
     return "_".join(
@@ -550,7 +592,8 @@ def extract_claims(draft: str, question: str = "") -> list:
     days = days_written(draft)
 
     # Currency / numeric matches anchor the claim
-    for m, figure in figures_of(draft, question):
+    for m, figure in figures_of(
+            without_dots_in_names(draft), without_dots_in_names(question or "")):
         window = _nearby_window(draft, m.span(), radius=120)
         src_match = _SOURCE_PHRASE.search(window)
         attributed_source = ""

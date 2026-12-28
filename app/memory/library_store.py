@@ -260,6 +260,8 @@ def saved_file(file: Path, text: str) -> Iterator[None]:
         if replaces:
             shutil.copy2(file, earlier, follow_symlinks=False)
         draft.write_text(text, encoding="utf-8")
+        if file.exists():
+            shutil.copymode(file, draft)       # a private text stays private
         draft.replace(file)
         try:
             yield

@@ -126,6 +126,36 @@ def test_another_company_in_the_answer_is_not_the_one_in_the_question(
     assert "0.595" not in result.text
 
 
+@pytest.mark.parametrize("company", [
+    "Apple Inc.", "Apple, Inc.", "Tallink Grupp A.S.", "Enel S.p.A.", "J.P. Morgan",
+    "E.ON", "Booking.com", "Warner Bros.", "Tesco p.l.c.", "Tallink Co. Ltd.",
+    "U.S. Steel Corp.", "Novo Nordisk A/S",
+])
+def test_a_dot_in_a_company_name_does_not_end_the_sentence(beliefs, pipeline, company):
+    said = f"The {company} share price was €150 on April 14, 2022."
+
+    report = pipeline().observe_user_message("actually it was €145", prior_response=said)
+
+    assert "NOT SAVED" not in str(report)
+    for draft in (said, f"{company}'s share price was €150 on April 14, 2022.",
+                  f"On April 14, 2022 the share price of {company} was €150."):
+        assert pipeline().check_egress(draft).decision == GroundingDecision.BLOCK, draft
+        right = draft.replace("€150", "€145")
+        assert pipeline().check_egress(right).decision == GroundingDecision.ALLOW, right
+    other = "The Nordea share price was €150 on April 14, 2022."
+    assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE
+
+
+def test_a_company_name_can_still_end_a_sentence():
+    from app.subia.grounding.claims import subjects_in, without_dots_in_names
+
+    for name in ("Apple Inc.", "Tallink Grupp A.S.", "the U.S."):
+        text = f"I looked at {name} The Nordea share price was €9.10."
+        plain = without_dots_in_names(text)
+        assert len(plain) == len(text) and ". " in plain[:-1]
+        assert subjects_in(plain) == {"nordea"}
+
+
 @pytest.mark.parametrize("figure", [
     "Tallink adjusted closing share price", "adjusted Tallink closing share price",
     "Tallink Grupp's average closing share price", "highest Tallink share price",

@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter
-from .claims import Figure, names_someone, plain_words, without_topics
+from .claims import (
+    Figure, names_someone, plain_words, without_dots_in_names, without_topics)
 from .notation import (
     ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
     equal_amounts, far_apart, same_amount, whole_amount)
@@ -430,6 +431,8 @@ class CorrectionCapture:
         source, url = self._extract_source_hint(user_message)
         topic = self._infer_topic(user_message, prior_response)
         date = self._infer_date(user_message) or self._infer_date(prior_response)
+        user_message = without_dots_in_names(user_message)
+        prior_response = without_dots_in_names(prior_response or "")
         for pattern in _CORRECTION_PATTERNS:
             match = pattern.search(user_message)
             if match and _states_the_value(user_message, match, prior_response):

@@ -3560,3 +3560,19 @@ def test_a_withdrawn_lesson_is_not_current_when_its_passage_says_so_too(workspac
             for name, said in (("r1", status), ("r2", "active"))]
 
     assert [hit["text"] for hit in best_current(lambda n: hits[:n], 5)] == ["r2"]
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640])
+def test_a_text_that_only_its_owner_can_read_stays_that(tmp_path, mode):
+    from app.memory.library_store import saved_file
+
+    file = tmp_path / "guide.md"
+    file.write_text("before")
+    file.chmod(mode)
+
+    with saved_file(file, "after"):
+        assert (file.read_text(), file.stat().st_mode & 0o777) == ("after", mode)
+    with pytest.raises(RuntimeError), saved_file(file, "later"):
+        raise RuntimeError("the library is down")
+
+    assert (file.read_text(), file.stat().st_mode & 0o777) == ("after", mode)
