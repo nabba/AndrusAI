@@ -40,11 +40,15 @@ logger = logging.getLogger("docker_broker")
 
 # "wait" answers only when the container ends. The gateway's own time limit is
 # the one that matters.
-_UPSTREAM_TIMEOUT = float(os.environ.get("DOCKER_BROKER_UPSTREAM_TIMEOUT", "1800"))
+_WAIT_TIMEOUT = float(os.environ.get("DOCKER_BROKER_UPSTREAM_TIMEOUT", "1800"))
+_QUICK_TIMEOUT = 60.0  # for every other call
 _MAX_BODY_BYTES = 8 * 1024 * 1024
 _RETRY_SECONDS = 2.0
-# Every running job holds one connection, for its "wait".
-_MAX_CONNECTIONS = 64
+# Every running job holds one connection, for its "wait". The others stay free,
+# so that a job that hangs can always be stopped.
+_MAX_CONNECTIONS = 128
+_MAX_WAITS = 64
+_free_waits = threading.BoundedSemaphore(_MAX_WAITS)
 
 _VERSIONED = re.compile(r"(/v[0-9]{1,2}\.[0-9]{1,3})?(/.*)")
 _IMAGE = re.compile(r"/images/([^%?#]+)/json")
@@ -96,8 +100,9 @@ def _upstream() -> tuple[str, int]:
     return address.hostname or "docker-proxy", address.port or 2375
 
 
-def _ask_docker(method: str, target: str, body: bytes | None = None) -> tuple[int, str, bytes]:
-    connection = HTTPConnection(*_upstream(), timeout=_UPSTREAM_TIMEOUT)
+def _ask_docker(method: str, target: str, body: bytes | None = None,
+                timeout: float | None = None) -> tuple[int, str, bytes]:
+    connection = HTTPConnection(*_upstream(), timeout=timeout or _QUICK_TIMEOUT)
     try:
         headers = {"Content-Type": "application/json"} if body is not None else {}
         connection.request(method, target, body=body, headers=headers)
@@ -106,6 +111,15 @@ def _ask_docker(method: str, target: str, body: bytes | None = None) -> tuple[in
                 response.getheader("Content-Type") or "application/json", response.read())
     finally:
         connection.close()
+
+
+def _wait_for_container(target: str) -> tuple[int, str, bytes]:
+    if not _free_waits.acquire(blocking=False):
+        raise Refused("too many jobs are running")
+    try:
+        return _ask_docker("POST", target, timeout=_WAIT_TIMEOUT)
+    finally:
+        _free_waits.release()
 
 
 def _find_leftovers() -> list[str]:
@@ -199,7 +213,12 @@ class _Handler(BaseHTTPRequestHandler):
             allowed = _OWN_CONTAINER_CALLS.get((self.command, container[2]))
             if allowed is None:
                 raise Refused("this container call is not allowed")
-            answer = _ask_docker(self.command, version + route + _clean_query(query, allowed))
+            target = version + route + _clean_query(query, allowed)
+            if container[2] == "/wait":
+                return _wait_for_container(target)
+            if dict(parse_qsl(query)).get("follow", "0") != "0":
+                raise Refused("a log can be read, not followed")
+            answer = _ask_docker(self.command, target)
             if self.command == "DELETE" and answer[0] in (204, 404):
                 _own_containers.discard(container[1])
             return answer

@@ -139,7 +139,7 @@ class _FakeDocker(BaseHTTPRequestHandler):
     seen: list[tuple[str, str, bytes, dict[str, str]]] = []
     labels: dict[str, dict[str, str]] = {}  # of the containers created here
     refused_removals = 0
-    job_seconds = 0.0
+    slow_seconds = 0.0
 
     def log_message(self, *args: object) -> None:
         pass
@@ -148,8 +148,8 @@ class _FakeDocker(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         _FakeDocker.seen.append((self.command, self.path, body, dict(self.headers)))
         path = self.path.split("?")[0]
-        if path.endswith("/wait"):
-            time.sleep(_FakeDocker.job_seconds)
+        if path.endswith(("/wait", "/version")):
+            time.sleep(_FakeDocker.slow_seconds)
         status, answer = 200, {"StatusCode": 0, "MemTotal": 1, "Name": "the-mac"}
         if path.endswith("/containers/create"):
             _FakeDocker.labels[CREATED] = json.loads(body).get("Labels") or {}
@@ -305,8 +305,38 @@ def test_a_silent_caller_is_cut_off(broker, monkeypatch, sent):
 def test_a_job_may_run_longer_than_a_caller_may_be_silent(broker, monkeypatch):
     _ask(broker, "POST", "/containers/create", _evolver_body())
     monkeypatch.setattr(broker_server._Handler, "timeout", 0.05)
-    monkeypatch.setattr(_FakeDocker, "job_seconds", 0.3)
+    monkeypatch.setattr(broker_server, "_QUICK_TIMEOUT", 0.05)
+    monkeypatch.setattr(_FakeDocker, "slow_seconds", 0.3)
     assert _ask(broker, "POST", f"/containers/{CREATED}/wait")[0] == 200
+    assert _ask(broker, "GET", "/version")[0] == 502, "other calls do not wait for a stuck Docker"
+
+
+def test_waiting_jobs_always_leave_room_to_stop_one(broker, monkeypatch):
+    assert broker_server._MAX_WAITS <= broker_server._MAX_CONNECTIONS / 2
+    waits = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(broker_server, "_free_waits", waits)
+    monkeypatch.setattr(_FakeDocker, "slow_seconds", 0.5)
+    _ask(broker, "POST", "/containers/create", _evolver_body())
+    own, first = f"/containers/{CREATED}", []
+    job = threading.Thread(target=lambda: first.append(_ask(broker, "POST", f"{own}/wait")[0]))
+    job.start()
+    deadline = time.monotonic() + 5
+    while waits._value and time.monotonic() < deadline:
+        time.sleep(0.01)
+    status, answer = _ask(broker, "POST", f"{own}/wait")
+    assert status == 403 and b"too many jobs" in answer
+    assert _ask(broker, "POST", f"{own}/kill")[0] == 200 and first == []
+    job.join(5)
+    assert first == [200] and _ask(broker, "POST", f"{own}/wait")[0] == 200
+
+
+def test_a_log_is_read_but_not_followed(broker):
+    """Following holds a connection until the job ends, like a wait."""
+    _ask(broker, "POST", "/containers/create", _evolver_body())
+    logs = f"/containers/{CREATED}/logs?stdout=1&stderr=1&timestamps=0&tail=all&follow="
+    assert _ask(broker, "GET", logs + "0")[0] == 200  # as the Docker library asks
+    for value in ("1", "true", "00", ""):
+        assert _ask(broker, "GET", logs + value)[0] == (403 if value else 200), value
 
 
 def test_callers_beyond_the_limit_are_turned_away_until_others_leave(monkeypatch):
