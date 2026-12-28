@@ -1128,6 +1128,7 @@ def test_a_half_stored_book_does_not_cost_what_was_stored_before(
         workspace, fiction_folder, monkeypatch):
     import app.fiction_inspiration as fiction
     from app.api.fiction import save_book
+    from app.memory import library_store
 
     col, passage = _namesakes(fiction_folder)
     upsert, calls = type(col).upsert, []
@@ -1138,8 +1139,9 @@ def test_a_half_stored_book_does_not_cost_what_was_stored_before(
             _disk_full()
         upsert(self, **rows)
 
-    with monkeypatch.context() as broken:
+    with monkeypatch.context() as broken:      # as if the process had ended there
         broken.setattr(type(col), "upsert", fail_the_second_time)
+        broken.setattr(library_store, "_take_back", lambda *_: None)
         fiction.ingest_library(fiction_folder)
     parts = len(fiction._chunk_fiction((fiction_folder / "a" / "book.md").read_text()))
     assert 0 < len(col.get(where={"source_file": "a/book.md"})["ids"]) < parts
@@ -3460,3 +3462,101 @@ def test_a_filter_that_is_not_known_deletes_nothing(worker):
         worker.collection.delete(where={"part": {"$like": "1"}})
 
     assert _replayed("philosophy", worker.store._collection.name) == {"p1"}
+
+
+@pytest.mark.parametrize("fails", ["the second batch", "removing the old ones"])
+@pytest.mark.parametrize("as_worker", [False, True])
+@pytest.mark.parametrize("earlier", [{}, {"x1": "one", "x2": "two", "x9": "nine"}])
+def test_a_text_that_was_stored_in_part_is_taken_back(
+        workspace, monkeypatch, worker, fails, as_worker, earlier):
+    from app.memory import library_store
+    from app.memory.library_store import replace_passages, write_passages
+
+    store = worker.store
+    if earlier:
+        write_passages("philosophy", store._collection, list(earlier),
+                       list(earlier.values()), [{"part": name} for name in earlier])
+    collection = worker.collection if as_worker else store._collection
+    noted = _noted("philosophy", store._collection.name)
+    monkeypatch.setattr(library_store, "_BATCH", 1)
+    method = "upsert" if fails == "the second batch" else "delete"
+    real, calls = getattr(type(collection), method), []
+
+    def fail_once(self: Any, **rows: Any) -> None:
+        calls.append(rows)
+        if len(calls) == (2 if method == "upsert" else 1):
+            _disk_full()
+        real(self, **rows)
+
+    monkeypatch.setattr(type(collection), method, fail_once)
+    with pytest.raises(OSError):
+        replace_passages(
+            "philosophy", collection, lambda: ["x9", "x9"], ["x1", "x2", "x3"],
+            ["new one", "new two", "new three"], [{"part": "new"}] * 3)
+    worker.settle()
+
+    now = store._collection.get(include=["documents", "metadatas"])
+    assert dict(zip(now["ids"], now["documents"])) == earlier
+    assert [labels["part"] for labels in now["metadatas"]] == now["ids"]
+    assert _noted("philosophy", store._collection.name) == noted
+
+
+def _noted(library: str, collection: str) -> dict[str, tuple[str, dict]]:
+    """What a rebuild from the source ledger would bring back."""
+    from app.memory.source_ledger import noted_rows
+
+    return {name: row for name, row in noted_rows(library, collection).items() if row}
+
+
+def _save_lesson(name: str, status: str) -> None:
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillRecord
+
+    assert integrator.update_record(SkillRecord(
+        id=name, topic="refunds", content_markdown="", kb="episteme", status=status))
+
+
+def test_counting_the_uses_of_a_lesson_does_not_bring_it_back(workspace, monkeypatch):
+    """A worker process replaced it. The index still says that it is active."""
+    from app.memory import kb_proxy
+    from app.self_improvement import evaluator, integrator
+    from app.transfer_memory import promotion
+
+    for name, status in (("r1", "active"), ("r2", "active"), ("r3", "shadow")):
+        _save_lesson(name, status)
+    looked_at = integrator.load_record("r3")
+    with monkeypatch.context() as worker:
+        def no_answer(*_a: Any, **_k: Any) -> dict:
+            raise OSError("no answer")
+
+        worker.setattr(kb_proxy, "_internal_post", no_answer)
+        worker.setattr(workspace.manager, "get_client",
+                       lambda: kb_proxy._ProxyClient("memory"))
+        _save_lesson("r1", "superseded")
+        _save_lesson("r3", "archived")
+        for thread in threading.enumerate():
+            if thread.name.startswith("kb-replay-"):
+                thread.join(timeout=10)
+
+    assert [lesson.id for lesson in integrator.list_records()] == ["r2"]
+    monkeypatch.setattr(evaluator, "_pending_hits", {"r1": 2, "r2": 3, "gone": 1})
+    assert evaluator.flush_hits() == 2
+    assert not promotion._promote(looked_at)
+
+    for name, status, uses in (("r1", "superseded", 2), ("r2", "active", 3), ("r3", "archived", 0)):
+        lesson = integrator.load_record(name)
+        assert (lesson.status, lesson.usage_count) == (status, uses)
+    assert integrator.lesson_statuses(["r1", "r2", "r3"]) == {
+        "r1": "superseded", "r2": "active", "r3": "archived"}
+
+
+@pytest.mark.parametrize("status", ["superseded", "archived"])
+def test_a_withdrawn_lesson_is_not_current_when_its_passage_says_so_too(workspace, status):
+    from app.self_improvement.lessons import best_current
+
+    _save_lesson("r1", status)
+    _save_lesson("r2", "active")
+    hits = [{"text": name, "metadata": {"status": said, "skill_record_id": name}}
+            for name, said in (("r1", status), ("r2", "active"))]
+
+    assert [hit["text"] for hit in best_current(lambda n: hits[:n], 5)] == ["r2"]

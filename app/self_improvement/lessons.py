@@ -38,8 +38,12 @@ def best_current(search: Callable[[int], list[dict]], n: int) -> list[dict]:
 
 
 def without_outdated(hits: list[dict]) -> list[dict]:
-    """Leave out lessons whose status in the index is not the one on their
-    passage, and those that the index does not have."""
+    """Leave out lessons that were replaced or withdrawn. Of that the passage of
+    a lesson often knows nothing: the status in the index has to be the same.
+    Those that the index does not have are left out too."""
+    hits = [hit for hit in hits
+            if (hit.get("metadata") or {}).get("status") not in ("superseded", "archived")]
+
     def lesson(hit: dict) -> str:
         return (hit.get("metadata") or {}).get("skill_record_id") or ""
 

@@ -37,7 +37,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from app.self_improvement.types import (
     SkillDraft, SkillRecord, NoveltyDecision,
@@ -270,25 +270,34 @@ def _persist_record(record: SkillRecord) -> bool:
 
 
 def load_record(record_id: str) -> Optional[SkillRecord]:
+    """The lesson as it is now, also if the last change to it is the work of a
+    worker process and still on the way to the index."""
+    from app.memory.library_store import rows_now
+
     col = _get_records_collection()
     if col is None:
         return None
     try:
-        r = col.get(ids=[record_id])
-        if not r.get("ids"):
-            return None
-        d = json.loads(r["documents"][0])
-        return SkillRecord(
-            id=d["id"], topic=d["topic"], content_markdown="",
-            kb=d["kb"], status=d["status"],
-            superseded_by=d.get("superseded_by", ""),
-            usage_count=int(d.get("usage_count", 0)),
-            last_used_at=d.get("last_used_at", ""),
-            provenance=d.get("provenance", {}),
-            created_at=d.get("created_at", ""),
-        )
+        rows = rows_now("memory", col, [record_id])
     except Exception:
+        logger.debug("load_record failed", exc_info=True)
         return None
+    return _record_from_doc(rows[record_id][0]) if record_id in rows else None
+
+
+def change_record(record_id: str, change: Callable[[SkillRecord], Optional[bool]]) -> bool:
+    """Load a lesson, change it and save it, with no other change in between.
+
+    That would be lost: a count of its uses must not make a lesson active again
+    that was withdrawn meanwhile. ``change`` can return False to leave it.
+    """
+    from app.memory.library_store import library_lock
+
+    with library_lock("memory"):
+        record = load_record(record_id)
+        if record is None or change(record) is False:
+            return False
+        return _persist_record(record)
 
 
 def lesson_statuses(record_ids: list[str]) -> dict[str, str]:
@@ -316,33 +325,25 @@ def list_records(
     col = _get_records_collection()
     if col is None:
         return []
+    from app.memory.library_store import matching_ids, rows_now
+
     try:
         where: dict = {"status": status}
         if kb:
             where = {"$and": [{"status": status}, {"kb": kb}]}
-        r = col.get(where=where, limit=limit)
-        out: list[SkillRecord] = []
-        for doc in r.get("documents", []):
-            try:
-                d = json.loads(doc)
-                out.append(SkillRecord(
-                    id=d["id"], topic=d["topic"], content_markdown=d.get("content_markdown", ""),
-                    kb=d["kb"], status=d["status"],
-                    superseded_by=d.get("superseded_by", ""),
-                    usage_count=int(d.get("usage_count", 0)),
-                    last_used_at=d.get("last_used_at", ""),
-                    provenance=d.get("provenance", {}),
-                    created_at=d.get("created_at", ""),
-                    requires_mode=d.get("requires_mode", ""),
-                    requires_tier=d.get("requires_tier", ""),
-                    fallback_for_mode=d.get("fallback_for_mode", ""),
-                    requires_tools=d.get("requires_tools", []),
-                ))
-            except Exception:
-                continue
-        return out
+        ids = matching_ids("memory", col, where)[:limit]
+        return [record for text, _ in rows_now("memory", col, ids).values()
+                if (record := _record_from_doc(text)) is not None]
     except Exception:
         return []
+
+
+def _supersede(record: SkillRecord, by: str) -> bool:
+    """Mark a lesson that is in use as replaced. For `change_record`."""
+    if record.status != "active":
+        return False
+    record.status, record.superseded_by = "superseded", by
+    return True
 
 
 def _record_from_doc(doc: str) -> Optional[SkillRecord]:
@@ -547,11 +548,7 @@ def integrate(
     # 5. Mark supersession on old records
     for old_id in draft.supersedes:
         try:
-            old = load_record(old_id)
-            if old and old.status == "active":
-                old.status = "superseded"
-                old.superseded_by = record_id
-                _persist_record(old)
+            change_record(old_id, lambda old: _supersede(old, record_id))
         except Exception:
             logger.debug(f"integrate: supersede({old_id}) failed", exc_info=True)
 

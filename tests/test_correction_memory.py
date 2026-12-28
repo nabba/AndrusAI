@@ -126,6 +126,21 @@ def test_another_company_in_the_answer_is_not_the_one_in_the_question(
     assert "0.595" not in result.text
 
 
+@pytest.mark.parametrize("figure", [
+    "Tallink adjusted closing share price", "adjusted Tallink closing share price",
+    "Tallink Grupp's average closing share price", "highest Tallink share price",
+    "Tallink share price adjusted for dividends", "unadjusted Tallink share price",
+])
+def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+    draft = f"The {figure} was €0.55 on April 14, 2022."
+
+    result = pipeline().check_egress(draft, user_message=f"What was the {figure} on April 14, 2022?")
+
+    assert result.decision == GroundingDecision.ESCALATE
+    assert "0.595" not in result.text
+
+
 @pytest.mark.parametrize("draft", [
     "It was {} on April 14, 2022.",
     "Tallink was {} on April 14, 2022.",

@@ -380,24 +380,63 @@ def replace_passages(
     embeddings = [embed(passage) for passage in passages]
     with library_lock(kb):
         kept = set(ids)
-        old_ids = [old for old in find_old() if old not in kept]
+        old_ids = [old for old in dict.fromkeys(find_old()) if old not in kept]
         noted = noted_rows(kb, col.name)
-        for start in range(0, len(ids), _BATCH):
-            part = slice(start, start + _BATCH)
-            rows = [] if _notes_itself(col) else _not_noted(
-                noted, ids[part], passages[part], metadatas[part])
-            _note_changed(kb, col.name, *_columns(
-                row for row in rows if row[0] in noted))
-            col.upsert(
-                ids=ids[part],
-                documents=passages[part],
-                metadatas=metadatas[part],
-                embeddings=embeddings[part],
-            )
-            _note_added(kb, col.name, *_columns(
-                row for row in rows if row[0] not in noted))
-        delete_passages(kb, col, lambda: old_ids)
+        stored = rows_now(kb, col, [*ids, *old_ids])
+        try:
+            for start in range(0, len(ids), _BATCH):
+                part = slice(start, start + _BATCH)
+                rows = [] if _notes_itself(col) else _not_noted(
+                    noted, ids[part], passages[part], metadatas[part])
+                _note_changed(kb, col.name, *_columns(
+                    row for row in rows if row[0] in noted))
+                col.upsert(
+                    ids=ids[part],
+                    documents=passages[part],
+                    metadatas=metadatas[part],
+                    embeddings=embeddings[part],
+                )
+                _note_added(kb, col.name, *_columns(
+                    row for row in rows if row[0] not in noted))
+            delete_passages(kb, col, lambda: old_ids)
+        except Exception:
+            try:
+                _take_back(kb, col, [*ids, *old_ids], stored, noted)
+            except Exception:
+                logger.exception("library_store: a part of a %s text that failed "
+                                 "could not be taken back", kb)
+            raise
     return len(ids)
+
+
+def _take_back(
+    kb: str,
+    col: Any,
+    ids: list[str],
+    stored: dict[str, tuple[str, dict]],
+    noted: dict[str, tuple[str, dict] | None],
+) -> None:
+    """Make the passages what they were before a text that could not be stored
+    as a whole: ``stored`` in the library, ``noted`` in the ledger."""
+    from app.memory.chromadb_manager import embed
+    from app.memory.source_ledger import noted_rows
+
+    there = rows_now(kb, col, ids)
+    if not _notes_itself(col):
+        noted_now = noted_rows(kb, col.name)
+        earlier = {name: stored.get(name) or noted.get(name) for name in ids}
+        _note_changed(kb, col.name, *_columns(
+            (name, *row) for name, row in earlier.items()
+            if row and name in noted_now and noted_now[name] != row))
+        _note_deleted(kb, col.name, [
+            name for name, row in earlier.items() if not row and noted_now.get(name)])
+    if new := [name for name in there if name not in stored]:
+        col.delete(ids=new)
+    if changed := [name for name in stored if there.get(name) != stored[name]]:
+        texts = [stored[name][0] for name in changed]
+        col.upsert(ids=changed, documents=texts,
+                   metadatas=[stored[name][1] or None for name in changed],
+                   embeddings=[embed(text) for text in texts])
 
 
 def matching_ids(kb: str, col: Any, where: dict) -> list[str]:

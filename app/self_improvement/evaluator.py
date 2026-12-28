@@ -30,7 +30,7 @@ import logging
 import threading
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from app.self_improvement.types import (
     LearningGap, GapSource,
@@ -82,19 +82,17 @@ def flush_hits() -> int:
 
     applied = 0
     try:
-        from app.self_improvement.integrator import load_record, update_record
+        from app.self_improvement.integrator import change_record
     except Exception:
         return 0
 
     for rid, delta in pending.items():
-        try:
-            rec = load_record(rid)
-            if rec is None:
-                continue
+        def count(rec: Any, rid: str = rid, delta: int = delta) -> None:
             rec.usage_count += int(delta)
             rec.last_used_at = seen.get(rid, rec.last_used_at)
-            update_record(rec)
-            applied += 1
+
+        try:
+            applied += change_record(rid, count)
         except Exception:
             logger.debug(f"flush_hits: update {rid} failed", exc_info=True)
     if applied:

@@ -221,11 +221,17 @@ def _promote(record: Any) -> bool:
     Best-effort — partial promotion (index only) is logged but treated
     as failure so the operator can re-trigger manually.
     """
-    record.status = "active"
-    try:
-        from app.self_improvement.integrator import update_record
-        if not update_record(record):
+    def activate(current: Any) -> bool:
+        if current.status not in ("shadow", "active"):    # withdrawn meanwhile
             return False
+        current.status = "active"
+        return True
+
+    try:
+        from app.self_improvement.integrator import change_record
+        if not change_record(record.id, activate):
+            return False
+        record.status = "active"
     except Exception:
         return False
 

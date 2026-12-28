@@ -109,16 +109,20 @@ class Figure:
     day: str          # "2022-04-14"; see notation.split_days
 
 
-_QUALIFIER = (r"(?:net|gross|operating|adjusted|pre-tax|average|highest|lowest"
+_QUALIFIER = (r"(?:net|gross|operating|adjusted|unadjusted|pre-tax|average|highest|lowest"
               r"|record|opening|target|estimated|expected|forecast|consensus"
               r"|quarterly|annual|yearly|monthly)")
-_QUALIFIERS_BEFORE = re.compile(rf"(?:\b{_QUALIFIER}\s+)+$", re.IGNORECASE)
+_IS_QUALIFIER = re.compile(_QUALIFIER, re.IGNORECASE)
+# Between a qualifier and its figure these change nothing: "adjusted closing price".
+_PASSED_OVER = frozenset("closing current latest last historical real actual correct"
+                         " right old new consolidated total reported final recorded"
+                         " ever known".split())
 # "Share price target" and "profit before tax" are other figures than "share
 # price" and "profit".
 _QUALIFIER_AFTER = re.compile(
     r"\s+((?:target|forecast|estimate|guidance|outlook|expectation|change|increase"
     r"|decrease|rise|fall|gain|drop|growth|loss|range|average|high|low|record"
-    r"|margin)s?|per\s+share|(?:before|after)\s+(?:tax|interest))\b", re.IGNORECASE)
+    r"|margin)s?|(?:un)?adjusted|per\s+share|(?:before|after)\s+(?:tax|interest))\b", re.IGNORECASE)
 _WORD = re.compile(r"[^\W_][\w&-]*")
 _NAME_FOLLOWS = re.compile(r"\s+(?:of|for)\s+(?:the\s+)?", re.IGNORECASE)
 _NOT_A_NAME = re.compile(
@@ -150,14 +154,31 @@ def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
     for pattern, topic in _TOPIC_HINTS:
         for match in pattern.finditer(text):
             before = text[:match.start()]
-            kind = _QUALIFIERS_BEFORE.search(before)
             detail = _QUALIFIER_AFTER.match(text, match.end())
             measure = " ".join((
-                kind[0] if kind else "",
+                *_qualifiers_before(before),
                 "" if topic == "share_price" else match[0],
                 detail[1] if detail else ""))
             yield (topic, "_".join(measure.lower().split()),
                    before, text[(detail or match).end():])
+
+
+def _qualifiers_before(before: str) -> list[str]:
+    """The qualifiers of the figure that follows, also with a company or a word
+    like "closing" in between: "adjusted Tallink closing share price"."""
+    found: list[str] = []
+    typed_small = 0     # a company can be, but not two words: "annual report shows"
+    for word in reversed(re.split(r"[.,;:!?()]\s|\n", before)[-1].split()):
+        plain = re.sub(r"['’]s?$", "", word).lower()
+        if _IS_QUALIFIER.fullmatch(plain):
+            found.insert(0, plain)
+        elif plain in _PASSED_OVER or plain in _COMPANY_WORDS:
+            continue
+        elif _NOT_A_NAME.fullmatch(plain) or typed_small and not word[0].isupper():
+            break
+        elif not word[0].isupper():
+            typed_small += 1
+    return found
 
 
 def topics_in(text: str) -> set[tuple[str, str]]:
