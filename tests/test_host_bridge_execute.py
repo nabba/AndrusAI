@@ -5,6 +5,7 @@ are both replaced.
 """
 from __future__ import annotations
 
+import errno
 import importlib.util
 import os
 import re
@@ -21,7 +22,7 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-if not (REPO / "host_bridge").exists():
+if not (REPO / "host_bridge" / "main.py").exists():
     pytest.skip("the bridge runs on the Mac, not in a container", allow_module_level=True)
 OWNER = "+15550001111"
 SCRIPTS = REPO / "host_bridge" / "scripts"
@@ -766,7 +767,12 @@ def test_a_merged_model_is_never_written_through_a_link(
                                "output_path": str(output)},
             headers={"X-Capability-Token": "test-coder"}).status_code
 
+    def another_disk(*_, **__) -> None:
+        raise OSError(errno.EXDEV, "Cross-device link")
+
     monkeypatch.setattr(bridge.module.subprocess, "run", merge)
+    for move in ("rename", "replace", "link"):
+        monkeypatch.setattr(bridge.module.os, move, another_disk)
     outside.mkdir()
     program = outside / "program.py"
     program.write_text("real")

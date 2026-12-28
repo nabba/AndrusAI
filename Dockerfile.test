@@ -7,6 +7,7 @@
 # Run:   docker run --rm -v "$PWD/app:/app/app" -v "$PWD/tests:/app/tests" \
 #          -v "$PWD/evals:/app/evals" -v "$PWD/signal:/app/signal:ro" \
 #          -v "$PWD/docker-compose.yml:/app/docker-compose.yml:ro" \
+#          -v "$PWD/host_bridge/command_policy.py:/app/host_bridge/command_policy.py:ro" \
 #          -w /app -e PYTHONPATH=/app \
 #          crewai-team-test:latest python -m pytest tests/ -q
 FROM crewai-team-gateway:latest

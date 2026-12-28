@@ -809,17 +809,23 @@ def _check_model(cap: Capability, action: str, model: str) -> None:
         raise HTTPException(status_code=403, detail=f"Only the model {_MLX_MODEL} is allowed")
 
 
-def _move_files(source: Path, folder: Path) -> None:
-    """Move the files in ``source`` into ``folder`` without following a symlink.
+def _copy_files(source: Path, folder: Path) -> None:
+    """Copy the files in ``source`` into ``folder`` without following a symlink.
 
-    A link in ``folder`` with the name of a file is replaced, never written
-    through. Raises OSError if ``folder`` itself has become a link.
+    Copied, not moved, because ``folder`` may be on another disk. A link in it
+    with the name of a file is replaced, never written through. Raises OSError
+    if ``folder`` itself has become a link.
     """
     folder.mkdir(parents=True, exist_ok=True)
     opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | _NO_SYMLINKS)
     try:
         for file in source.iterdir():
-            os.rename(file, file.name, dst_dir_fd=opened)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(file.name, dir_fd=opened)
+            # O_EXCL: only a new file, so never one that a link points to.
+            copy = os.open(file.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=opened)
+            with file.open("rb") as reader, os.fdopen(copy, "wb") as writer:
+                shutil.copyfileobj(reader, writer)
     finally:
         os.close(opened)
 
@@ -937,7 +943,7 @@ def mlx_fuse(req: MlxFuseRequest, cap: Capability = Depends(authenticate)):
             }, "FAILED")
             raise HTTPException(status_code=500, detail=f"MLX fusion failed: {result.stderr[:300]}")
         try:
-            _move_files(Path(private), output)
+            _copy_files(Path(private), output)
         except OSError as e:
             audit_log(cap.agent_id, "mlx.fuse", {"output": req.output_path}, f"ERROR: {e}")
             raise HTTPException(status_code=500, detail=f"Model could not be saved: {e.strerror}")
