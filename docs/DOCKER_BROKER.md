@@ -33,7 +33,8 @@ The filter knows what is allowed and refuses the rest (`403 docker-broker: refus
   running job, so when it starts again it removes the containers it had started
   before, and keeps trying until they are gone. It knows them by the label
   `botarmy.docker-broker`, which holds the Compose project name. Containers of
-  another installation on the same Docker have another name and stay.
+  another installation on the same Docker have another name and stay. Run one
+  filter per installation; its fixed container name stops Compose from scaling it.
 - **A few facts**: version, total memory, the ids of the running containers and
   their memory limits, and details of the two images.
 

@@ -30,5 +30,9 @@ services:
       - ./tests:/app/tests
       - ./evals:/app/evals
       - ./conftest.py:/app/conftest.py
+      # Not in the image, but tests read them. host_bridge/ is left out on
+      # purpose: it holds the agents' tokens, and its tests are for the Mac.
+      - ./signal:/app/signal:ro
+      - ./docker-compose.yml:/app/docker-compose.yml:ro
     network_mode: none
     command: python -m pytest tests/ -q -p no:cacheprovider

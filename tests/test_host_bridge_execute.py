@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import types
@@ -20,6 +21,8 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
+if not (REPO / "host_bridge").exists():
+    pytest.skip("the bridge runs on the Mac, not in a container", allow_module_level=True)
 OWNER = "+15550001111"
 SCRIPTS = REPO / "host_bridge" / "scripts"
 
@@ -738,6 +741,67 @@ def test_a_merged_model_cannot_be_saved_over_programs(bridge: Bridge) -> None:
     for output in ("app", "App/forge", "app/tools/new", "scripts", ".", "new_folder"):
         assert fuse(output) == 403, output
     assert bridge.runs == []
+
+
+def test_a_merged_model_is_never_written_through_a_link(
+    bridge: Bridge, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bridge.module._capabilities["test-coder"].allowed_actions.append("mlx.fuse")
+    output, outside = bridge.allowed / "model", tmp_path / "outside"
+    swap_folder = False
+
+    def merge(command: list[str], **_) -> subprocess.CompletedProcess:
+        """Write like mlx_lm, which follows links."""
+        folder = Path(command[command.index("--save-path") + 1])
+        for name in ("config.json", "model.safetensors"):
+            (folder / name).write_text("new")
+        if swap_folder:
+            shutil.rmtree(output)
+            output.symlink_to(outside)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    def fuse() -> int:
+        return bridge.client.post(
+            "/mlx/fuse", json={"adapter_path": str(bridge.allowed / "adapter"),
+                               "output_path": str(output)},
+            headers={"X-Capability-Token": "test-coder"}).status_code
+
+    monkeypatch.setattr(bridge.module.subprocess, "run", merge)
+    outside.mkdir()
+    program = outside / "program.py"
+    program.write_text("real")
+    output.mkdir()
+    (output / "config.json").symlink_to(program)
+    assert fuse() == 200
+    assert program.read_text() == "real" and not (output / "config.json").is_symlink()
+    assert {f.name: f.read_text() for f in output.iterdir()} == {
+        "config.json": "new", "model.safetensors": "new"}
+
+    swap_folder = True
+    assert fuse() == 500
+    assert [f.name for f in outside.iterdir()] == ["program.py"]
+    assert list((tmp_path / "tmp").iterdir()) == []  # nothing left behind
+
+
+@pytest.mark.parametrize("model", ["workspace/model", "/tmp/model", "mlx-community/another"])
+def test_only_the_apps_own_model_runs(bridge: Bridge, model: str) -> None:
+    """A model can bring Python code, which some versions of mlx-lm run."""
+    capability = bridge.module._capabilities["test-coder"]
+    capability.allowed_actions += ["mlx.fuse", "mlx.generate"]
+    for path, body in {
+        "/mlx/generate": {"prompt": "x"},
+        "/mlx/fuse": {"adapter_path": str(bridge.allowed / "a"),
+                      "output_path": str(bridge.allowed / "b")},
+    }.items():
+        response = bridge.client.post(path, json={"model": model, **body},
+                                      headers={"X-Capability-Token": "test-coder"})
+        assert response.status_code == 403 and "Only the model" in response.json()["detail"]
+    assert bridge.runs == []
+
+
+def test_the_apps_model_is_the_allowed_one(bridge: Bridge) -> None:
+    source = (REPO / "app" / "training_pipeline.py").read_text()
+    assert f'DEFAULT_BASE_MODEL = "{bridge.module._MLX_MODEL}"' in source
 
 
 def test_write_works_but_not_through_a_swapped_folder(

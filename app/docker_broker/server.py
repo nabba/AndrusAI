@@ -89,7 +89,8 @@ def _clean_query(query: str, allowed: frozenset[str]) -> str:
 
 
 def _upstream() -> tuple[str, int]:
-    address = urlparse(os.environ.get("DOCKER_BROKER_UPSTREAM", "http://docker-proxy:2375"))
+    raw = os.environ.get("DOCKER_BROKER_UPSTREAM", "http://docker-proxy:2375")
+    address = urlparse(raw if "://" in raw else f"http://{raw}")
     return address.hostname or "docker-proxy", address.port or 2375
 
 

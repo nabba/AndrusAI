@@ -5,7 +5,9 @@
 #
 # Build: docker build -f Dockerfile.test -t crewai-team-test:latest .
 # Run:   docker run --rm -v "$PWD/app:/app/app" -v "$PWD/tests:/app/tests" \
-#          -v "$PWD/evals:/app/evals" -w /app -e PYTHONPATH=/app \
+#          -v "$PWD/evals:/app/evals" -v "$PWD/signal:/app/signal:ro" \
+#          -v "$PWD/docker-compose.yml:/app/docker-compose.yml:ro" \
+#          -w /app -e PYTHONPATH=/app \
 #          crewai-team-test:latest python -m pytest tests/ -q
 FROM crewai-team-gateway:latest
 COPY requirements-dev.txt /tmp/requirements-dev.txt

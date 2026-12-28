@@ -332,6 +332,12 @@ def test_leftovers_are_found_before_new_containers_can_start(monkeypatch):
     assert broker_server.main() == 1 and len(order) == 2, "never without a name"
 
 
+@pytest.mark.parametrize("address", ["http://custom-proxy:12375", "custom-proxy:12375"])
+def test_dockers_address_works_with_and_without_http(monkeypatch, address):
+    monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", address)
+    assert broker_server._upstream() == ("custom-proxy", 12375)
+
+
 def test_docker_out_of_reach_is_an_error_not_an_opening(broker, monkeypatch):
     monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", "http://127.0.0.1:1")
     assert _ask(broker, "GET", "/version")[0] == 502
@@ -342,6 +348,8 @@ def test_docker_out_of_reach_is_an_error_not_an_opening(broker, monkeypatch):
 def test_compose_gives_the_filter_its_name_and_the_image_list():
     yaml = pytest.importorskip("yaml")
     services = yaml.safe_load((REPO / "docker-compose.yml").read_text())["services"]
+    # Docker refuses a second container of the same name, so there is one filter.
+    assert services["docker-broker"]["container_name"] == "${COMPOSE_PROJECT_NAME}-docker-broker"
     settings = services["docker-broker"]["environment"]
     assert settings["DOCKER_BROKER_OWNER"] == "${COMPOSE_PROJECT_NAME}"
     assert settings["DOCKER_BROKER_IMAGE_ALLOWLIST"] == "${DOCKER_BROKER_IMAGE_ALLOWLIST:-}"

@@ -37,6 +37,9 @@ services:
   # join the docker-api network: that would go around the filter.
   # See docs/DOCKER_BROKER.md.
   docker-broker:
+    # A fixed name, so Docker refuses a second one: it would remove the first
+    # one's running containers as leftovers.
+    container_name: ${COMPOSE_PROJECT_NAME}-docker-broker
     build: .
     restart: unless-stopped
     command: ["python", "-m", "app.docker_broker"]

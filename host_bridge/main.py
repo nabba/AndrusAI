@@ -798,8 +798,34 @@ def gpu_inference(req: GpuInferenceRequest, cap: Capability = Depends(authentica
 
 _PYTHON = sys.executable  # Use the same Python that runs the bridge (venv with mlx-lm)
 
+# The only model the app uses. A model can bring its own Python code, which some
+# versions of mlx-lm run without asking, so agents may not name another one.
+_MLX_MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+
+
+def _check_model(cap: Capability, action: str, model: str) -> None:
+    if model != _MLX_MODEL:
+        audit_log(cap.agent_id, action, {"model": model[:200]}, "BLOCKED")
+        raise HTTPException(status_code=403, detail=f"Only the model {_MLX_MODEL} is allowed")
+
+
+def _move_files(source: Path, folder: Path) -> None:
+    """Move the files in ``source`` into ``folder`` without following a symlink.
+
+    A link in ``folder`` with the name of a file is replaced, never written
+    through. Raises OSError if ``folder`` itself has become a link.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | _NO_SYMLINKS)
+    try:
+        for file in source.iterdir():
+            os.rename(file, file.name, dst_dir_fd=opened)
+    finally:
+        os.close(opened)
+
+
 class MlxGenerateRequest(BaseModel):
-    model: str = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+    model: str = _MLX_MODEL
     adapter_path: str = ""  # Empty = base model only
     prompt: str
     system: str = ""
@@ -811,6 +837,7 @@ class MlxGenerateRequest(BaseModel):
 def mlx_generate(req: MlxGenerateRequest, cap: Capability = Depends(authenticate)):
     """Generate text using MLX with optional LoRA adapter."""
     check_permission(cap, "mlx.generate")
+    _check_model(cap, "mlx.generate", req.model)
 
     # Validate adapter path if provided
     if req.adapter_path:
@@ -865,7 +892,7 @@ def mlx_generate(req: MlxGenerateRequest, cap: Capability = Depends(authenticate
 
 
 class MlxFuseRequest(BaseModel):
-    model: str = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+    model: str = _MLX_MODEL
     adapter_path: str
     output_path: str
 
@@ -874,6 +901,7 @@ def mlx_fuse(req: MlxFuseRequest, cap: Capability = Depends(authenticate)):
     """Fuse a LoRA adapter into a base model for faster inference."""
     check_permission(cap, "mlx.fuse")
     check_risk_tier(cap, "high")
+    _check_model(cap, "mlx.fuse", req.model)
     check_path(cap, req.adapter_path)
     check_path(cap, req.output_path)
     # The tool also copies the model's own Python files into this folder, under
@@ -886,36 +914,42 @@ def mlx_fuse(req: MlxFuseRequest, cap: Capability = Depends(authenticate)):
         audit_log(cap.agent_id, "mlx.fuse", {"output": req.output_path}, "BLOCKED")
         raise HTTPException(status_code=403, detail="Models may not be saved in this folder")
 
-    cmd = [
-        _PYTHON, "-m", "mlx_lm", "fuse",
-        "--model", req.model,
-        "--adapter-path", req.adapter_path,
-        "--save-path", str(output),
-    ]
-
-    try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=300,
-        )
+    # The tool writes through links, so it gets a folder that agents cannot reach.
+    with tempfile.TemporaryDirectory(prefix="mlx-fuse-") as private:
+        cmd = [
+            _PYTHON, "-m", "mlx_lm", "fuse",
+            "--model", req.model,
+            "--adapter-path", req.adapter_path,
+            "--save-path", private,
+        ]
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            audit_log(cap.agent_id, "mlx.fuse", {"model": req.model}, "TIMEOUT")
+            raise HTTPException(status_code=408, detail="MLX fusion timed out (300s)")
+        except FileNotFoundError:
+            raise HTTPException(status_code=501, detail="MLX not installed on host (pip install mlx-lm)")
         if result.returncode != 0:
             audit_log(cap.agent_id, "mlx.fuse", {
                 "model": req.model, "error": result.stderr[:200]
             }, "FAILED")
             raise HTTPException(status_code=500, detail=f"MLX fusion failed: {result.stderr[:300]}")
+        try:
+            _move_files(Path(private), output)
+        except OSError as e:
+            audit_log(cap.agent_id, "mlx.fuse", {"output": req.output_path}, f"ERROR: {e}")
+            raise HTTPException(status_code=500, detail=f"Model could not be saved: {e.strerror}")
 
-        audit_log(cap.agent_id, "mlx.fuse", {
-            "model": req.model, "adapter": req.adapter_path, "output": req.output_path
-        }, "OK")
-        return {
-            "status": "fused",
-            "model": req.model,
-            "output_path": req.output_path,
-        }
-    except subprocess.TimeoutExpired:
-        audit_log(cap.agent_id, "mlx.fuse", {"model": req.model}, "TIMEOUT")
-        raise HTTPException(status_code=408, detail="MLX fusion timed out (300s)")
-    except FileNotFoundError:
-        raise HTTPException(status_code=501, detail="MLX not installed on host (pip install mlx-lm)")
+    audit_log(cap.agent_id, "mlx.fuse", {
+        "model": req.model, "adapter": req.adapter_path, "output": req.output_path
+    }, "OK")
+    return {
+        "status": "fused",
+        "model": req.model,
+        "output_path": req.output_path,
+    }
 
 
 # ── Approval webhook (for Signal responses) ───────────────────────────────────
