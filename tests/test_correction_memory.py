@@ -232,7 +232,9 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     ("Porsche AG", "Porsche SE", False), ("Tallink Grupp AS", "Tallink", True),
     ("Tallink", "Tallink Grupp", True), ("Tallink Grupp", "Tallink Group AS", True),
     ("Apple Inc.", "Apple", True), ("SoftBank Group Corp.", "SoftBank Corp.", False),
-    ("SoftBank Corp.", "SoftBank Group Corp.", False),
+    ("SoftBank Corp.", "SoftBank Group Corp.", False), ("Acme Group", "Acme Holding", False),
+    ("Acme Corp", "Acme limited", False), ("Acme limited", "Acme Ltd", True),
+    ("Acme Corp", "Acme holdings", False), ("Acme AG", "Acme as", False),
     ("SoftBank Group Corp.", "SoftBank Group", True),
 ])
 def test_a_group_is_not_the_company_that_it_owns(beliefs, pipeline, one, other, same):
@@ -329,6 +331,35 @@ def test_a_company_form_in_small_letters_is_one_too(either_pipeline):
         PRICE.format("Porsche AG", "€85")).decision == GroundingDecision.ALLOW
     assert either_pipeline().check_egress(
         PRICE.format("Porsche SE", "€65")).decision == GroundingDecision.ALLOW
+
+
+@pytest.mark.parametrize("said", [
+    "The share price of Acme {} was €85 on April 14, 2022.",
+    "The share price was €85 on April 14, 2022 for Acme {}.",
+    "At Acme {} the share price was €85 on April 14, 2022.",
+])
+def test_a_company_form_counts_wherever_it_stands(either_pipeline, said):
+    _teach(either_pipeline, PRICE.format("Acme Corp", "€80"), "actually it's €85")
+
+    for form in "Limited", "limited", "holdings", "se":
+        assert either_pipeline().check_egress(
+            said.format(form)).decision == GroundingDecision.ESCALATE
+    assert either_pipeline().check_egress(said.format("corp")).decision in (
+        GroundingDecision.ALLOW, GroundingDecision.ESCALATE)
+    assert either_pipeline().check_egress(
+        "Acme limited its losses. Acme share price was €70 on April 14, 2022."
+    ).decision == GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("again", ["on average", "(average)", "on a daily average basis"])
+def test_a_kind_of_figure_said_twice_is_that_kind(either_pipeline, again):
+    said = "Tallink average share price was {}{}."
+    _teach(either_pipeline, said.format("€0.65", ""), "actually it's €0.595")
+
+    for when in "", " on April 14, 2022":
+        _teach(either_pipeline, said.format("€0.65", when), "actually it's €0.595")
+        assert either_pipeline().check_egress(
+            said.format("€0.65", f" {again}{when}")).decision == GroundingDecision.BLOCK
 
 
 def test_a_belief_stored_under_a_fuller_name_replaces_the_older_one(beliefs, pipeline):

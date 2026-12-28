@@ -34,21 +34,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # are all installed; chromadb is mocked here only because somatic_marker's
 # lazy imports would otherwise pull in the real heavy module mid-test.
 # Without the teardown, these mutations bleed into every later test file.
-_MOCK_KEYS_INSERTED: list[str] = []
+_MISSING = object()
+_MODULES_REPLACED: list[tuple[str, object]] = []
 _PARENT_ATTRS_OVERRIDDEN: list[tuple[object, str, object]] = []
 
 
 def _mock_module(name: str) -> MagicMock:
     mock = MagicMock()
-    if name not in sys.modules:
-        _MOCK_KEYS_INSERTED.append(name)
+    _MODULES_REPLACED.append((name, sys.modules.get(name, _MISSING)))
     sys.modules[name] = mock
     return mock
 
 
 def _override_attr(parent, attr, value):
-    sentinel = object()
-    original = getattr(parent, attr, sentinel)
+    original = getattr(parent, attr, _MISSING)
     _PARENT_ATTRS_OVERRIDDEN.append((parent, attr, original))
     setattr(parent, attr, value)
 
@@ -57,8 +56,7 @@ for mod_name in (
     "chromadb", "psycopg2", "psycopg2.extras", "psycopg2.pool",
 ):
     if mod_name not in sys.modules:
-        _MOCK_KEYS_INSERTED.append(mod_name)
-        sys.modules[mod_name] = MagicMock()
+        _mock_module(mod_name)
 
 import app
 import app.memory
@@ -80,17 +78,19 @@ if "app.memory.chromadb_manager" not in sys.modules:
 
 def teardown_module(module):
     """Undo the module-level mocks so they don't bleed into later tests."""
-    sentinel = object()
-    for parent, attr, original in _PARENT_ATTRS_OVERRIDDEN:
-        if original is sentinel:
+    for parent, attr, original in reversed(_PARENT_ATTRS_OVERRIDDEN):
+        if original is _MISSING:
             try:
                 delattr(parent, attr)
             except AttributeError:
                 pass
         else:
             setattr(parent, attr, original)
-    for name in _MOCK_KEYS_INSERTED:
-        sys.modules.pop(name, None)
+    for name, original in reversed(_MODULES_REPLACED):
+        if original is _MISSING:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = original
 
 from app.self_awareness.internal_state import (
     SomaticMarker, CertaintyVector, MetaCognitiveState,

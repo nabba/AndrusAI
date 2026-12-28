@@ -32,21 +32,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # below can clean up after this file's tests run. Without that cleanup,
 # the mocks bleed into every test that runs later in the suite (turned 29
 # tests in test_commander_file_shortcut.py into ERRORs).
-_MOCK_KEYS_INSERTED: list[str] = []
+_MISSING = object()
+_MODULES_REPLACED: list[tuple[str, object]] = []
 _PARENT_ATTRS_OVERRIDDEN: list[tuple[object, str, object]] = []
 
 
 def _mock_module(name: str, factory=MagicMock) -> MagicMock:
     mock = factory()
-    if name not in sys.modules:
-        _MOCK_KEYS_INSERTED.append(name)
+    _MODULES_REPLACED.append((name, sys.modules.get(name, _MISSING)))
     sys.modules[name] = mock
     return mock
 
 
 def _override_attr(parent, attr, value):
-    sentinel = object()
-    original = getattr(parent, attr, sentinel)
+    original = getattr(parent, attr, _MISSING)
     _PARENT_ATTRS_OVERRIDDEN.append((parent, attr, original))
     setattr(parent, attr, value)
 
@@ -67,8 +66,7 @@ def setup_module(module):
 
     for mod_name in ("chromadb", "psycopg2", "psycopg2.extras", "psycopg2.pool"):
         if mod_name not in sys.modules:
-            _MOCK_KEYS_INSERTED.append(mod_name)
-            sys.modules[mod_name] = MagicMock()
+            _mock_module(mod_name)
 
     import app
     import app.memory
@@ -103,17 +101,19 @@ def teardown_module(module):
     test suite doesn't see our MagicMocks. Without this, every test that
     runs after this file gets corrupted imports of chromadb_manager,
     scoped_memory, world_model, etc."""
-    sentinel = object()
-    for parent, attr, original in _PARENT_ATTRS_OVERRIDDEN:
-        if original is sentinel:
+    for parent, attr, original in reversed(_PARENT_ATTRS_OVERRIDDEN):
+        if original is _MISSING:
             try:
                 delattr(parent, attr)
             except AttributeError:
                 pass
         else:
             setattr(parent, attr, original)
-    for name in _MOCK_KEYS_INSERTED:
-        sys.modules.pop(name, None)
+    for name, original in reversed(_MODULES_REPLACED):
+        if original is _MISSING:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = original
     # Also drop the manually-loaded context module — subsequent tests
     # should import the real one.
     sys.modules.pop("app.agents.commander.context", None)

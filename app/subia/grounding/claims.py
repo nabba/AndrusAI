@@ -152,13 +152,20 @@ _COMPANY_WORDS = frozenset(
 
 
 # "SoftBank Corp." belongs to "SoftBank Group", and each has a share price.
-_FORMS = {"grupp": "group", "holding": "group", "holdings": "group", "corporation": "corp",
+_FORMS = {"grupp": "group", "holdings": "holding", "corporation": "corp",
           "incorporated": "inc", "limited": "ltd"} | {form: form for form in (
-              "group corp inc ltd plc llc as asa ab oy oyj abp se sa nv ag gmbh spa").split()}
+              "group holding corp inc ltd plc llc as asa ab oy oyj abp se sa nv ag gmbh spa").split()}
+# The rest are legal forms.
+_OF_SEVERAL_COMPANIES = frozenset({"group", "holding"})
 
 
-# "Tallink as of April", "Tallink limited its losses"
-_ALSO_WORDS = frozenset("as spa holding holdings limited incorporated".split())
+# "Tallink as of April", "Tallink limited its losses". In small letters "as" is
+# rarely the form, and "limited" rarely anything else.
+_ALSO_A_WORD = re.compile(
+    r"as\b(?!\s*(?:$|[^\w\s])|\s+(?:on|is|was|were|has|had|stood|closed|traded"
+    r"|reported\s+(?:an?|its))\b)"
+    r"|(?:limited|holdings?|incorporated)\s+(?:its|their|his|her|our|this|that|these|those"
+    r"|all|any|some|more|new)\b|incorporated\s+in\b|holdings?\s+(?:in|of)\b")
 
 
 def forms_of(subject: str, text: str) -> set[str]:
@@ -167,17 +174,18 @@ def forms_of(subject: str, text: str) -> set[str]:
     name = r"[\s-]+".join(map(re.escape, subject.split("_")))
     found = set()
     for match in re.finditer(rf"\b{name}((?:\s+(?:{'|'.join(_FORMS)})\b)+)", text, re.IGNORECASE):
-        about_a_figure = any(pattern.match(text[match.end():].lstrip())
-                             for pattern, _ in _TOPIC_HINTS)
-        found.add(full_form(_FORMS[word.lower()] for word in takewhile(
-            lambda word: about_a_figure or word not in _ALSO_WORDS, match[1].split())))
+        after = re.sub(r"\s*(?:(?:the|an?|its)\s+)?", "", text[match.end():], count=1)
+        about_a_figure = any(pattern.match(after) for pattern, _ in _TOPIC_HINTS)
+        words = takewhile(lambda word: about_a_figure or not _ALSO_A_WORD.match(
+            text, match.start(1) + word.start()), re.finditer(r"\S+", match[1]))
+        found.add(full_form(_FORMS[word[0].lower()] for word in words))
     return found - {""}
 
 
 def full_form(forms: Iterable[str]) -> str:
     """All that is known of the form of one company: "group_as"."""
     words = {word for form in forms for word in form.split("_") if word}
-    return "_".join(sorted(words, key=lambda word: (word != "group", word)))
+    return "_".join(sorted(words, key=lambda word: (word not in _OF_SEVERAL_COMPANIES, word)))
 
 
 def same_company(one: str, other: str) -> bool:
@@ -185,9 +193,9 @@ def same_company(one: str, other: str) -> bool:
     "SoftBank Group Corp." is not "SoftBank Corp."."""
     if not (one and other):
         return True
-    (group, legal), (other_group, other_legal) = (
-        ("group" in form.split("_"), set(form.split("_")) - {"group"}) for form in (one, other))
-    return group == other_group and (
+    words, others = set(one.split("_")), set(other.split("_"))
+    legal, other_legal = words - _OF_SEVERAL_COMPANIES, others - _OF_SEVERAL_COMPANIES
+    return words - legal == others - other_legal and (
         not (legal and other_legal) or not legal.isdisjoint(other_legal))
 
 
@@ -355,8 +363,8 @@ def named(claim: FactualClaim) -> str:
     if claim.topic_hint == "share_price":
         before = [word for word in words if _IS_QUALIFIER.fullmatch(word)]
         words = [*before, "share price", *(word for word in words if word not in before)]
-    forms = [form.capitalize() if form in ("group", "corp", "inc", "ltd") else form.upper()
-             for form in claim.form.split("_") if form]
+    forms = [form.capitalize() if form in _OF_SEVERAL_COMPANIES | {"corp", "inc", "ltd"}
+             else form.upper() for form in claim.form.split("_") if form]
     return " ".join([whose, *forms, *words])
 
 
@@ -642,7 +650,7 @@ def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
     words = after[:min(others, default=None)].split()
     while others and words and _IS_QUALIFIER.fullmatch(words[-1]):
         words.pop()     # "and the average share price of Nordea"
-    said = {"_".join(word[0].lower().split())
+    said = {"average" if word[0].lower().endswith("average") else "_".join(word[0].lower().split())
             for word in _SAID_LATER.finditer(" ".join(words))}
     return any(f"_{word}_" not in f"_{figure.measure}_" for word in said)
 
