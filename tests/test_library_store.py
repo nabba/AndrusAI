@@ -3464,7 +3464,7 @@ def test_a_filter_that_is_not_known_deletes_nothing(worker):
     assert _replayed("philosophy", worker.store._collection.name) == {"p1"}
 
 
-@pytest.mark.parametrize("fails", ["the second batch", "removing the old ones"])
+@pytest.mark.parametrize("fails", ["the last batch", "removing the old ones"])
 @pytest.mark.parametrize("as_worker", [False, True])
 @pytest.mark.parametrize("earlier", [{}, {"x1": "one", "x2": "two", "x9": "nine"}])
 def test_a_text_that_was_stored_in_part_is_taken_back(
@@ -3479,13 +3479,14 @@ def test_a_text_that_was_stored_in_part_is_taken_back(
     collection = worker.collection if as_worker else store._collection
     noted = _noted("philosophy", store._collection.name)
     monkeypatch.setattr(library_store, "_BATCH", 1)
-    method = "upsert" if fails == "the second batch" else "delete"
+    method = "upsert" if fails == "the last batch" else "delete"
     real, calls = getattr(type(collection), method), []
 
     def fail_once(self: Any, **rows: Any) -> None:
         calls.append(rows)
-        if len(calls) == (2 if method == "upsert" else 1):
+        if len(calls) == (3 if method == "upsert" else 1):
             _disk_full()
+        assert method == "delete" or len(rows["ids"]) == 1, "more than fit in a batch"
         real(self, **rows)
 
     monkeypatch.setattr(type(collection), method, fail_once)
@@ -3597,3 +3598,33 @@ def test_a_new_version_does_not_keep_the_labels_of_the_old_one(worker, way):
         worker.settle()
 
     assert col.get()["metadatas"] == [{"part": 2}]
+
+
+@pytest.mark.parametrize("fails", [None, "_persist_record", "_write_to_kb"])
+def test_a_lesson_replaces_another_only_when_it_is_stored(workspace, monkeypatch, fails):
+    """Without its entry in the index a lesson is left out of every search."""
+    from app.episteme import vectorstore
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillDraft
+
+    def draft(text: str, **more: Any) -> SkillDraft:
+        return SkillDraft(id="", topic=text, content_markdown=text, rationale="",
+                          proposed_kb="episteme", **more)
+
+    store = _open("episteme", workspace.root)
+    monkeypatch.setattr(vectorstore, "_store", store)
+    monkeypatch.setattr(integrator, "novelty_report", lambda *_a, **_k: SimpleNamespace(
+        decision=None, nearest_distance=1.0, nearest_kb=""))
+    closed = []
+    monkeypatch.setattr(integrator, "update_gap_status", lambda *a, **_k: closed.append(a[0]))
+    old = integrator.integrate(draft("refunds take ten days"))
+    with monkeypatch.context() as broken:
+        if fails:
+            broken.setattr(integrator, fails, lambda *_: False)
+        new = integrator.integrate(draft(
+            "refunds take five days", supersedes=[old.id], created_from_gap="g1"))
+
+    assert (new is None, closed) == ((True, []) if fails else (False, ["g1"]))
+    found = [hit["text"] for hit in store.query("refunds", 5)]
+    assert found == ["refunds take ten days" if fails else "refunds take five days"]
+    assert [lesson.topic for lesson in integrator.list_records()] == found

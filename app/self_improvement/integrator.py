@@ -269,6 +269,17 @@ def _persist_record(record: SkillRecord) -> bool:
         return False
 
 
+def _forget_record(record_id: str) -> None:
+    """Take a lesson that could not be stored out of the index again."""
+    from app.memory.library_store import delete_passages
+
+    try:
+        delete_passages("memory", _get_records_collection(), lambda: [record_id])
+    except Exception:
+        logger.warning("integrate: %s stays in the index without its passage",
+                       record_id, exc_info=True)
+
+
 def load_record(record_id: str) -> Optional[SkillRecord]:
     """The lesson as it is now, also if the last change to it is the work of a
     worker process and still on the way to the index."""
@@ -450,9 +461,10 @@ def integrate(
         1. Novelty check on content — reject if COVERED.
         2. Classify destination KB (honors draft.proposed_kb if valid).
         3. Allocate a stable ID from (kb, topic, created_at).
-        4. Write content to the chosen KB.
-        5. Mark supersession on any old records the draft replaces.
-        6. Persist SkillRecord to the index.
+        4. Persist SkillRecord to the index. A lesson that is not there is
+           left out of every search.
+        5. Write content to the chosen KB.
+        6. Mark supersession on any old records the draft replaces.
         7. Mark the originating gap as RESOLVED_NEW.
 
     Args:
@@ -540,20 +552,23 @@ def integrate(
         created_at=now,
     )
 
-    # 4. Write to KB
-    if not _write_to_kb(kb, record):
-        logger.warning(f"integrate: write_to_kb[{kb}] failed for '{draft.topic}'")
+    # 4. Persist to index
+    if not _persist_record(record):
+        logger.warning(f"integrate: '{draft.topic}' could not be added to the index")
         return None
 
-    # 5. Mark supersession on old records
+    # 5. Write to KB
+    if not _write_to_kb(kb, record):
+        logger.warning(f"integrate: write_to_kb[{kb}] failed for '{draft.topic}'")
+        _forget_record(record_id)
+        return None
+
+    # 6. Mark supersession on old records
     for old_id in draft.supersedes:
         try:
             change_record(old_id, lambda old: _supersede(old, record_id))
         except Exception:
             logger.debug(f"integrate: supersede({old_id}) failed", exc_info=True)
-
-    # 6. Persist to index
-    _persist_record(record)
 
     # 7. Close the originating gap
     if draft.created_from_gap:

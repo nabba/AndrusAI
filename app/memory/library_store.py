@@ -450,12 +450,13 @@ def _take_back(
             name for name, row in earlier.items() if not row and noted_now.get(name)])
     if new := [name for name in there if name not in stored]:
         col.delete(ids=new)
-    if changed := [name for name in stored if there.get(name) != stored[name]]:
-        texts = [stored[name][0] for name in changed]
-        labels = [stored[name][1] for name in changed]
-        col.upsert(ids=changed, documents=texts,
-                   metadatas=only_these_labels(col, changed, labels),
-                   embeddings=[embed(text) for text in texts])
+    changed = [(name, *row) for name, row in stored.items() if there.get(name) != row]
+    embeddings = [embed(text) for _, text, _ in changed]
+    for start in range(0, len(changed), _BATCH):
+        part = slice(start, start + _BATCH)
+        names, texts, labels = _columns(changed[part])
+        col.upsert(ids=names, documents=texts, embeddings=embeddings[part],
+                   metadatas=only_these_labels(col, names, labels))
 
 
 def matching_ids(kb: str, col: Any, where: dict) -> list[str]:
