@@ -30,9 +30,10 @@ The filter knows what is allowed and refuses the rest (`403 docker-broker: refus
   `no-new-privileges`.
 - **Start, wait, logs, stop, look at, remove**: only containers this filter
   created. It keeps that list in memory. A restart of the filter cuts off every
-  running job, so when it starts again it first removes the containers it had
-  started before. It knows them by the label `botarmy.docker-broker`, which it
-  puts on each one.
+  running job, so when it starts again it removes the containers it had started
+  before, and keeps trying until they are gone. It knows them by the label
+  `botarmy.docker-broker`, which holds the Compose project name. Containers of
+  another installation on the same Docker have another name and stay.
 - **A few facts**: version, total memory, the ids of the running containers and
   their memory limits, and details of the two images.
 
@@ -43,7 +44,13 @@ refused. The rules are in `policy.py` (start requests) and `server.py` (the rest
 
 Sandboxes cannot see a host folder, so `pack_code` in
 `app/forge/runtime/python_sandbox.py` puts the code into the start request and
-the container runs it from memory. The limit is 512 KB.
+the container writes it to `/dev/shm`, which exists only in memory, and runs it.
+The limit is 512 KB.
+
+`app/sandbox_runner.py` and `app/recovery/strategies/sandbox_execute.py` do not go
+through the filter. They start the `docker` program, which the gateway image does
+not contain, so they work only when the app runs directly on the Mac
+(`run_host.py`) with the Mac's own Docker.
 
 ## Allowing another image
 
@@ -51,8 +58,10 @@ the container runs it from memory. The limit is 512 KB.
 DOCKER_BROKER_IMAGE_ALLOWLIST=botarmy-evolver,crewai-sandbox,my/other-image
 ```
 
-The setting replaces the default list. Containers from an allowed image can use
-the network, so list only images you build yourself.
+Put it in `.env` and run `docker compose up -d docker-broker`. The setting replaces
+the default list, so name your own `EVOLVER_IMAGE` or `SANDBOX_IMAGE` here too.
+Containers from an allowed image can use the network, so list only images you
+build yourself.
 
 ## Going live
 

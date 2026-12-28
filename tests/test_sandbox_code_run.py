@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,19 +25,6 @@ from app.docker_broker import server as broker_server  # noqa: E402
 from app.forge.runtime import python_sandbox  # noqa: E402
 
 CONTAINER = "c" * 64
-
-# macOS has no in-memory files; there a deleted temporary file stands in.
-_STAND_IN = """
-import os, tempfile
-def _memory_file(name, flags):
-    handle, path = tempfile.mkstemp()
-    os.unlink(path)
-    os.set_inheritable(handle, True)
-    return handle
-if not hasattr(os, "memfd_create"):
-    os.memfd_create = _memory_file
-"""
-
 
 class _FakeDocker(BaseHTTPRequestHandler):
     created: dict = {}
@@ -60,7 +49,6 @@ class _FakeDocker(BaseHTTPRequestHandler):
         elif call == "start":
             command = list(_FakeDocker.created["Cmd"])
             assert command[:2] == ["python3", "-c"]
-            command[2] = _STAND_IN + command[2]
             command = [sys.executable if part == "python3" else part for part in command]
             environment = dict(entry.split("=", 1) for entry in _FakeDocker.created["Env"])
             _FakeDocker.process = subprocess.Popen(
@@ -82,8 +70,11 @@ class _FakeDocker(BaseHTTPRequestHandler):
 
 
 @pytest.fixture(autouse=True)
-def docker_behind_the_filter(monkeypatch) -> Iterator[None]:
+def docker_behind_the_filter(monkeypatch, tmp_path) -> Iterator[None]:
     _FakeDocker.calls = []
+    # Only Linux has /dev/shm.
+    monkeypatch.setattr(python_sandbox, "_CODE_FILE", str(tmp_path / "code"))
+    monkeypatch.setenv("DOCKER_BROKER_OWNER", "crewai-team")
     monkeypatch.setattr(broker_server, "_own_containers", set())
     servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler)
                for handler in (_FakeDocker, broker_server._Handler)]
@@ -140,16 +131,29 @@ def test_a_forged_tool_is_stopped_at_the_time_limit():
 
 
 @pytest.mark.parametrize("interpreter,code,expected", [
-    (["bash"], "echo \"$0\" | grep -c fd; env | grep -c SANDBOX_CODE", b"1\n0\n"),
+    (["bash"], "basename \"$0\"; env | grep -c SANDBOX_CODE", b"code\n0\n"),
+    (["node", "--max-old-space-size=256"],
+     "console.log(require.main === module, require('fs').realpathSync(__filename) === __filename)",
+     b"true true\n"),
+    (["ruby"], "puts __FILE__ == $0, File.realpath(__FILE__) == File.expand_path(__FILE__)",
+     b"true\ntrue\n"),
     ([sys.executable], "import os\nprint(any('SANDBOX' in n for n in os.environ), 'õ')", "False õ\n".encode()),
     ([sys.executable], "", b""),
 ])
 def test_the_loader_starts_the_interpreter_on_the_code(interpreter, code, expected):
+    if shutil.which(interpreter[0]) is None:
+        pytest.skip(f"no {interpreter[0]} here")
     command, environment = python_sandbox.pack_code(interpreter, code)
-    done = subprocess.run([sys.executable, "-c", _STAND_IN + command[2], *command[3:]],
+    done = subprocess.run([sys.executable, *command[1:]],
                           env={"PATH": os.environ["PATH"], "PYTHONUTF8": "1", **environment},
                           capture_output=True, timeout=20)
     assert done.stdout == expected, done.stderr
+
+
+def test_the_code_goes_to_the_one_writable_folder():
+    """Docker keeps /dev/shm writable in a read-only container, and nothing else."""
+    source = Path(python_sandbox.__file__).read_text()
+    assert '_CODE_FILE = "/dev/shm/code"' in source
 
 
 def test_every_part_of_the_code_fits_in_one_variable():

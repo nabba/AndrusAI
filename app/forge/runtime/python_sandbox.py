@@ -52,17 +52,20 @@ if __name__ == "__main__":
 '''
 
 
-# Runs inside the sandbox: puts the code from the environment into a file that
-# exists only in memory, then starts the interpreter on it.
+# The one folder that is writable in a read-only container; it exists only in
+# memory. Node and Ruby need a file with a real path, so not /dev/fd.
+_CODE_FILE = "/dev/shm/code"
+
+# Runs inside the sandbox: puts the code from the environment into that file,
+# then starts the interpreter on it.
 _LOADER = """
 import base64, os, sys
 names = sorted(name for name in os.environ if name.startswith("SANDBOX_CODE_"))
 code = base64.b64decode("".join(os.environ.pop(name) for name in names))
-file = os.memfd_create("code", 0)
-with open(file, "wb", closefd=False) as writer:
+file, *interpreter = sys.argv[1:]
+with open(file, "wb") as writer:
     writer.write(code)
-os.lseek(file, 0, os.SEEK_SET)
-os.execvp(sys.argv[1], [*sys.argv[1:], f"/dev/fd/{file}"])
+os.execvp(interpreter[0], [*interpreter, file])
 """
 
 # Linux refuses a single environment variable above 128 KB.
@@ -78,7 +81,7 @@ def pack_code(interpreter: list[str], code: str) -> tuple[list[str], dict[str, s
     encoded = base64.b64encode(code.encode()).decode()
     chunks = [encoded[i:i + _CHUNK] for i in range(0, len(encoded), _CHUNK)]
     environment = {f"SANDBOX_CODE_{n:03}": chunk for n, chunk in enumerate(chunks)}
-    return ["python3", "-c", _LOADER, *interpreter], environment
+    return ["python3", "-c", _LOADER, _CODE_FILE, *interpreter], environment
 
 
 def run_python_sandbox(

@@ -43,7 +43,10 @@ services:
     environment:
       DOCKER_BROKER_UPSTREAM: http://docker-proxy:2375
       DOCKER_BROKER_LISTEN: 0.0.0.0:2375
-      # DOCKER_BROKER_IMAGE_ALLOWLIST: botarmy-evolver,crewai-sandbox  # default
+      # Compose fills this in: the name that tells installations on one Docker apart.
+      DOCKER_BROKER_OWNER: ${COMPOSE_PROJECT_NAME}
+      # From .env; empty means botarmy-evolver,crewai-sandbox.
+      DOCKER_BROKER_IMAGE_ALLOWLIST: ${DOCKER_BROKER_IMAGE_ALLOWLIST:-}
     depends_on:
       - docker-proxy
     networks:

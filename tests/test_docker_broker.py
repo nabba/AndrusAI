@@ -16,11 +16,17 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from app.docker_broker import server as broker_server
-from app.docker_broker.policy import OWN_LABEL, Refused, clean_create_body
+from app.docker_broker.policy import Refused, clean_create_body
 
 REPO = Path(__file__).resolve().parent.parent
 CREATED = "a" * 64
 FOREIGN = "b" * 64
+OWN_LABEL = "botarmy.docker-broker"
+
+
+@pytest.fixture(autouse=True)
+def installation(monkeypatch) -> None:
+    monkeypatch.setenv("DOCKER_BROKER_OWNER", "crewai-team")
 
 
 def _evolver_body() -> dict:
@@ -43,7 +49,7 @@ def _evolver_body() -> dict:
 
 def _marked_evolver_body() -> dict:
     """The same body as Docker gets it: with the filter's own label."""
-    return {**_evolver_body(), "Labels": {"app": "botarmy-evolver", OWN_LABEL: "yes"}}
+    return {**_evolver_body(), "Labels": {"app": "botarmy-evolver", OWN_LABEL: "crewai-team"}}
 
 
 # ── What a container may look like ───────────────────────────────────────────
@@ -130,6 +136,7 @@ def test_the_image_list_can_be_changed(monkeypatch):
 class _FakeDocker(BaseHTTPRequestHandler):
     seen: list[tuple[str, str, bytes, dict[str, str]]] = []
     labels: dict[str, dict[str, str]] = {}  # of the containers created here
+    refused_removals = 0
 
     def log_message(self, *args: object) -> None:
         pass
@@ -146,12 +153,16 @@ class _FakeDocker(BaseHTTPRequestHandler):
             query = parse_qs(urlparse(self.path).query)
             wanted = json.loads(query["filters"][0])["label"]
             answer = [{"Id": name} for name, labels in _FakeDocker.labels.items()
-                      if query.get("all") == ["1"] and set(wanted) <= set(labels)]
+                      if query.get("all") == ["1"]
+                      and set(wanted) <= {f"{key}={value}" for key, value in labels.items()}]
         elif path.endswith("/containers/json"):
             answer = [{"Id": FOREIGN, "Names": ["/gateway"], "Labels": {"secret": "x"}}]
         elif path.endswith(f"/{FOREIGN}/json"):
             answer = {"Id": FOREIGN, "Config": {"Env": ["PASSWORD=x"]},
                       "HostConfig": {"Memory": 7, "Binds": ["/x"]}}
+        elif self.command == "DELETE" and _FakeDocker.refused_removals:
+            _FakeDocker.refused_removals -= 1
+            status, answer = 500, {"message": "try later"}
         elif self.command == "DELETE":
             status, answer = 204, None
         payload = b"" if answer is None else json.dumps(answer).encode()
@@ -274,23 +285,33 @@ def test_a_body_without_a_plain_length_is_refused(broker):
     assert _FakeDocker.seen == []
 
 
-def test_a_restart_removes_what_the_last_run_started(broker, monkeypatch):
+def test_a_restart_finds_only_what_this_installation_started(broker, monkeypatch):
     _ask(broker, "POST", "/containers/create", _evolver_body())
+    _FakeDocker.labels["d" * 64] = {OWN_LABEL: "crewai-team-copy"}
     _FakeDocker.labels[FOREIGN] = {"app": "botarmy-evolver"}
-    _FakeDocker.seen.clear()
 
     # The filter starts again while Docker is still out of reach.
     docker = broker_server.os.environ["DOCKER_BROKER_UPSTREAM"]
     monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", "http://127.0.0.1:1")
     monkeypatch.setattr(broker_server.time, "sleep",
                         lambda _: monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", docker))
-    broker_server._remove_leftovers()
-    assert [(method, path) for method, path, _, _ in _FakeDocker.seen][1:] == [
-        ("DELETE", f"/containers/{CREATED}?force=1")]
+    assert broker_server._find_leftovers() == [CREATED]
 
 
-def test_leftovers_go_before_new_containers_can_start(monkeypatch):
-    order: list[str] = []
+def test_leftovers_are_removed_even_if_docker_refuses_at_first(broker, monkeypatch):
+    pauses: list[float] = []
+    monkeypatch.setattr(broker_server.time, "sleep", pauses.append)
+    monkeypatch.setattr(_FakeDocker, "refused_removals", 2)
+    broker_server._remove_leftovers([CREATED, FOREIGN])
+    # Both are refused once, then both go.
+    assert [(method, path) for method, path, _, _ in _FakeDocker.seen] == [
+        ("DELETE", f"/containers/{name}?force=1") for name in (CREATED, FOREIGN) * 2]
+    assert len(pauses) == 1
+
+
+def test_leftovers_are_found_before_new_containers_can_start(monkeypatch):
+    order: list[object] = []
+    removed = threading.Event()
 
     class _Server:
         def __init__(self, *args: object) -> None:
@@ -301,9 +322,14 @@ def test_leftovers_go_before_new_containers_can_start(monkeypatch):
         def server_close(self) -> None: ...
 
     monkeypatch.setattr(broker_server, "ThreadingHTTPServer", _Server)
-    monkeypatch.setattr(broker_server, "_remove_leftovers", lambda: order.append("remove"))
+    monkeypatch.setattr(broker_server, "_find_leftovers", lambda: order.append("find") or [CREATED])
+    monkeypatch.setattr(broker_server, "_remove_leftovers",
+                        lambda containers: containers == [CREATED] and removed.set())
     assert broker_server.main() == 0
-    assert order == ["remove", "listen"]
+    assert order == ["find", "listen"] and removed.wait(5)
+
+    monkeypatch.setenv("DOCKER_BROKER_OWNER", "")
+    assert broker_server.main() == 1 and len(order) == 2, "never without a name"
 
 
 def test_docker_out_of_reach_is_an_error_not_an_opening(broker, monkeypatch):
@@ -312,6 +338,14 @@ def test_docker_out_of_reach_is_an_error_not_an_opening(broker, monkeypatch):
 
 
 # ── The filter has to be the only way ────────────────────────────────────────
+
+def test_compose_gives_the_filter_its_name_and_the_image_list():
+    yaml = pytest.importorskip("yaml")
+    services = yaml.safe_load((REPO / "docker-compose.yml").read_text())["services"]
+    settings = services["docker-broker"]["environment"]
+    assert settings["DOCKER_BROKER_OWNER"] == "${COMPOSE_PROJECT_NAME}"
+    assert settings["DOCKER_BROKER_IMAGE_ALLOWLIST"] == "${DOCKER_BROKER_IMAGE_ALLOWLIST:-}"
+
 
 def test_compose_leaves_the_filter_as_the_only_way_to_docker():
     yaml = pytest.importorskip("yaml")

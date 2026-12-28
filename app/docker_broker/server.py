@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from http.client import HTTPConnection
@@ -28,11 +29,11 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 from app.docker_broker.policy import (
-    OWN_LABEL,
     Refused,
     clean_create_body,
     image_allowlist,
     is_allowed_image,
+    own_label,
 )
 
 logger = logging.getLogger("docker_broker")
@@ -66,7 +67,7 @@ _OWN_CONTAINER_CALLS: dict[tuple[str, str | None], frozenset[str]] = {
 }
 
 # Ids of the containers this filter created and nobody removed yet. Empty after a
-# restart, which is right: _remove_leftovers has then removed the earlier ones.
+# restart: _remove_leftovers takes care of the earlier ones.
 _own_containers: set[str] = set()
 
 
@@ -104,29 +105,44 @@ def _ask_docker(method: str, target: str, body: bytes | None = None) -> tuple[in
         connection.close()
 
 
-def _remove_leftovers() -> None:
-    """Remove the containers that an earlier run of the filter started.
+def _find_leftovers() -> list[str]:
+    """Return the containers that an earlier run of this filter started.
 
-    Their callers lost them when the filter stopped, so nobody else would stop
-    them. Waits until Docker answers; without Docker the filter has no use.
+    Waits until Docker answers; without Docker the filter has no use.
     """
-    marked = urlencode({"all": "1", "filters": json.dumps({"label": [OWN_LABEL]})})
+    query = urlencode({"all": "1", "filters": json.dumps({"label": ["=".join(own_label())]})})
     while True:
         try:
-            status, _, answer = _ask_docker("GET", f"/containers/json?{marked}")
-            if status != 200:
-                raise ValueError(f"Docker answered {status}")
-            leftovers = [item["Id"] for item in json.loads(answer)]
-            break
+            status, _, answer = _ask_docker("GET", f"/containers/json?{query}")
+            if status == 200:
+                return [item["Id"] for item in json.loads(answer)]
+            logger.warning("waiting for Docker: it answered %s", status)
         except Exception as exc:
             logger.warning("waiting for Docker: %s", exc)
-            time.sleep(_RETRY_SECONDS)
-    for container in leftovers:
-        try:
-            status = _ask_docker("DELETE", f"/containers/{container}?force=1")[0]
-            logger.info("leftover container %s: Docker answered %s", container[:12], status)
-        except Exception as exc:
-            logger.warning("leftover container %s not removed: %s", container[:12], exc)
+        time.sleep(_RETRY_SECONDS)
+
+
+def _remove_leftovers(containers: list[str]) -> None:
+    """Remove these containers, trying again until all are gone.
+
+    Their callers lost them when the filter stopped, so nobody else will.
+    """
+    pause = _RETRY_SECONDS
+    while True:
+        remaining = []
+        for container in containers:
+            try:
+                answer: object = _ask_docker("DELETE", f"/containers/{container}?force=1")[0]
+            except Exception as exc:
+                answer = exc
+            if answer not in (204, 404):
+                logger.warning("leftover container %s not removed yet: %s", container[:12], answer)
+                remaining.append(container)
+        if not remaining:
+            return
+        containers = remaining
+        time.sleep(pause)
+        pause = min(pause * 2, 300)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -214,7 +230,11 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s docker_broker %(levelname)s %(message)s",
     )
-    _remove_leftovers()  # before new containers can start
+    if not os.environ.get("DOCKER_BROKER_OWNER"):
+        logger.error("DOCKER_BROKER_OWNER must name this installation")
+        return 1
+    leftovers = _find_leftovers()  # before new containers can start
+    threading.Thread(target=_remove_leftovers, args=(leftovers,), daemon=True).start()
     host, _, port = os.environ.get("DOCKER_BROKER_LISTEN", "0.0.0.0:2375").rpartition(":")
     server = ThreadingHTTPServer((host or "0.0.0.0", int(port)), _Handler)
     logger.info("docker-broker listening on %s:%s, Docker at %s:%d, images: %s",
