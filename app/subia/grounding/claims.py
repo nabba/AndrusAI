@@ -11,6 +11,7 @@ import re
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from itertools import combinations
 from typing import Any, Optional
 
 from .notation import (
@@ -174,8 +175,19 @@ def forms_of(subject: str, text: str) -> set[str]:
 
 
 def same_company(one: str, other: str) -> bool:
-    """Whether two forms can be of one company. Without one it can be any."""
-    return not (one and other) or not set(one.split()).isdisjoint(other.split())
+    """Whether two forms can be of one company. Without one it can be any, but
+    "SoftBank Group Corp." is not "SoftBank Corp."."""
+    if not (one and other):
+        return True
+    (group, legal), (other_group, other_legal) = (
+        ("group" in form.split(), set(form.split()) - {"group"}) for form in (one, other))
+    return group == other_group and (
+        not (legal and other_legal) or not legal.isdisjoint(other_legal))
+
+
+def is_one_company(forms: Iterable[str]) -> bool:
+    """Whether all the forms can be of one company."""
+    return all(same_company(one, other) for one, other in combinations(set(forms), 2))
 
 
 # "Apple Inc.", "Enel S.p.A.", "J.P. Morgan", "E.ON", "Novo Nordisk A/S", "Booking.com".
@@ -326,9 +338,9 @@ def named(claim: FactualClaim) -> str:
     if claim.topic_hint == "share_price":
         before = [word for word in words if _IS_QUALIFIER.fullmatch(word)]
         words = [*before, "share price", *(word for word in words if word not in before)]
-    form = claim.form.split(" ")[0]
-    form = form.capitalize() if form in ("group", "corp", "inc", "ltd") else form.upper()
-    return " ".join(word for word in (whose, form, *words) if word)
+    forms = [form.capitalize() if form in ("group", "corp", "inc", "ltd") else form.upper()
+             for form in claim.form.split()]
+    return " ".join([whose, *forms, *words])
 
 
 def plain_words(text: str) -> str:
@@ -515,7 +527,7 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     forms = next((found for text in [*texts, question]
                   if (found := forms_of(subject, text))), {""})
     form = max(forms, key=len)
-    if not all(same_company(form, other) for other in forms):
+    if not is_one_company(forms):
         return None
     # Said without a day, it is about the day it is said.
     return Figure(*about, subject, day or today().isoformat(), form)

@@ -10,13 +10,15 @@ import importlib
 import json
 import sqlite3
 import time
+from datetime import date
 from typing import Any, Callable
 
 import pytest
 
 import app.control_plane.db as db
 from app.subia.belief.store import BeliefStore
-from app.subia.grounding.belief_adapter import Phase2BeliefAdapter
+from app.subia.grounding import notation
+from app.subia.grounding.belief_adapter import InMemoryBeliefAdapter, Phase2BeliefAdapter
 from app.subia.grounding.notation import amounts_in, same_amount
 from app.subia.grounding.pipeline import GroundingPipeline, GroundingPipelineConfig
 from app.subia.grounding.rewriter import GroundingDecision
@@ -201,7 +203,9 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     ("SoftBank Corp.", "SoftBank Group", False), ("SoftBank Group", "SoftBank Corp.", False),
     ("Porsche AG", "Porsche SE", False), ("Tallink Grupp AS", "Tallink", True),
     ("Tallink", "Tallink Grupp", True), ("Tallink Grupp", "Tallink Group AS", True),
-    ("Apple Inc.", "Apple", True),
+    ("Apple Inc.", "Apple", True), ("SoftBank Group Corp.", "SoftBank Corp.", False),
+    ("SoftBank Corp.", "SoftBank Group Corp.", False),
+    ("SoftBank Group Corp.", "SoftBank Group", True),
 ])
 def test_a_group_is_not_the_company_that_it_owns(beliefs, pipeline, one, other, same):
     """Most companies are called with and without "Group"."""
@@ -219,9 +223,74 @@ def test_a_group_is_not_the_company_that_it_owns(beliefs, pipeline, one, other, 
         assert "€210" not in wrong.text
 
 
+PRICE = "{} share price was {} on April 14, 2022."
+
+
+@pytest.fixture(params=["database", "memory"])
+def either_pipeline(request, beliefs, pipeline) -> Callable[..., GroundingPipeline]:
+    """On the real belief store, and on the stand-in for it."""
+    in_memory = InMemoryBeliefAdapter()
+
+    def build(audit: list | None = None) -> GroundingPipeline:
+        built = pipeline(audit)
+        if request.param == "memory":
+            built.beliefs = built.capture._beliefs = in_memory
+        return built
+    return build
+
+
+def test_two_companies_of_one_name_each_keep_their_correction(either_pipeline, monkeypatch):
+    monkeypatch.setattr(notation, "today", lambda: date(2026, 4, 20))
+
+    def price(company: str, value: str) -> GroundingDecision:
+        return either_pipeline().check_egress(PRICE.format(company, value)).decision
+
+    _teach(either_pipeline, PRICE.format("Porsche AG", "€80"), "actually it's €85")
+    _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
+    _teach(either_pipeline, PRICE.format("Porsche SE", "€65"), "actually it's €66")
+
+    assert price("Porsche AG", "€85") == price("Porsche SE", "€66") == GroundingDecision.ALLOW
+    assert price("Porsche AG", "€66") == price("Porsche SE", "€85") == GroundingDecision.BLOCK
+    assert price("Porsche SE", "€65") == GroundingDecision.BLOCK
+
+    # Without "AG" or "SE" it is either.
+    assert price("Porsche", "€85") == price("Porsche", "€70") == GroundingDecision.ESCALATE
+    for company, value, blocked in ("Porsche AG", "€85", False), ("Porsche SE", "€85", True), (
+            "Porsche", "€85", False), ("Porsche", "€70", False):
+        decision = either_pipeline().check_egress(
+            f"{company} share price was {value} four years ago.").decision
+        assert (decision == GroundingDecision.BLOCK) == blocked
+    finding = _teach(either_pipeline, PRICE.format("Porsche", "€70"), "actually it's €71")[0]
+    assert "NOT SAVED" in finding and "several companies" in finding
+    assert price("Porsche AG", "€85") == price("Porsche SE", "€66") == GroundingDecision.ALLOW
+
+
+def test_a_correction_with_group_replaces_the_one_without(either_pipeline):
+    for company, value in ("Tallink", "€0.61"), ("Tallink Grupp AS", "€0.62"), (
+            "Tallink", "€0.595"):
+        assert "NOT SAVED" not in _teach(
+            either_pipeline, PRICE.format(company, "€0.65"), f"actually it's {value}")[0]
+        for name in "Tallink", "Tallink Grupp", "Tallink Grupp AS":
+            assert value in either_pipeline().check_egress(PRICE.format(name, "€0.65")).text
+
+
+def test_an_answer_with_two_companies_of_one_name_does_not_say_which(beliefs, pipeline):
+    said = (PRICE.format("SoftBank Corp.", "€12") + " "
+            + PRICE.format("SoftBank Group Corp.", "€40"))
+
+    assert "NOT SAVED" in _teach(pipeline, said, "actually it's €41")[0]
+    assert "NOT SAVED" not in _teach(
+        pipeline, said, "No, the SoftBank Group Corp. share price was €41 on April 14, 2022.")[0]
+
+    checked = pipeline().check_egress(said)
+    assert "€41" in checked.text and "€12" not in checked.text
+
+
 @pytest.mark.parametrize("said, first, then", [
     (SAID, "€0.595", "€0.61"),
     ("Tallink Grupp AS average share price was €0.65 on April 14, 2022.", "€0.595", "€0.61"),
+    ("SoftBank Group Corp. share price was €40 on April 14, 2022.", "€41", "€42"),
+    ("Porsche AG share price was €80 on April 14, 2022.", "€85", "€86"),
     ("The share price of Bank of China was €0.40 on April 14, 2022.", "€0.45", "€0.46"),
     ("Tallink's net profit was €10 million in Q3 2024.", "€12 million", "€13 million"),
     ("Tallinna Sadam profit before tax was €10 million in Q3 2024.", "€12 million", "€13 million"),

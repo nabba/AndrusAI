@@ -21,7 +21,8 @@ from typing import Optional
 
 from .belief_adapter import BeliefAdapter
 from .claims import (
-    Figure, names_someone, plain_words, without_dots_in_names, without_topics)
+    Figure, is_one_company, names_someone, plain_words, same_company, without_dots_in_names,
+    without_topics)
 from .notation import (
     ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
     equal_amounts, far_apart, same_amount, whole_amount)
@@ -275,7 +276,8 @@ def _is_called_wrong_elsewhere(message: str, value: tuple[int, int]) -> bool:
 
 def _repeats_the_answer(figure: Figure, value: str, prior_response: str) -> bool:
     from .claims import figures_of
-    return any(said == figure and equal_amounts(amount[0], value)
+    return any(said == figure and same_company(said.form, figure.form)
+               and equal_amounts(amount[0], value)
                for amount, said in figures_of(prior_response))
 
 
@@ -549,6 +551,11 @@ class CorrectionCapture:
                     "url": correction.suggested_source_url or "",
                     "form": correction.form,
                 }]
+                forms = {belief.form for belief in self._beliefs.find_all(key)
+                         if same_company(correction.form, belief.form)}
+                if not is_one_company(forms):
+                    refused = "there are corrections for several companies of that name"
+                    raise ValueError(refused)
                 surviving = self._beliefs.upsert(
                     key, correction.normalized_value, evidence,
                     confidence=0.9,

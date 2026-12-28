@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter, GroundedBelief
-from .claims import FactualClaim, same_company
+from .claims import FactualClaim, is_one_company, same_company
 from .notation import ABOUT, days_in, same_amount
 from .source_registry import SourceRegistry
 
@@ -63,11 +63,11 @@ def _about(claim: FactualClaim) -> str:
     return about
 
 
-def _same_company(claim: FactualClaim, belief: GroundedBelief) -> bool:
-    """The key has no "Group" or "Corp.": most companies are called with and
-    without it."""
-    return all(same_company(claim.form, source.get("form", ""))
-               for source in belief.evidence_sources if isinstance(source, dict))
+def _about_company(form: str, beliefs: list[GroundedBelief]) -> list[GroundedBelief]:
+    """Those about the company of this form. None when it can be several:
+    "Porsche" when there is a price of "Porsche AG" and one of "Porsche SE"."""
+    found = [belief for belief in beliefs if same_company(form, belief.form)]
+    return found if is_one_company(belief.form for belief in found) else []
 
 
 def _belief_for(
@@ -81,21 +81,21 @@ def _belief_for(
     if not (claim.topic_hint and claim.subject):
         return None
     if not claim.day.startswith(ABOUT):
-        belief = belief_adapter.find(topic_key_for(claim))
-        return belief if belief and _same_company(claim, belief) else None
+        return next(iter(_about_company(
+            claim.form, belief_adapter.find_all(topic_key_for(claim)))), None)
     # "4 years ago": the belief of the nearest day, if there is one near it.
     meant = date.fromisoformat(claim.day.removeprefix(ABOUT))
-    near = []
-    for belief in belief_adapter.find_all_days(_about(claim)):
-        if not _same_company(claim, belief):
-            continue
+
+    def distance(belief: GroundedBelief) -> int:
         try:
             day = date.fromisoformat(belief.topic_key.partition("::")[2])
         except ValueError:
-            continue     # about a longer time, or no day at all
-        near.append((abs((day - meant).days), belief))
-    distance, belief = min(near, key=lambda entry: entry[0], default=(None, None))
-    return belief if belief and distance <= _NEAR_DAYS else None
+            return _NEAR_DAYS + 1     # about a longer time, or no day at all
+        return abs((day - meant).days)
+
+    near = [belief for belief in belief_adapter.find_all_days(_about(claim))
+            if distance(belief) <= _NEAR_DAYS]
+    return min(_about_company(claim.form, near), key=distance, default=None)
 
 
 def decide_for_claim(

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
 
+from .claims import same_company
+
 logger = logging.getLogger(__name__)
 
 
@@ -26,6 +28,13 @@ class GroundedBelief:
     status: str = "ACTIVE"              # mirrors Belief.belief_status
     formed_at: str = ""
 
+    @property
+    def form(self) -> str:
+        """Of the company, e.g. "group". The key is without it: most companies
+        are called with and without "Group"."""
+        return next((source["form"] for source in self.evidence_sources
+                     if isinstance(source, dict) and source.get("form")), "")
+
     def is_verified(self, *, min_confidence: float = 0.5) -> bool:
         return (
             self.status == "ACTIVE"
@@ -36,6 +45,11 @@ class GroundedBelief:
 
 class BeliefAdapter(Protocol):
     def find(self, topic_key: str) -> Optional[GroundedBelief]: ...
+    def find_all(self, topic_key: str) -> list[GroundedBelief]:
+        """The active beliefs under this key, newest first. There is more than
+        one when companies share a name: "Porsche AG" and "Porsche SE"."""
+        ...
+
     def find_all_days(self, about: str) -> list[GroundedBelief]:
         """The active beliefs about a figure, of any day, newest first."""
         ...
@@ -49,7 +63,16 @@ class BeliefAdapter(Protocol):
         confidence: float = 0.7,
     ) -> GroundedBelief: ...
     def retract(self, belief_id: str, reason: str) -> bool: ...
-    def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int: ...
+    def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
+        """Mark the other beliefs under this key as replaced, if they are about
+        the same company."""
+        ...
+
+
+def _of_the_same_company(beliefs: list[GroundedBelief], belief_id: str) -> list[GroundedBelief]:
+    """Those that are about the company of one of them, that one included."""
+    return [belief for one in beliefs if one.belief_id == belief_id
+            for belief in beliefs if same_company(belief.form, one.form)]
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -69,6 +92,10 @@ class InMemoryBeliefAdapter:
             if b and b.status == "ACTIVE":
                 return b
         return None
+
+    def find_all(self, topic_key: str) -> list[GroundedBelief]:
+        return [b for bid in reversed(self._by_key.get(topic_key, []))
+                if (b := self._by_id[bid]).status == "ACTIVE"]
 
     def find_all_days(self, about: str) -> list[GroundedBelief]:
         return sorted(
@@ -108,15 +135,11 @@ class InMemoryBeliefAdapter:
         return True
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
-        n = 0
-        for bid in list(self._by_key.get(topic_key, [])):
-            if bid == surviving_id:
-                continue
-            b = self._by_id.get(bid)
-            if b and b.status == "ACTIVE":
-                b.status = "SUPERSEDED"
-                n += 1
-        return n
+        others = [belief for belief in _of_the_same_company(
+            self.find_all(topic_key), surviving_id) if belief.belief_id != surviving_id]
+        for belief in others:
+            belief.status = "SUPERSEDED"
+        return len(others)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -165,7 +188,11 @@ class Phase2BeliefAdapter:
 
     def find(self, topic_key: str) -> Optional[GroundedBelief]:
         """The newest active belief under exactly this key."""
-        return next(iter(self._all(topic_key, any_date=False)), None)
+        return next(iter(self.find_all(topic_key)), None)
+
+    def find_all(self, topic_key: str) -> list[GroundedBelief]:
+        """The active beliefs under exactly this key, newest first."""
+        return self._all(topic_key, any_date=False)
 
     def find_all_days(self, about: str) -> list[GroundedBelief]:
         """The active beliefs about a figure, of any day, newest first."""
@@ -196,8 +223,10 @@ class Phase2BeliefAdapter:
             return False
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
-        """Mark all beliefs under this key but the newest as replaced. That is
-        the surviving one, unless a later one was stored in the meantime."""
+        """Mark all beliefs under this key about this company but the newest as
+        replaced. That is the surviving one, unless a later one was stored in
+        the meantime."""
         if self._store is None:
             return 0
-        return self._store.supersede_facts(topic_key)
+        return self._store.supersede_facts([belief.belief_id for belief in
+            _of_the_same_company(self.find_all(topic_key), surviving_id)])
