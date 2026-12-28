@@ -11,7 +11,7 @@ import re
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from itertools import combinations
+from itertools import combinations, takewhile
 from typing import Any, Optional
 
 from .notation import (
@@ -161,17 +161,10 @@ def forms_of(subject: str, text: str) -> set[str]:
     """What follows the name of a company in a text: "group_as" for "Tallink
     Grupp AS". One entry for every way it is written there."""
     name = r"[\s-]+".join(map(re.escape, subject.split("_")))
-    found = set()
-    for match in re.finditer(rf"\b{name}((?:\s+[A-Z][A-Za-z]*\b){{1,3}})", text,
-                             re.IGNORECASE):
-        forms = []
-        for word in match[1].split():
-            if not word[0].isupper() or word.lower() not in _FORMS:
-                break
-            forms.append(_FORMS[word.lower()])
-        if forms:
-            found.add(full_form(forms))
-    return found
+    said = re.finditer(rf"\b{name}((?:\s+(?:{'|'.join(_FORMS)})\b)+)", text, re.IGNORECASE)
+    found = {full_form(_FORMS[word.lower()] for word in takewhile(
+        lambda word: word[0].isupper(), match[1].split())) for match in said}
+    return found - {""}
 
 
 def full_form(forms: Iterable[str]) -> str:
@@ -238,6 +231,17 @@ def _starts_a_sentence(text: str, name_before: str) -> bool:
 # How far around a topic word its company and its qualifiers can be. Reading on
 # to the ends of a long text for every one of them would take seconds.
 _AROUND = 400
+_GAP = re.compile(r"[^\S\n]{5,}")      # four spaces can be what is left of a day
+
+
+def _just_before(text: str, position: int) -> str:
+    near = text[max(0, position - _AROUND):position]
+    return _GAP.sub(" " * 4, text[:position])[-_AROUND:] if _GAP.search(near) else near
+
+
+def _just_after(text: str, position: int) -> str:
+    near = text[position:position + _AROUND]
+    return _GAP.sub(" " * 4, text[position:])[:_AROUND] if _GAP.search(near) else near
 
 
 def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
@@ -245,14 +249,14 @@ def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
     text = re.sub(r"\([^()]*\)", " ", text or "")
     for pattern, topic in _TOPIC_HINTS:
         for match in pattern.finditer(text):
-            before = text[max(0, match.start() - _AROUND):match.start()]
+            before = _just_before(text, match.start())
             detail = _QUALIFIER_AFTER.match(text, match.end())
             measure = " ".join((
                 *_qualifiers_before(before),
                 "" if topic == "share_price" else match[0],
                 detail[1] if detail else ""))
             yield (topic, "_".join(measure.lower().split()),
-                   before, text[(detail or match).end():][:_AROUND])
+                   before, _just_after(text, (detail or match).end()))
 
 
 def _qualifiers_before(before: str) -> list[str]:
@@ -604,9 +608,14 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
         for text in texts)
 
 
-# "€0.30 adjusted for the split", "€5 million (net)".
+# "€0.30 adjusted for the split", "€5 million (net)", "€0.30 on average", but not
+# "€0.30, with average volume", "after tax changes" or "above the average".
 _SAID_LATER = re.compile(
-    r"\b(?:(?:un)?adjusted|net|gross|pre-tax|(?:before|after)\s+(?:tax|interest)|average)\b",
+    r"\b(?:(?:un)?adjusted"
+    r"|(?:pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross"
+    r"|(?<!from the )(?<!than the )(?<!above the )(?<!below the )(?<!to the )average)"
+    r"(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
+    r"|and|or|but|while|when|basis|terms|figures?|prices?|values?)\b)\w))\b",
     re.IGNORECASE)
 
 

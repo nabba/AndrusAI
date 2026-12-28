@@ -214,6 +214,11 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     both = SAID + " Tallink net profit was €10 million in Q3 2024."
     assert "0.595" in pipeline().check_egress(both).text
 
+    for what_else in ("with average volume rising", "and net debt fell", "at gross margins of 5%",
+                      "up 3% from the average", "after tax changes", "before interest rates rose"):
+        said = f"Tallink share price was €0.65 on April 14, 2022, {what_else}."
+        assert "0.595" in pipeline().check_egress(said).text
+
 
 @pytest.mark.parametrize("one, other, same", [
     ("SoftBank Corp.", "SoftBank Group", False), ("SoftBank Group", "SoftBank Corp.", False),
@@ -330,6 +335,30 @@ def test_corrections_at_the_same_time_leave_each_other_alone(either_pipeline, mo
             PRICE.format(company, "€71")).decision == GroundingDecision.BLOCK
     assert either_pipeline().check_egress(
         PRICE.format("Porsche", "€71")).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("companies", [
+    "Porsche AG and Porsche SE", "Porsche SE and Porsche AG", "Porsche AG Porsche SE",
+])
+def test_two_companies_of_one_name_in_a_sentence_are_two(beliefs, pipeline, companies):
+    for company, value in ("Porsche AG", "€85"), ("Porsche SE", "€65"):
+        _teach(pipeline, PRICE.format(company, "€80"), f"actually it's {value}")
+
+    for value in "€85", "€65":
+        assert pipeline().check_egress(
+            PRICE.format(companies, value)).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("gap", [" " * 401, "\t" * 401, " " * 30])
+def test_a_gap_does_not_hide_what_figure_it_is(beliefs, pipeline, gap):
+    _teach(pipeline, SAID, "actually it's €0.60")
+
+    for said in (f"Adjusted{gap}Tallink share price was €0.60 on April 14, 2022.",
+                 f"The share price of{gap}Nordea was €0.60 on April 14, 2022.",
+                 f"Nordea{gap}share price was €0.60 on April 14, 2022."):
+        assert pipeline().check_egress(said).decision == GroundingDecision.ESCALATE
+    assert pipeline().check_egress(
+        f"Tallink{gap}share price was €0.60 on April 14, 2022.").decision == GroundingDecision.ALLOW
 
 
 @pytest.mark.parametrize("draft, decision", [
