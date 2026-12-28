@@ -296,16 +296,16 @@ def lesson_statuses(record_ids: list[str]) -> dict[str, str]:
     """The status of each lesson that the index has.
 
     It is the one that counts. The passage of a lesson keeps the status it was
-    stored with when the lesson is replaced or withdrawn.
+    stored with when the lesson is replaced or withdrawn. That can be the work
+    of a worker process, and still be on the way to the index.
     """
+    from app.memory.library_store import rows_now
+
     col = _get_records_collection()
     if col is None or not record_ids:
         return {}
-    found = col.get(ids=record_ids, include=["metadatas"])
-    return {
-        record_id: (labels or {}).get("status", "")
-        for record_id, labels in zip(found["ids"], found["metadatas"])
-    }
+    return {record_id: labels.get("status", "") for record_id, (_, labels)
+            in rows_now("memory", col, record_ids).items()}
 
 
 def list_records(

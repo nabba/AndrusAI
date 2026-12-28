@@ -61,7 +61,7 @@ logger = logging.getLogger(__name__)
 
 
 _CHROMADB_MANAGER_PATH = "app/memory/chromadb_manager.py"
-# On a collection that was moved: the plan that did it.
+# On a collection that was moved, and on its archive: the plan that did it.
 _MOVED_BY = "moved_by"
 # Between the name of a collection and the time in the name of its archive.
 _ARCHIVE = "__archive_"
@@ -368,12 +368,12 @@ def _find(client: Any, name: str) -> Any | None:
         return None
 
 
-def _last_archive(client: Any, name: str) -> Any | None:
-    """The newest archive of the collection, or None if there is none."""
-    return max(
+def _archive_of(client: Any, name: str, plan_id: str) -> Any | None:
+    """An archive of the collection that this move has made, or None."""
+    return next(
         (collection for collection in client.list_collections()
-         if collection.name.startswith(f"{name}{_ARCHIVE}")),
-        key=lambda collection: collection.name, default=None)   # ends in a time
+         if collection.name.startswith(f"{name}{_ARCHIVE}")
+         and (collection.metadata or {}).get(_MOVED_BY) == plan_id), None)
 
 
 def _copy(source: Any, destination: Any, batch: int = 500) -> int:
@@ -447,7 +447,7 @@ def _swap(plan: plan_mod.MigrationPlan) -> CutoverApplyResult:
     archived: list[str] = []
     rows_swapped = 0
     skipped_already_swapped: list[str] = []
-    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     try:
         for target in plan.targets:
             if target.kind != "chromadb":
@@ -464,11 +464,16 @@ def _swap(plan: plan_mod.MigrationPlan) -> CutoverApplyResult:
 
             live = _find(client, col_name)
             shadow = _find(client, shadow_name)
-            # Cut off after the live one was deleted: its archive has them too.
-            before = _last_archive(client, col_name) if live is None else live
-            labels = dict((before.metadata if before else None) or collection_options(
-                target.kb or "memory", col_name).get("metadata", {}))
-            replaced = labels.get(_MOVED_BY) == plan.plan_id
+            replaced = live is not None and (
+                live.metadata or {}).get(_MOVED_BY) == plan.plan_id
+            # If this was cut off after the live one was deleted, only its
+            # archive tells how it is searched. Whoever has looked for it since
+            # has made an empty one.
+            before = _archive_of(client, col_name, plan.plan_id) or live
+            labels = {
+                **((before.metadata if before else None) or collection_options(
+                    target.kb or "memory", col_name).get("metadata", {})),
+                _MOVED_BY: plan.plan_id}
 
             # The texts are always in two places, and the shadow goes last. So
             # a call that was cut off can be made again: while the shadow is
@@ -482,12 +487,11 @@ def _swap(plan: plan_mod.MigrationPlan) -> CutoverApplyResult:
 
             if live is not None:
                 if not replaced:
-                    _copy(live, client.create_collection(
-                        archive_name, metadata=labels or None))
+                    _copy(live, client.create_collection(archive_name, metadata=labels))
                     archived.append(archive_name)
                 client.delete_collection(col_name)
             rows_swapped += _copy(shadow, client.create_collection(
-                col_name, metadata={**labels, _MOVED_BY: plan.plan_id}))
+                col_name, metadata=labels))
             client.delete_collection(shadow_name)
 
             # Refresh manager caches so subsequent reads hit the new

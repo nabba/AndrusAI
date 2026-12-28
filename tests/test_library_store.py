@@ -456,8 +456,9 @@ def test_a_move_to_another_embedding_model_goes_on_where_it_stopped(
         _assert_notes(client.get_collection(name))
 
 
+@pytest.mark.parametrize("read_meanwhile", [False, True])
 def test_a_move_cut_off_before_the_new_collection_keeps_how_it_is_searched(
-        workspace, monkeypatch):
+        workspace, monkeypatch, read_meanwhile):
     """The memory of a single agent has no fixed name to know it by."""
     from app.memory.embedding_migration import cutover, dual_write, state
 
@@ -475,11 +476,29 @@ def test_a_move_cut_off_before_the_new_collection_keeps_how_it_is_searched(
         assert not cutover.post_apply_hook().ok
     assert "scope_agent_researcher" not in {
         collection.name for collection in move.client.list_collections()}
+    if read_meanwhile:  # whoever looks for it makes an empty one
+        move.client.get_or_create_collection("scope_agent_researcher")
 
     done = cutover.post_apply_hook()
 
     assert done.ok, done.error
     _assert_notes(move.client.get_collection("scope_agent_researcher"))
+
+
+def test_a_second_move_does_not_take_the_archive_of_the_first(workspace, monkeypatch):
+    from app.memory.embedding_migration import cutover, dual_write, state
+
+    name = "scope_agent_researcher"
+    move = _move(workspace, monkeypatch, DIM, [name])
+    move.client.create_collection(
+        f"{name}{cutover._ARCHIVE}20200101T000000Z", metadata={"moved_by": "earlier"})
+    dual_write.backfill_one_collection(name)
+    move.phase.phase = state.PHASE_CUTOVER
+
+    done = cutover.post_apply_hook()
+
+    assert done.ok, done.error
+    _assert_notes(move.client.get_collection(name))
 
 
 def test_a_second_move_at_the_same_time_is_refused(workspace, monkeypatch):
@@ -1272,6 +1291,35 @@ def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, 
         extra_where={"$and": [{"status": "active"}, {"skill_record_id": {"$ne": ""}}]})
     assert "a lesson about refunds" in {tip.text for tip in tips}
     assert "a replaced lesson about refunds" not in {tip.text for tip in tips}
+
+
+def test_a_lesson_that_a_worker_has_replaced_is_not_current(workspace, monkeypatch):
+    """Its new status can still be on the way to the index."""
+    from app.memory import kb_proxy
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillRecord
+
+    def save(record_id: str, status: str) -> None:
+        assert integrator.update_record(SkillRecord(
+            id=record_id, topic="refunds", content_markdown="", kb="episteme",
+            status=status))
+
+    for record_id in ("r1", "r2"):
+        save(record_id, "active")
+    with monkeypatch.context() as worker:
+        def no_answer(*_a: Any, **_k: Any) -> dict:
+            raise OSError("no answer")
+
+        worker.setattr(kb_proxy, "_internal_post", no_answer)
+        worker.setattr(workspace.manager, "get_client",
+                       lambda: kb_proxy._ProxyClient("memory"))
+        save("r1", "superseded")
+        for thread in threading.enumerate():
+            if thread.name.startswith("kb-replay-"):
+                thread.join(timeout=10)
+
+    assert integrator.lesson_statuses(["r1", "r2", "r3"]) == {
+        "r1": "superseded", "r2": "active"}
 
 
 def test_cutting_a_research_text_does_not_repeat_its_end():
