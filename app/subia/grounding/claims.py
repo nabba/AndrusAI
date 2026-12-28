@@ -129,7 +129,7 @@ _NOT_A_NAME = re.compile(
         |had|made|posted|reported|recorded|announced|consolidated|total
         |current|currently|historical|historically|latest|last|closing|real|actual|correct|right|old|new
         |yesterday|today|day|week|month|quarter|half|year|period
-        |however|meanwhile|also|then|so|yes|hi|hello|ok|sorry|correction
+        |however|meanwhile|also|then|so|yes|hi|hello|ok|sorry|correction|source
         |january|february|march|april|may|june|july|august|september|october|november|december
         |[qh]?\d+
     )""",

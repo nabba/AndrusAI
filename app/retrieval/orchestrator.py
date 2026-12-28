@@ -127,7 +127,8 @@ class RetrievalOrchestrator:
             return []
 
         if current_lessons_only:
-            raw_results = self._drop_outdated_lessons(raw_results)
+            from app.self_improvement.lessons import without_outdated
+            raw_results = without_outdated(raw_results)
 
         # Step 3: Deduplicate by text content hash.
         deduped = self._deduplicate(raw_results)
@@ -304,29 +305,6 @@ class RetrievalOrchestrator:
 
     # ── Internals ───────────────────────────────────────────────────────
 
-    @staticmethod
-    def _drop_outdated_lessons(results: list[dict]) -> list[dict]:
-        """Leave out lessons whose status in the index is not the one on their
-        passage, and those that the index does not have."""
-        def lesson(doc: dict) -> str:
-            return doc["metadata"].get("skill_record_id") or ""
-
-        lessons = sorted({lesson(doc) for doc in results} - {""})
-        if not lessons:
-            return results
-        try:
-            from app.self_improvement.integrator import lesson_statuses
-            statuses = lesson_statuses(lessons)
-        except Exception:
-            logger.warning("retrieval.orchestrator: lessons are left out, "
-                           "their index cannot be read", exc_info=True)
-            statuses = {}
-        return [
-            doc for doc in results
-            if not lesson(doc)
-            or statuses.get(lesson(doc)) == doc["metadata"].get("status")
-        ]
-
     def _parallel_retrieve(
         self,
         sub_queries: list[str],
@@ -405,7 +383,7 @@ class RetrievalOrchestrator:
                         "metadata": hit.get("metadata") or {},
                         "provenance": {"semantic_score": hit["score"]},
                     }
-                    for hit in library.query(
+                    for hit in getattr(library, "search_all", library.query)(
                         query, n,
                         where_filter=where_filter, min_score=min_score,
                     )

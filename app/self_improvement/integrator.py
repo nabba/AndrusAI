@@ -377,6 +377,9 @@ def search_skills_scored(query: str, n: int = 6) -> list[tuple[SkillRecord, floa
     nearest skills regardless of how irrelevant they actually are
     (the May 2026 weather-vs-forest contamination incident).
 
+    Only lessons that may be used in an answer: the active ones, without those
+    of transfer memory (see `app.self_improvement.lessons`).
+
     Falls back to `list_records()` (with distance 0.0) when the collection
     is a stub without `.query()` support, matching the prior `search_skills`
     behaviour during unit tests.
@@ -384,29 +387,36 @@ def search_skills_scored(query: str, n: int = 6) -> list[tuple[SkillRecord, floa
     col = _get_records_collection()
     if col is None:
         return []
+
+    def usable(records: list[SkillRecord]) -> list[SkillRecord]:
+        return [r for r in records if not r.provenance.get("transfer_scope")]
+
     try:
         if hasattr(col, "query"):
             from app.memory.chromadb_manager import embed
-            res = col.query(
-                query_embeddings=[embed(query)],
-                n_results=n,
-                include=["documents", "distances"],
-            )
-            docs = res.get("documents", [[]])[0]
-            dists = res.get("distances", [[]])[0]
-            if not dists:
-                dists = [0.0] * len(docs)
-        else:
-            return [(r, 0.0) for r in list_records(limit=n)]
+            vector, asked = embed(query), n
+            while True:
+                res = col.query(
+                    query_embeddings=[vector],
+                    n_results=asked,
+                    where={"status": "active"},
+                    include=["documents", "distances"],
+                )
+                docs = res.get("documents", [[]])[0]
+                dists = res.get("distances", [[]])[0] or [0.0] * len(docs)
+                found = {rec.id: (rec, float(dist)) for doc, dist in zip(docs, dists)
+                         if (rec := _record_from_doc(doc)) is not None}
+                kept = usable([rec for rec, _ in found.values()])
+                if len(kept) >= n or len(docs) < asked:
+                    break
+                asked *= 2      # those of transfer memory took the places
+            # What a worker process changed can still be on the way.
+            statuses = lesson_statuses([rec.id for rec in kept])
+            return [found[rec.id] for rec in kept
+                    if statuses.get(rec.id) == "active"][:n]
     except Exception:
-        return [(r, 0.0) for r in list_records(limit=n)]
-
-    out: list[tuple[SkillRecord, float]] = []
-    for doc, dist in zip(docs, dists):
-        rec = _record_from_doc(doc)
-        if rec is not None:
-            out.append((rec, float(dist)))
-    return out
+        logger.debug("search_skills_scored failed", exc_info=True)
+    return [(r, 0.0) for r in usable(list_records())[:n]]
 
 
 def search_skills(query: str, n: int = 6) -> list[SkillRecord]:

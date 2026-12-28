@@ -50,6 +50,7 @@ import logging
 import os
 import tarfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -129,8 +130,9 @@ def _container_by_name_or_label(client: Any, *candidates: str):
 
 
 def _unfinished(target: Path) -> Path:
-    """Where a copy is written until it is whole."""
-    return target.with_name(target.name + _PART)
+    """Where this run writes a copy until it is whole. Another run of the same
+    second has a file of its own."""
+    return target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}{_PART}")
 
 
 def _backup_postgres(now_ts: str) -> dict:

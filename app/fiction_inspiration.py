@@ -521,18 +521,20 @@ def _stored_title(filepath: Path, frontmatter: dict) -> str:
     return title
 
 
-def _titles_by_file(file_name: str) -> dict[Path, str]:
-    """The books in the library whose file has this name, with their titles.
-    The title is "" if the file cannot be read."""
-    titles = {}
+def _namesakes_of(source_file: str) -> list[tuple[str, str]]:
+    """Title and text of the other books in the library whose file has the same
+    name. The title is "" if the file cannot be read."""
+    found = []
     for book in FICTION_LIBRARY_DIR.glob("**/*.md"):
-        if book.name == file_name:
+        if book.name == Path(source_file).name and book_name(book) != source_file:
+            title = text = ""
             try:
                 text = book.read_text(encoding="utf-8")
-                titles[book] = _stored_title(book, _extract_frontmatter(text)[0])
+                title = _stored_title(book, _extract_frontmatter(text)[0])
             except Exception:   # not readable, or no title in what is
-                titles[book] = ""
-    return titles
+                pass
+            found.append((title, text))
+    return found
 
 
 def _says_whose_it_is(passage_id: str) -> bool:
@@ -549,8 +551,9 @@ def passages_of(collection: Any, source_file: str) -> list[str]:
     """
     from app.memory.library_store import matching_rows
 
-    others = {title for book, title in _titles_by_file(source_file).items()
-              if book_name(book) != source_file}
+    others = set()
+    if Path(source_file).name == source_file:
+        others = {title for title, _ in _namesakes_of(source_file)}
     rows = matching_rows("memory", collection, {"source_file": source_file})
     return [
         passage_id for passage_id, (_, labels) in rows.items()
@@ -562,20 +565,22 @@ def _replaced_passages(collection: Any, source_file: str, new: list[str]) -> lis
     """Ids of the passages that go once the passages ``new`` of a book are stored.
 
     Also those with the same text under the name of its file alone, as a book
-    in a folder used to be stored. Not if they have the title of another book
-    of that file name: both can quote one text.
+    in a folder used to be stored. Not if another book of that file name has
+    the same title and text: it may be all there is of that one.
     """
     from app.memory.library_store import matching_rows
 
+    def words(text: str) -> str:
+        return " ".join(text.split())
+
     old, book = passages_of(collection, source_file), Path(source_file)
     if not book.is_absolute():      # else it is not a book of the library
-        titles = _titles_by_file(book.name)
-        its_own = {title for file, title in titles.items() if book_name(file) == source_file}
-        others = set(titles.values()) - its_own
+        others = [(title, words(text)) for title, text in _namesakes_of(source_file)]
         rows = matching_rows("memory", collection, {"source_file": book.name})
         old += [passage_id for passage_id, (text, labels) in rows.items()
                 if not _says_whose_it_is(passage_id) and text in new
-                and not others & {"", labels.get("book_title", "")}]
+                and not any(not title or title == labels.get("book_title")
+                            and words(text) in its_text for title, its_text in others)]
     return old
 
 

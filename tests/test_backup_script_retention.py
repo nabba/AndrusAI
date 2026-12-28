@@ -7,6 +7,7 @@ The script runs here in a temporary checkout with a stand-in for docker.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -107,7 +108,8 @@ def test_a_copy_gets_its_name_once_it_is_whole(checkout):
 
     seen = (checkout.state / "seen").read_text().split()
     for component, ending in (("postgres", ".sql.gz"), ("neo4j", ".dump")):
-        assert any(name.endswith(f"{ending}.part") for name in seen)
+        # Two runs of one second have files of their own.
+        assert any(re.search(rf"{re.escape(ending)}\.\d+-\d+\.part$", name) for name in seen)
         new = [name for name in checkout.copies(component) if name.endswith(ending)]
         assert len(new) == 1
 

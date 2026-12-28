@@ -1097,8 +1097,9 @@ def test_old_passages_of_a_namesake_stay(workspace, fiction_folder, change, titl
     assert ("Of the uploaded." in texts) == (title == "1984")
 
 
+@pytest.mark.parametrize("title", ["The Uploaded", "The Other"])
 def test_a_passage_that_two_books_share_stays_with_the_other_one(
-        workspace, fiction_folder):
+        workspace, fiction_folder, title):
     """Both books quote it. The one in the folder is left out after a failure,
     so that this passage is all there is of it."""
     import app.fiction_inspiration as fiction
@@ -1110,7 +1111,7 @@ def test_a_passage_that_two_books_share_stays_with_the_other_one(
     _store_as_before("book.md", "The Other", shared)
     [old] = fiction._get_collection().get()["ids"]
 
-    save_book(f"---\ntitle: The Uploaded\n---\n{shared}", "book.md")
+    save_book(f"---\ntitle: {title}\n---\n{shared}", "book.md")
 
     rows = fiction._get_collection().get()
     assert old in rows["ids"]
@@ -1118,7 +1119,8 @@ def test_a_passage_that_two_books_share_stays_with_the_other_one(
 
     fiction.ingest_book(fiction_folder / "a" / "book.md", source_file="a/book.md")
 
-    assert old not in fiction._get_collection().get()["ids"]
+    # With one title nothing says which of the two it is of.
+    assert (old in fiction._get_collection().get()["ids"]) == (title == "The Other")
     assert _books(workspace) == {"book.md", "a/book.md"}
 
 
@@ -1343,6 +1345,53 @@ def test_every_library_is_found_by_its_collection_name():
     assert set(DEFAULT_KB_COLLECTIONS) <= known
 
 
+@pytest.mark.parametrize("library", ["aesthetics", "tensions"])
+def test_a_library_leaves_out_what_waits_for_approval(workspace, library):
+    from app.memory import library_store
+    from app.retrieval.orchestrator import RetrievalOrchestrator
+
+    store = _open(library, workspace.root)
+    library_store.write_passages(library, store._collection, ["p1", "p2"], [
+        "a pattern about refunds", "a new lesson about refunds"],
+        [{"resolution_status": "unresolved"}, {
+            "resolution_status": "unresolved", "status": "shadow",
+            "transfer_scope": "shadow"}])
+
+    [hit] = store.query("about refunds", 10, {"resolution_status": "unresolved"})
+    assert hit["text"] == "a pattern about refunds"
+    # Whether a lesson is new is judged by all there are.
+    assert len(store.search_all("about refunds", 10)) == 2
+    with pytest.MonkeyPatch.context() as opened:
+        opened.setattr(library_store, "store_for_collection", lambda _name: store)
+        assert len(RetrievalOrchestrator().retrieve(
+            "about refunds", [store._collection.name], top_k=10)) == 2
+
+
+def test_the_commander_is_told_only_lessons_that_may_be_used(workspace, monkeypatch):
+    from app.agents.commander import context
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillRecord
+
+    def save(name: str, status: str, **provenance: str) -> None:
+        assert integrator.update_record(SkillRecord(
+            id=name, topic=f"{name} refund steps", content_markdown=f"{name} refund steps",
+            kb="episteme", status=status, provenance=provenance))
+
+    for n in range(9):      # more than are asked for
+        save(f"elsewhere{n}", "active", transfer_scope="project_local",
+             project_origin="tickets")
+        save(f"withdrawn{n}", "archived")
+    save("waiting", "shadow", transfer_scope="shadow")
+    save("usable", "active")
+
+    # The stand-in for the embedding model finds nothing close.
+    monkeypatch.setattr(context, "_SKILL_DISTANCE_CEILING", 2)
+    told = context._load_relevant_skills("refund steps for a customer", n=3)
+
+    assert "usable refund steps" in told
+    assert not any(word in told for word in ("elsewhere", "withdrawn", "waiting"))
+
+
 @pytest.mark.parametrize("library", ["episteme", "experiential"])
 def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, monkeypatch):
     from app.companion.workspace_kb import _kb_v2_snippets
@@ -1350,6 +1399,7 @@ def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, 
     from app.retrieval.orchestrator import RetrievalOrchestrator
     from app.self_improvement import integrator
     from app.self_improvement.types import SkillRecord
+    from app.trajectory.context_builder import compose_trajectory_hint_block
 
     passages = {
         "a text about refunds": {"title": "Refunds"},
@@ -1379,6 +1429,15 @@ def test_the_companion_does_not_see_what_waits_for_approval(workspace, library, 
     found = {snippet.text for snippet in _kb_v2_snippets("a lesson about refunds", top_k=10)}
 
     assert found == {"a text about refunds", "a lesson about refunds"}
+
+    # An agent, the dashboard and the tools ask the library itself.
+    for search in (store.query, store.query_reranked):
+        texts = {hit["text"] for hit in search("a lesson about refunds", 10)}
+        assert texts == {"a text about refunds", "a lesson about refunds"}
+
+    hints = compose_trajectory_hint_block("", "a lesson about refunds")
+    assert "a lesson about refunds" in hints and "of another project" not in hints
+    assert "for all" not in hints
 
     # What an agent is told before a task is asked for in this way.
     tips = RetrievalOrchestrator().retrieve_task_conditional(
@@ -3231,3 +3290,52 @@ def test_reading_the_books_again_waits_for_an_upload(workspace, upload):
         (folder / "a.md").write_text("The new text. " * 60)
     reading.join(timeout=10)
     assert all("new" in text for text in fiction._get_collection().get()["documents"])
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_saving_a_text_leaves_the_files_beside_it_alone(tmp_path, fails):
+    from app.memory.library_store import saved_file
+
+    (tmp_path / "guide.md").write_text("before")
+    beside = {".guide.md.old": "my backup", ".guide.md.new": "my draft"}
+    for name, text in beside.items():
+        (tmp_path / name).write_text(text)
+
+    try:
+        with saved_file(tmp_path / "guide.md", "after"):
+            assert (tmp_path / "guide.md").read_text() == "after"
+            if fails:
+                raise RuntimeError("not stored")
+    except RuntimeError:
+        assert fails
+
+    assert {file.name: file.read_text() for file in tmp_path.iterdir()} == {
+        "guide.md": "before" if fails else "after", **beside}
+
+
+def test_a_text_that_a_worker_gave_another_name_does_not_go_with_the_old_one(worker):
+    from app.memory.library_store import matching_ids, update_labels, write_passages
+
+    write_passages("philosophy", worker.store._collection, ["p1", "p2"], ["one", "two"],
+                   [{"source_file": "a.md"}] * 2)
+    worker.gateway.replays = False
+    update_labels("philosophy", worker.collection, ["p1"], {"source_file": "b.md"})
+    worker.settle()
+
+    assert matching_ids("philosophy", worker.store._collection, {"source_file": "a.md"}) == ["p2"]
+    assert worker.store.remove_by_source("a.md") == 1
+    worker.gateway.replays = True
+    _daily_pass()
+
+    assert _texts(worker.store) == {"one"}
+    assert _replayed("philosophy", worker.store._collection.name) == {"p1"}
+
+
+def test_two_backups_of_one_second_do_not_write_into_one_file(tmp_path):
+    from app.healing.db_backup import _PART, _unfinished
+
+    target = tmp_path / "chromadb-20261228T120000Z.tar.gz"
+    one, other = _unfinished(target), _unfinished(target)
+
+    assert one != other
+    assert one.parent == target.parent and {one.suffix, other.suffix} == {_PART}

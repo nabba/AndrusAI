@@ -19,22 +19,13 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from app.transfer_memory.types import TransferScope
+from app.self_improvement.lessons import free_to_use
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_KB_TOP_K = 6
 DEFAULT_KB_COLLECTIONS = ("episteme_research", "experiential_journal")
 COMPANION_SOURCES_COLLECTION = "companion_sources"
-
-# Lessons that wait for approval or were withdrawn are not for use, and those
-# of transfer memory reach a prompt only through its own retriever, which
-# knows the project and what is switched on. A text without these labels
-# (research, a journal entry) passes.
-_FREE_TO_USE = {"$and": [
-    {"status": {"$nin": ["shadow", "superseded", "archived"]}},
-    {"transfer_scope": {"$nin": [scope.value for scope in TransferScope]}},
-]}
 
 
 @dataclass
@@ -155,7 +146,7 @@ def _kb_v2_snippets(query: str, *, top_k: int) -> list[KBSnippet]:
             query=query,
             collections=list(DEFAULT_KB_COLLECTIONS),
             top_k=top_k,
-            where_filter=_FREE_TO_USE,
+            where_filter=free_to_use(),
             current_lessons_only=True,
         )
     except Exception as exc:

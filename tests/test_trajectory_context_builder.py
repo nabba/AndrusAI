@@ -106,7 +106,7 @@ def test_fix_spiral_propagates_to_orchestrator():
     assert kwargs["predicted_failure_mode"] == "fix_spiral"
     assert kwargs["agent_role"] == "coding"
     # Always filter to active records only
-    assert kwargs["extra_where"] == {"status": "active"}
+    assert {"status": "active"} in kwargs["extra_where"]["$and"]
 
 
 def test_block_enforces_character_cap():

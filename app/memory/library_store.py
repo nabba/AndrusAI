@@ -30,6 +30,7 @@ import hashlib
 import importlib
 import logging
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -59,6 +60,8 @@ _LIBRARIES: tuple[str, ...] = (
 def store_for_collection(name: str) -> Any | None:
     """Return the library store that holds collection ``name``. Its ``query``
     takes the text, the number of results, ``where_filter`` and ``min_score``.
+    A library that also holds lessons leaves out those that are not for use:
+    its ``search_all`` has them too.
 
     None means the collection is in the main memory store. Asking the main
     store for a library's collection finds nothing and leaves an empty
@@ -250,10 +253,10 @@ def saved_file(file: Path, text: str) -> Iterator[None]:
     what it was before.
     """
     file.parent.mkdir(parents=True, exist_ok=True)
-    draft, earlier = (file.with_name(f".{file.name}.{state}") for state in ("new", "old"))
-    replaces = file.exists() or file.is_symlink()
-    try:
-        earlier.unlink(missing_ok=True)      # a crash can have left one
+    # In a folder of its own, so that no file of the user is in the way.
+    with tempfile.TemporaryDirectory(prefix=".saving-", dir=file.parent) as own:
+        draft, earlier = Path(own, "new"), Path(own, "old")
+        replaces = file.exists() or file.is_symlink()
         if replaces:
             shutil.copy2(file, earlier, follow_symlinks=False)
         draft.write_text(text, encoding="utf-8")
@@ -266,9 +269,6 @@ def saved_file(file: Path, text: str) -> Iterator[None]:
             else:
                 file.unlink(missing_ok=True)
             raise
-    finally:
-        draft.unlink(missing_ok=True)
-        earlier.unlink(missing_ok=True)
 
 
 def new_entry_id(prefix: str, author: str) -> str:
@@ -410,9 +410,11 @@ def matching_ids(kb: str, col: Any, where: dict) -> list[str]:
         ids = col.ids_where(where)
     else:
         ids = (col.get(where=where, include=[]) or {}).get("ids") or []
+    # Of these the library has the old labels.
     changed = rows_now(kb, col, newer)
-    return list(dict.fromkeys(
-        [*ids, *(name for name, row in changed.items() if _has_labels(row, where))]))
+    waiting = set(newer)
+    return [*(name for name in ids if name not in waiting),
+            *(name for name, row in changed.items() if _has_labels(row, where))]
 
 
 def matching_rows(kb: str, col: Any, where: dict) -> dict[str, tuple[str, dict]]:

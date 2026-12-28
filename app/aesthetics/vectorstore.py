@@ -78,6 +78,20 @@ class AestheticStore:
         where_filter: dict | None = None,
         min_score: float = config.MIN_RELEVANCE_SCORE,
     ) -> list[dict]:
+        """Search. Leaves out lessons that are not to be used in an answer."""
+        from app.self_improvement.lessons import free_to_use, without_outdated
+
+        return without_outdated(self.search_all(
+            query_text, n_results, free_to_use(where_filter), min_score))
+
+    def search_all(
+        self,
+        query_text: str,
+        n_results: int = config.DEFAULT_TOP_K,
+        where_filter: dict | None = None,
+        min_score: float = config.MIN_RELEVANCE_SCORE,
+    ) -> list[dict]:
+        """Search, also in the lessons that are not for use."""
         count = self._collection.count()
         if count == 0:
             return []

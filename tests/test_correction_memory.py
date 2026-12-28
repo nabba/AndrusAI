@@ -563,6 +563,44 @@ def test_a_guess_is_not_saved_as_a_fact(beliefs, pipeline, message):
 
 
 @pytest.mark.parametrize("message", [
+    "Actually it was €0.595. That figure is incorrect.",
+    "Actually it was €0.595. That is wrong.",
+    "Actually it was €0.595. That's not right.",
+    "Actually it was €0.595. €0.595 is wrong.",
+    "Actually it was €0.595. Disregard that.",
+    "Actually it was €0.595. Please ignore my correction.",
+    "Actually it was €0.595. My figure is wrong.",
+    "Actually it was €0.595. No.",
+    "Actually it was €0.595. Right?",
+    "Actually it was €0.595. Is that right?",
+    "Actually it was €0.595.\nThat is the price of Nordea.",
+    "Actually it was €0.595. It is adjusted for the split.",
+    "Actually it was €0.595. Is that before the split?",
+    "Actually it was €0.595. Change it to 0.61.",
+    "This is about Nordea. Actually it was €0.595.",
+    "I dreamt this. Actually it was €0.595.",
+])
+def test_another_sentence_can_take_a_correction_back(beliefs, pipeline, message):
+    assert "NOT SAVED" in _teach(pipeline, SAID, message)[0]
+    assert not _values(beliefs)
+
+
+@pytest.mark.parametrize("message", [
+    "Actually it was €12 million. That is before tax.",
+    "Actually it was €12 million. This excludes one-offs.",
+    "Actually it was €12 million. That is for the group.",
+    "Actually it was €12 million. That is revenue.",
+    "Actually it was €12 million. I mean revenue.",
+    "Before tax. Actually it was €12 million.",
+])
+def test_another_sentence_can_make_it_another_figure(beliefs, pipeline, message):
+    said = "Tallink net profit was €10 million in Q3 2024."
+
+    assert "NOT SAVED" in _teach(pipeline, said, message)[0]
+    assert not _values(beliefs)
+
+
+@pytest.mark.parametrize("message", [
     "actually €0.71 is not the price",
     "actually €0.71 is not it",
     "actually €0.71 isn't the share price",
@@ -651,6 +689,12 @@ def test_another_kind_of_figure_does_not_replace_this_one(beliefs, pipeline, mes
     "that is wrong. actually it was €0.595. where did you get €0.65?",
     "you said €0.65 but actually it was €0.595",
     "actually it's €0.595, you may have the wrong day",
+    "Actually it was €0.595. You were wrong. Can you redo the total?",
+    "Actually it was €0.595. €0.65 is wrong. Please update the report.",
+    "Actually it was €0.595. Source: Nasdaq Baltic.",
+    "Actually it was €0.595. It was not €0.65.",
+    "Actually it was €0.595. That was on April 14, 2022. Thanks for your help.",
+    "Good work. You looked at the wrong day. Actually it was €0.595.",
     "actually it was €0.595 and you were wrong",
     "no, €0.595 for Tallink",
 ])

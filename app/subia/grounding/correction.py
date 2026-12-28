@@ -134,15 +134,15 @@ def _states_the_value(message: str, match: re.Match, prior_response: str) -> boo
     )
 
 
-# What may stand beside a correction in its sentence, next to linking words. "#"
-# is an amount. Anything else can take the correction back ("or so I heard"), or
-# make it one of another figure ("before the split").
+# What may stand beside a correction, next to linking words. "#" is an amount.
+# Anything else can take the correction back ("or so I heard"), or make it one of
+# another figure ("before the split", "That is without tax.").
 _SOURCES = "|".join(r"\s+".join(name.split()) for name in _SOURCE_URL_MAP)
 _BESIDE = re.compile(rf"""
     (?:(?:please|pls|just)\s+)*
         (?:note|remember|save|store|keep|correct|fix|update|change|use|learn|record)
         (?:\s+(?:it|that|this|the|your|my|answer|figure|price|value|number|memory|notes?
-              |records?|for|next|time|from|on|in|future|one|correct|right))*
+              |records?|for|next|time|from|on|in|future|one|correct|right|{_SOURCES}))*
     |i(?:['’]ve|\s+have)?\s+(?:just\s+|also\s+)?(?:double[\s-]?)?(?:checked|verified|looked)
         (?:\s+(?:it|that|this|up|again|myself|twice|there|on|at|with|in|the|website
               |homepage|exchange|report|now|{_SOURCES}))*
@@ -167,11 +167,28 @@ _BESIDE = re.compile(rf"""
         (?:{_SOURCES}|(?:annual|quarterly|interim|financial)\s+report)
         (?:\s+(?:homepage|website|page|site|data|exchange))*
     |(?:up|down)\s+\#|despite\s+(?:the|its|their|a)\s+\w+|now
-    |thank(?:s|\s+you)(?:\s+(?:a\s+lot|very\s+much))?|cheers|hi|hello|hey|ok(?:ay)?|well|yes
+    |(?:my\s+)?source
+    |thank(?:s|\s+you)(?:\s+(?:a\s+lot|very\s+much|for\s+(?:the|your)\s+\w+))?
+    |(?:good|great|nice|fine)(?:\s+(?:work|job|answer|summary|start|point|morning|evening))?
+    |cheers|hi|hello|hey|ok(?:ay)?|well|yes
+    """, re.VERBOSE | re.IGNORECASE)
+# Said after the correction it can be about the correction.
+_TAKES_BACK = re.compile(
+    r"(?:that|this|it)(?:['’]s|\s+(?:is|was))\s+(?:wrong|incorrect|outdated"
+    r"|not(?!\s+(?:at\s+)?\#))\b", re.IGNORECASE)
+# Another sentence can also ask for something. It says nothing of the value.
+_ASKS_FOR_SOMETHING = re.compile(r"""
+    (?:(?:and|so|but|ok(?:ay)?|also|now|then|next|anyway|sorry|please|hey|hi|hello)[\s,]+)*
+    (?:(?:can|could|would|will)\s+(?:you|we|i)\b
+      |(?:redo|recalculate|recompute|repeat|rewrite|try|give|show|tell|send|make|compare
+         |continue|update|fix|correct|change|write|draw|explain|summari[sz]e|remember|save
+         |note)\b
+      |(?:what(?!\s+if\b)|where|when|who|why|how|which)\b(?=.*\?))
     """, re.VERBOSE | re.IGNORECASE)
 _CLAUSE_END = re.compile(
     r"[,.;:!?()]|\s[-–—]\s|\b(?:and|but|because|so|since|as|while|though)\b", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.!?]+(?:\s+|$)|\n+")
+_BEFORE_VALUE = _LINKING_WORDS | {"#"}
 _AFTER_VALUE = (_LINKING_WORDS | {"day", "time", "then", "back", "per", "each", "#"}) - {
     "no", "nope", "wrong", "sorry", "around", "about", "see", "think", "believe",
     "net", "gross", "operating", "average", "annual", "quarterly"}
@@ -187,8 +204,9 @@ _DOUBT = re.compile(
     r"|guess(?:ing|ed)?|suppose|assum(?:e|ing)|suspect|(?<!no )(?<!a )doubt|no\s+idea"
     r"|rumou?rs?|heard|from\s+memory|memory\s+serves|or\s+something|joking|kidding"
     r"|pretend|for\s+example|let['’]?s\s+say|(?<!you )(?:could|may|might)\s+(?:be|have)"
-    r"|if\s+(?:i|it|that|this|my)|unless|correct\s+me|(?:check|verify|confirm)\s+(?:it|that|this)"
-    r"|wait|scratch\s+that|never\s*mind|(?:forget|ignore)\s+(?:it|that|this)|oops"
+    r"|if\s+(?:i|it|that|this|my)|unless|whether|correct\s+me|(?:check|verify|confirm)\s+"
+    r"(?:it|that|this)|wait|scratch\s+that|never\s*mind|oops|typo|instead(?!\s+of)"
+    r"|(?:forget|ignore|disregard|drop|cancel|undo|delete|remove)\s+(?:it|that|this|my|what)"
     r"|my\s+(?:mistake|bad)|i(?:['’]m|\s+(?:am|was))\s+wrong|misread"
     r"|made\s+(?:it|that|this)\s+up|take\s+(?:it|that)\s+back)\b"
     r"|\b(?:is|was)\s+(?:it|that|this)\s+(?:not\s+)?[#\d]", re.IGNORECASE)
@@ -206,23 +224,49 @@ def _outline(message: str) -> str:
 
 
 def _is_sure_and_clear(message: str, match: re.Match, prior_response: str) -> bool:
-    """Whether all that stands beside the correction is understood, and leaves
-    the value as it is. In "€0.65 seems off" or "€0.65, before tax" it does not."""
+    """Whether everything beside the correction is understood, and leaves the
+    value as it is. In "€0.65 seems off" or "€0.65, before tax" it does not."""
     from .claims import _COMPANY_WORDS
-    outline, (start, end) = _outline(message), whole_amount(message, match.span(1))
-    before = _SENTENCE_END.split(outline[:start])[-1]
-    stop = _SENTENCE_END.search(outline, end)
-    after = outline[end:stop.start() if stop else None]
-    if _DOUBT.search(outline) or (stop and "?" in stop[0]) or re.match(r"\s*[%‰]", after):
+    outline, value = _outline(message), whole_amount(message, match.span(1))
+    if _DOUBT.search(outline) or _is_called_wrong_elsewhere(message, value):
         return False
-    names = _name_words(prior_response)
+    begin = 0
+    for stop in [*_SENTENCE_END.finditer(outline), None]:
+        end, mark = (stop.start(), stop[0]) if stop else (len(outline), "")
+        said = outline[begin:end]
+        if begin <= value[0] < end:
+            clear = ("?" not in mark
+                     and _is_understood(outline[begin:value[0]],
+                                        _BEFORE_VALUE | _COMPANY_WORDS, prior_response)
+                     and _is_understood(outline[value[1]:end], _AFTER_VALUE, prior_response))
+        else:
+            later = begin > value[0]
+            clear = (
+                _is_understood(said, _AFTER_VALUE if later else _BEFORE_VALUE, prior_response)
+                and "?" not in mark and not (later and _TAKES_BACK.search(said))
+                or _ASKS_FOR_SOMETHING.match(said.strip() + mark) is not None
+                and not re.search(r"\d", said))
+        if not clear:
+            return False
+        begin = stop.end() if stop else end
+    return True
+
+
+def _is_understood(text: str, known: frozenset[str], prior_response: str) -> bool:
+    """Whether every clause of a text is one that may stand beside a correction."""
+    known = known | _name_words(prior_response)
     return all(
         _BESIDE.fullmatch(" ".join(clause.split()))
-        or all(word.lower() in known | names
-               for word in re.findall(r"[^\W_]+|[#%]", _without_topics(clause)))
-        for text, known in (
-            (before, _LINKING_WORDS | _COMPANY_WORDS | {"#"}), (after, _AFTER_VALUE))
+        or all(word.lower() in known
+               for word in re.findall(r"[^\W_]+|[#%‰]", _without_topics(clause)))
         for clause in _CLAUSE_END.split(text))
+
+
+def _is_called_wrong_elsewhere(message: str, value: tuple[int, int]) -> bool:
+    """Whether the message gives the same amount again, and calls it wrong there."""
+    from .claims import is_called_wrong
+    return any(equal_amounts(other[0], message[slice(*value)])
+               and is_called_wrong(message, other.span()) for other in amounts_in(message))
 
 
 def _repeats_the_answer(figure: Figure, value: str, prior_response: str) -> bool:

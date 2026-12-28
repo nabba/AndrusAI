@@ -61,13 +61,14 @@ NEO_CONTAINER="$($COMPOSE ps -q neo4j 2>/dev/null || true)"
 
 # --- Output paths --------------------------------------------------------
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN="$$-$RANDOM"   # another run of the same second has files of its own
 BACKUP_ROOT="${REPO_ROOT}/workspace/backups"
 mkdir -p "${BACKUP_ROOT}/postgres" "${BACKUP_ROOT}/neo4j" "${BACKUP_ROOT}/chromadb"
 
 PG_OUT="${BACKUP_ROOT}/postgres/postgres-${TS}.sql.gz"
 NEO_OUT="${BACKUP_ROOT}/neo4j/neo4j-${TS}.dump"
 CHR_OUT="${BACKUP_ROOT}/chromadb/chromadb-${TS}.tar.gz"
-# Each is written as <name>.part and gets its name once it is whole.
+# Each is written as <name>.<run>.part and gets its name once it is whole.
 MANIFEST="${BACKUP_ROOT}/manifest.json"
 
 PG_OK=0
@@ -99,14 +100,14 @@ else
     if docker exec -e PGPASSWORD="$PG_PASS" "$PG_CONTAINER" \
         pg_dump --username "$PG_USER" --dbname "$PG_DB" \
         --clean --if-exists --no-owner --no-privileges \
-        2>/tmp/pg_dump_err | gzip > "$PG_OUT.part" \
-        && mv "$PG_OUT.part" "$PG_OUT" 2>/tmp/pg_dump_err; then
+        2>/tmp/pg_dump_err | gzip > "$PG_OUT.$RUN.part" \
+        && mv "$PG_OUT.$RUN.part" "$PG_OUT" 2>/tmp/pg_dump_err; then
         PG_BYTES=$(stat -c%s "$PG_OUT" 2>/dev/null || stat -f%z "$PG_OUT")
         PG_OK=1
         echo "  OK ($PG_BYTES bytes -> $PG_OUT)"
     else
         PG_ERR="$(head -c 500 /tmp/pg_dump_err 2>/dev/null || echo 'pg_dump failed')"
-        rm -f "$PG_OUT.part"
+        rm -f "$PG_OUT.$RUN.part"
         echo "  FAIL: $PG_ERR" >&2
     fi
 fi
@@ -136,12 +137,12 @@ else
         NEO_DUMP_OK=0
         if $COMPOSE run --rm --no-deps --entrypoint /bin/bash neo4j \
             -c "neo4j-admin database dump neo4j --to-stdout" \
-            > "$NEO_OUT.part" 2>/tmp/neo4j_err \
-            && mv "$NEO_OUT.part" "$NEO_OUT" 2>/tmp/neo4j_err; then
+            > "$NEO_OUT.$RUN.part" 2>/tmp/neo4j_err \
+            && mv "$NEO_OUT.$RUN.part" "$NEO_OUT" 2>/tmp/neo4j_err; then
             NEO_DUMP_OK=1
         else
             NEO_ERR="$(head -c 500 /tmp/neo4j_err 2>/dev/null || echo 'neo4j-admin failed')"
-            rm -f "$NEO_OUT.part"
+            rm -f "$NEO_OUT.$RUN.part"
         fi
         echo "  Starting neo4j back up..."
         if ! $COMPOSE start neo4j >/tmp/neo4j_start_err 2>&1; then
@@ -173,15 +174,15 @@ elif [[ ! -d "$CHR_SRC" ]]; then
     echo "  FAIL: $CHR_ERR" >&2
 else
     if tar --exclude='*.lock' --exclude='*-journal' \
-        -czf "$CHR_OUT.part" -C "${REPO_ROOT}/workspace" memory \
+        -czf "$CHR_OUT.$RUN.part" -C "${REPO_ROOT}/workspace" memory \
         2>/tmp/chr_err \
-        && mv "$CHR_OUT.part" "$CHR_OUT" 2>/tmp/chr_err; then
+        && mv "$CHR_OUT.$RUN.part" "$CHR_OUT" 2>/tmp/chr_err; then
         CHR_BYTES=$(stat -c%s "$CHR_OUT" 2>/dev/null || stat -f%z "$CHR_OUT")
         CHR_OK=1
         echo "  OK ($CHR_BYTES bytes -> $CHR_OUT)"
     else
         CHR_ERR="$(head -c 500 /tmp/chr_err 2>/dev/null || echo 'tar failed')"
-        rm -f "$CHR_OUT.part"
+        rm -f "$CHR_OUT.$RUN.part"
         echo "  FAIL: $CHR_ERR" >&2
     fi
 fi
