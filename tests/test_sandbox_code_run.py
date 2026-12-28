@@ -121,6 +121,12 @@ def test_a_failing_forged_tool_reports_its_own_error():
     assert outcome["error"] == "ValueError: no such town"
 
 
+def test_output_from_before_a_failed_exit_is_not_a_result():
+    outcome = _forge("import sys\ndef run():\n    print('{\"progress\": 1}')\n    sys.exit(3)")
+    assert not outcome["ok"]
+    assert "exit code 3" in outcome["error"] and "progress" in outcome["error"]
+
+
 def test_large_parameters_fit():
     outcome = _forge("def run(text):\n    return len(text)", {"text": "x" * 400_000})
     assert outcome["result"] == 400_000, outcome["error"]

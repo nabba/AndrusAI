@@ -11,11 +11,12 @@ from collections.abc import Iterator
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from app.docker_broker import server as broker_server
-from app.docker_broker.policy import Refused, clean_create_body
+from app.docker_broker.policy import OWN_LABEL, Refused, clean_create_body
 
 REPO = Path(__file__).resolve().parent.parent
 CREATED = "a" * 64
@@ -40,10 +41,15 @@ def _evolver_body() -> dict:
     }
 
 
+def _marked_evolver_body() -> dict:
+    """The same body as Docker gets it: with the filter's own label."""
+    return {**_evolver_body(), "Labels": {"app": "botarmy-evolver", OWN_LABEL: "yes"}}
+
+
 # ── What a container may look like ───────────────────────────────────────────
 
-def test_the_evolver_body_passes_unchanged():
-    assert clean_create_body(json.dumps(_evolver_body()).encode()) == _evolver_body()
+def test_the_evolver_body_passes_and_gets_the_filters_label():
+    assert clean_create_body(json.dumps(_evolver_body()).encode()) == _marked_evolver_body()
 
 
 @pytest.mark.parametrize("host_config", [
@@ -84,6 +90,7 @@ def test_dangerous_host_settings_are_refused(host_config):
     {"Volumes": {"/data": {}}},
     {"User": "root"},
     {"Labels": {"com.docker.compose.project": "crewai-team"}},
+    {"Labels": {"app": "x", OWN_LABEL: "no"}},
     {"Image": "alpine:latest"},
     {"Image": "ollama/ollama:0.5.4"},
     {"Image": "botarmy-evolver-evil:latest"},
@@ -122,6 +129,7 @@ def test_the_image_list_can_be_changed(monkeypatch):
 
 class _FakeDocker(BaseHTTPRequestHandler):
     seen: list[tuple[str, str, bytes, dict[str, str]]] = []
+    labels: dict[str, dict[str, str]] = {}  # of the containers created here
 
     def log_message(self, *args: object) -> None:
         pass
@@ -132,7 +140,13 @@ class _FakeDocker(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         status, answer = 200, {"StatusCode": 0, "MemTotal": 1, "Name": "the-mac"}
         if path.endswith("/containers/create"):
+            _FakeDocker.labels[CREATED] = json.loads(body).get("Labels") or {}
             status, answer = 201, {"Id": CREATED, "Warnings": []}
+        elif path.endswith("/containers/json") and "filters" in self.path:
+            query = parse_qs(urlparse(self.path).query)
+            wanted = json.loads(query["filters"][0])["label"]
+            answer = [{"Id": name} for name, labels in _FakeDocker.labels.items()
+                      if query.get("all") == ["1"] and set(wanted) <= set(labels)]
         elif path.endswith("/containers/json"):
             answer = [{"Id": FOREIGN, "Names": ["/gateway"], "Labels": {"secret": "x"}}]
         elif path.endswith(f"/{FOREIGN}/json"):
@@ -153,6 +167,7 @@ class _FakeDocker(BaseHTTPRequestHandler):
 @pytest.fixture
 def broker(monkeypatch) -> Iterator[int]:
     _FakeDocker.seen.clear()
+    _FakeDocker.labels.clear()
     monkeypatch.setattr(broker_server, "_own_containers", set())
     servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler)
                for handler in (_FakeDocker, broker_server._Handler)]
@@ -192,7 +207,7 @@ def test_docker_gets_the_rebuilt_body_and_none_of_the_callers_headers(broker):
     body = {**_evolver_body(), "User": None}
     _ask(broker, "POST", "/containers/create", body, **{"X-Registry-Auth": "x"})
     _, _, sent, headers = _FakeDocker.seen[0]
-    assert json.loads(sent) == _evolver_body()
+    assert json.loads(sent) == _marked_evolver_body()
     assert "X-Registry-Auth" not in headers
 
 
@@ -257,6 +272,38 @@ def test_a_body_without_a_plain_length_is_refused(broker):
                     {"Transfer-Encoding": "chunked"}):
         assert _ask(broker, "POST", "/containers/create", b"", **headers)[0] == 403
     assert _FakeDocker.seen == []
+
+
+def test_a_restart_removes_what_the_last_run_started(broker, monkeypatch):
+    _ask(broker, "POST", "/containers/create", _evolver_body())
+    _FakeDocker.labels[FOREIGN] = {"app": "botarmy-evolver"}
+    _FakeDocker.seen.clear()
+
+    # The filter starts again while Docker is still out of reach.
+    docker = broker_server.os.environ["DOCKER_BROKER_UPSTREAM"]
+    monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", "http://127.0.0.1:1")
+    monkeypatch.setattr(broker_server.time, "sleep",
+                        lambda _: monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", docker))
+    broker_server._remove_leftovers()
+    assert [(method, path) for method, path, _, _ in _FakeDocker.seen][1:] == [
+        ("DELETE", f"/containers/{CREATED}?force=1")]
+
+
+def test_leftovers_go_before_new_containers_can_start(monkeypatch):
+    order: list[str] = []
+
+    class _Server:
+        def __init__(self, *args: object) -> None:
+            order.append("listen")
+
+        def serve_forever(self) -> None: ...
+
+        def server_close(self) -> None: ...
+
+    monkeypatch.setattr(broker_server, "ThreadingHTTPServer", _Server)
+    monkeypatch.setattr(broker_server, "_remove_leftovers", lambda: order.append("remove"))
+    assert broker_server.main() == 0
+    assert order == ["remove", "listen"]
 
 
 def test_docker_out_of_reach_is_an_error_not_an_opening(broker, monkeypatch):

@@ -24,6 +24,9 @@ _TAG_AND_DIGEST = re.compile(r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256
 
 _NO_NEW_PRIVILEGES = ["no-new-privileges:true"]
 
+# Marks every container the filter starts. Callers cannot set it.
+OWN_LABEL = "botarmy.docker-broker"
+
 
 class Refused(ValueError):
     """The request is not one the filter allows."""
@@ -132,4 +135,6 @@ def clean_create_body(raw: bytes) -> dict[str, Any]:
     container = _clean(body, _CONTAINER_FIELDS, "container")
     if "Image" not in container:
         raise Refused("no image given")
-    return {**container, "HostConfig": {**host, "SecurityOpt": _NO_NEW_PRIVILEGES}}
+    return {**container,
+            "Labels": {**container.get("Labels", {}), OWN_LABEL: "yes"},
+            "HostConfig": {**host, "SecurityOpt": _NO_NEW_PRIVILEGES}}

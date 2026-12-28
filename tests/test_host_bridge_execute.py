@@ -78,6 +78,7 @@ def bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bridge:
         "commander": [f"{allowed}/*"],
         "pim": [f"{allowed}/*"],
         "change_requests": [f"{REPO}/*"],
+        "system_state": [f"{REPO}/*"],
     }.items():
         module._capabilities[f"test-{agent}"] = module.Capability(
             agent_id=agent, token=f"test-{agent}",
@@ -308,6 +309,22 @@ def test_kill_switch_pressed_while_waiting_wins(
     assert bridge.runs == []
 
 
+def test_kill_switch_pressed_while_waiting_for_another_git_step_wins(
+    bridge: Bridge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class KilledDuringTheWait:
+        def __enter__(self) -> None:
+            bridge.module.KILL_SWITCH_PATH.touch()
+
+        def __exit__(self, *args: object) -> None: ...
+
+    monkeypatch.setattr(bridge.module, "_repo_lock", KilledDuringTheWait())
+    response = bridge.execute("change_requests", ["git", "reset", "--hard", "origin/main"],
+                              working_dir=str(REPO))
+    assert response.status_code == 503
+    assert bridge.runs == [] and bridge.git_queries == []
+
+
 def test_only_the_kill_file_stops_and_resumes_the_bridge(bridge: Bridge) -> None:
     bridge.reply = True
     for address in ("/kill", "/unkill"):  # nothing on the network can do it
@@ -367,6 +384,32 @@ def test_folder_swapped_while_waiting_is_refused(
     monkeypatch.setattr(bridge.module, "request_human_approval", approve_then_swap)
     assert bridge.execute("coder", ["ls"], working_dir=str(folder)).status_code == 403
     assert bridge.runs == []
+
+
+def test_system_state_never_waits_for_the_owner_or_a_git_step(
+    bridge: Bridge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uses the app's own code, so a new question there fails here."""
+    from app import bridge_client
+    from app.system_state import state
+
+    class Client:
+        def is_available(self) -> bool:
+            return True
+
+        def execute(self, command: list[str], **body) -> dict:
+            return bridge.execute("system_state", command, **body).json()
+
+    monkeypatch.setattr(bridge_client, "get_bridge", lambda agent: Client())
+    monkeypatch.setenv("HOST_REPO_PATH", "/not/this/folder")
+    with bridge.module._repo_lock:  # a change is being landed
+        assert state._git_via_bridge()["head_sha"] == "done"
+    assert bridge.messages == [] and len(bridge.runs) == 5
+    for run in bridge.runs:
+        assert run["command"][:4] == ["git", "--no-optional-locks", "-C", str(REPO)]
+
+    assert bridge.execute("system_state", ["git", "log", "-2"]).status_code == 403
+    assert len(bridge.messages) == 1 and len(bridge.runs) == 5
 
 
 def test_listed_git_steps_need_the_project_folder(bridge: Bridge) -> None:

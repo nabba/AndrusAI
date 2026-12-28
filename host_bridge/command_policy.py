@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Optional, Pattern, Union
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Not a real program. Callers send [SCRIPT_COMMAND, <operation>, <values...>]
 # and the bridge runs the matching script from SCRIPTS_DIR. Values are passed as
@@ -79,6 +80,16 @@ _CHANGE_REQUEST_COMMANDS: tuple[tuple[ArgPattern, ...], ...] = (
 
 # app/healing/monitors/gh_version.py
 _GH_VERSION: tuple[ArgPattern, ...] = ("gh", "--version")
+
+# The questions app/system_state/state.py asks before a message is routed. They
+# only read, and they may not wait for the owner or for a change being landed.
+_REPO_FACTS: tuple[tuple[str, ...], ...] = (
+    ("git", "rev-parse", "HEAD"),
+    ("git", "log", "-1", "--format=%s"),
+    ("git", "log", "-1", "--format=%cI"),
+    ("git", "status", "--porcelain"),
+    ("git", "log", "--since=24 hours ago", "--name-only", "--pretty=format:"),
+)
 
 _CALENDAR = str(SCRIPTS_DIR / "calendar.applescript")
 _CALENDAR_EVENTS = str(SCRIPTS_DIR / "calendar_events.swift")
@@ -153,12 +164,22 @@ def _match_pim(command: list[str]) -> Optional[ListedCommand]:
     return ListedCommand(operation, tuple(argv)) if argv else None
 
 
+def _match_system_state(command: list[str]) -> Optional[ListedCommand]:
+    if tuple(command) not in _REPO_FACTS:
+        return None
+    # Always about this project, whatever folder was asked for. Without
+    # "no-optional-locks" a "git status" could block a change being landed.
+    return ListedCommand(
+        "repo-facts", ("git", "--no-optional-locks", "-C", str(REPO_ROOT), *command[1:]))
+
+
 # Agents not named here have no listed commands: every command they send is
 # shown to the owner first. That includes "coder" and "self_improver", whose
 # only route to the host is free-form text written by a language model.
 _MATCHERS = {
     "change_requests": _match_change_requests,
     "pim": _match_pim,
+    "system_state": _match_system_state,
 }
 
 

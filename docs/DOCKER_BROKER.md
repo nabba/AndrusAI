@@ -14,9 +14,9 @@ no way past it. The filter has no Docker socket and no special rights. If it
 fails, starting containers fails; nothing opens up.
 
 The files in `app/docker_broker/` are protected (`TIER_IMMUTABLE`): the app refuses
-change requests for them. The host bridge does not check that list. An agent token
-with write access to `app/` can still change them there, and the change takes effect
-at the next build.
+change requests for them, and the host bridge refuses to write them. To change
+them, edit the files on the Mac yourself, run the tests below and rebuild
+(see "Going live").
 
 ## What passes
 
@@ -29,9 +29,10 @@ The filter knows what is allowed and refuses the rest (`403 docker-broker: refus
   caller's text; it writes a new request from the checked fields and always adds
   `no-new-privileges`.
 - **Start, wait, logs, stop, look at, remove**: only containers this filter
-  created. It keeps that list in memory, so after a restart of the filter the app
-  can no longer reach older containers. Remove leftovers with `docker rm` on the
-  host.
+  created. It keeps that list in memory. A restart of the filter cuts off every
+  running job, so when it starts again it first removes the containers it had
+  started before. It knows them by the label `botarmy.docker-broker`, which it
+  puts on each one.
 - **A few facts**: version, total memory, the ids of the running containers and
   their memory limits, and details of the two images.
 

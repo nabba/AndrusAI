@@ -130,7 +130,7 @@ def run_python_sandbox(
             security_opt=["no-new-privileges:true"],
             detach=True,  # Required to stop the container at the time limit
         )
-        container.wait(timeout=timeout)
+        exit_code = container.wait(timeout=timeout)["StatusCode"]
         output_text = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
     except Exception as exc:
         logger.warning("forge.python_sandbox: container failed: %s", exc)
@@ -179,6 +179,11 @@ def run_python_sandbox(
             "elapsed_ms": elapsed_ms,
             "traceback": last_json.get("_forge_traceback"),
         }
+
+    # The JSON may be the tool's own output from before it stopped.
+    if exit_code != 0:
+        return _shape_failure(
+            f"the tool stopped with exit code {exit_code}; raw: {output_text[:2000]}", start)
 
     return {
         "ok": True,

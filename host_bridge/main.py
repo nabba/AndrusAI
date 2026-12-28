@@ -721,14 +721,15 @@ def execute(req: ExecuteRequest, cap: Capability = Depends(authenticate)):
         if outcome != "APPROVED":
             raise refuse(outcome, _NOT_APPROVED_DETAIL[outcome])
         # The wait can take minutes: check again what may have changed since.
-        check_kill_switch()
         if folder and Path(req.working_dir).resolve() != folder:
             raise refuse("BLOCKED_PATH", "The folder changed while waiting for approval")
 
-    # Not inside BRIDGE_DIR: ".." would then lead to the approval secret.
-    empty_folder = None if folder else tempfile.mkdtemp(prefix="crewai-bridge-")
-    try:
-        with _repo_lock if listed and listed.in_repo else contextlib.nullcontext():
+    with _repo_lock if listed and listed.in_repo else contextlib.nullcontext():
+        # Waiting for the owner or for the lock can take minutes.
+        check_kill_switch()
+        # Not inside BRIDGE_DIR: ".." would then lead to the approval secret.
+        empty_folder = None if folder else tempfile.mkdtemp(prefix="crewai-bridge-")
+        try:
             if listed and listed.in_repo:
                 _check_repo_step(cap, listed)
             try:
@@ -740,15 +741,15 @@ def execute(req: ExecuteRequest, cap: Capability = Depends(authenticate)):
                 swapped = bool(listed) and _undo_swapped_add(listed.repo_files)
             if swapped:
                 raise HTTPException(status_code=403, detail="Only a regular file can be added")
-    except HTTPException as e:
-        raise refuse("BLOCKED_PATH", e.detail)
-    except subprocess.TimeoutExpired:
-        raise refuse("TIMEOUT", "Command timed out", 408)
-    except (OSError, ValueError, subprocess.CalledProcessError) as e:
-        raise refuse("NOT_STARTED", f"Command could not be started: {e}"[:200], 500)
-    finally:
-        if empty_folder:
-            shutil.rmtree(empty_folder, ignore_errors=True)
+        except HTTPException as e:
+            raise refuse("BLOCKED_PATH", e.detail)
+        except subprocess.TimeoutExpired:
+            raise refuse("TIMEOUT", "Command timed out", 408)
+        except (OSError, ValueError, subprocess.CalledProcessError) as e:
+            raise refuse("NOT_STARTED", f"Command could not be started: {e}"[:200], 500)
+        finally:
+            if empty_folder:
+                shutil.rmtree(empty_folder, ignore_errors=True)
 
     audit_log(cap.agent_id, "execute", {
         "cmd": req.command, "dir": folder or "empty", "authority": authority,
