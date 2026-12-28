@@ -471,6 +471,29 @@ def test_an_amount_per_share_is_not_the_total(beliefs, pipeline, said, correctio
             right.replace("0.20", "0.30")).decision == GroundingDecision.BLOCK
 
 
+@pytest.mark.parametrize("loss", [
+    "-€10 million", "€-10 million", "EUR -10 million", "-10 million EUR",
+    "−€10 million", "minus €10 million", "negative €10 million",
+])
+def test_a_loss_is_not_a_profit(beliefs, pipeline, loss):
+    said = "Tallink net profit was €10 million in Q3 2024."
+    assert "NOT SAVED" not in _teach(pipeline, said, f"actually it was {loss}")[0]
+
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+    for right in (loss, "-€10 million"):
+        assert pipeline().check_egress(
+            said.replace("€10 million", right)).decision == GroundingDecision.ALLOW
+
+
+def test_a_dash_between_words_is_not_a_minus(beliefs, pipeline):
+    _teach(pipeline, SAID, CORRECTION)
+
+    for dash in ("-", "–", "—"):
+        said = f"Tallink share price on April 14, 2022 {dash} €0.595."
+        assert pipeline().check_egress(said).decision == GroundingDecision.ALLOW
+    assert same_amount("€0.50-€0.70", "€0.50") is True
+
+
 def test_a_total_after_an_amount_per_share_is_not_saved(beliefs, pipeline):
     said = "Tallink profit was €0.30 per share in Q3 2024."
 

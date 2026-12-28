@@ -1699,6 +1699,18 @@ def noted_rows(kb_name: str, collection: str) -> dict[str, Optional[tuple[str, d
             for (name, doc_id), row in state.items() if name == collection}
 
 
+def waiting_rows(kb_name: str, collection: str) -> dict[str, Optional[tuple[str, dict]]]:
+    """Those of ``noted_rows`` that were noted since the oldest write of a
+    worker process that still waits. For all others the library is right: not
+    every change to it is noted."""
+    waiting = waiting_writes(kb_name)
+    if not waiting:
+        return {}
+    noted = noted_rows(kb_name, collection)
+    return {row.doc_id: noted[row.doc_id] for row in read_since(kb_name, min(waiting))
+            if row.collection == collection and row.doc_id in noted}
+
+
 def surviving_ids(kb_name: str, collection: str, where: Optional[dict] = None) -> list[str]:
     """Doc ids a full replay would bring back into ``collection``, or those of
     them that have the labels ``where``."""

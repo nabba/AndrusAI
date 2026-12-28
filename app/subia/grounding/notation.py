@@ -143,13 +143,18 @@ _SPACE = "[ \u00a0\u202f]"
 
 SCALE = "thousand|million|billion|trillion|mln|mio|mn|bn|mrd|mld|trn|tn"
 
+# Right before an amount: a dash with a space after it, or in "€5-€7", is none.
+MINUS = "[-\u2212\u2013]"
+
 AMOUNT = re.compile(
     rf"""
+    (?P<minus>(?<![^\s(])(?:{MINUS}|(?:minus|negative)\s+))?
     # The end of a day: "in 2022 EUR 787 million", "on April 14 €0.60"
     (?!(?:19|20)\d\d\s+{_SIGN}\s*\d)
     (?!\d{{1,2}}\s+{_SIGN}\s*(?!\d{{1,2}}\.\d{{1,2}}\.\d{{4}})
        \d[\d.,]*(?:[.,]\d|\s*(?:{SCALE}|[kmb])\b))
     (?:(?P<before>(?:\b(?-i:[A-Z]{{1,3}}))?[€$£¥]|(?<![\w.,])(?:{CODES}))\s*
+          (?P<minus_after>{MINUS})?
        |(?<![\w.,]))
     (?P<number>\d{{1,3}}(?:{_SPACE}\d{{3}})+(?!\d)(?:[.,]\d+)?|\d+(?:[.,]\d+)*)
     (?:\s*(?P<word>{SCALE})\b
@@ -200,6 +205,8 @@ def _readings(amount: str) -> tuple[set[float], set[float]]:
     if match is None:
         return set(), set()
     scale = _SCALES.get((match["word"] or match["letter"] or "").lower(), 1.0)
+    if match["minus"] or match["minus_after"]:
+        scale = -scale
     groups = re.split(_SPACE, match["number"])
     shorter = "" if match["before"] else "".join(groups[1:])
     values = [value * scale for value in _read("".join(groups))]
@@ -243,7 +250,7 @@ def far_apart(one: str, other: str) -> bool:
     """Whether one amount is more than a thousand times the other. They are
     then no two values of one figure: a total and the profit per share, or
     "€12" for "€12 million"."""
-    return any(max(a, b) > 1000 * min(a, b) > 0
+    return any(max(abs(a), abs(b)) > 1000 * min(abs(a), abs(b)) > 0
                for a in _readings(one)[0] for b in _readings(other)[0])
 
 

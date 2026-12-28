@@ -86,6 +86,7 @@ class EpisodeStore:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._rest_until = 0.0
+        self._late: list[threading.Thread] = []   # what took too long to embed
 
     def add(self, record: dict) -> str:
         """Store a record and return its id. Raises OSError on failure."""
@@ -164,7 +165,8 @@ class EpisodeStore:
         """
         from app.memory.chromadb_manager import embed
 
-        if time.monotonic() < self._rest_until:
+        self._late = [thread for thread in self._late if thread.is_alive()]
+        if self._late or time.monotonic() < self._rest_until:
             raise TimeoutError("embedding was too slow a moment ago")
         vectors: Future = Future()
 
@@ -174,10 +176,12 @@ class EpisodeStore:
             except Exception as exc:
                 vectors.set_exception(exc)
 
-        threading.Thread(target=work, name="episode-embed", daemon=True).start()
+        thread = threading.Thread(target=work, name="episode-embed", daemon=True)
+        thread.start()
         try:
             return vectors.result(timeout=_PATIENCE_SECONDS)
         except TimeoutError:
+            self._late.append(thread)
             self._rest_until = time.monotonic() + _REST_SECONDS
             raise
 

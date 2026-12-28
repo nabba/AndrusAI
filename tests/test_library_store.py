@@ -1322,6 +1322,36 @@ def test_a_lesson_that_a_worker_has_replaced_is_not_current(workspace, monkeypat
         "r1": "superseded", "r2": "active"}
 
 
+def test_a_waiting_write_does_not_bring_back_what_a_lesson_was(workspace):
+    """The ledger can have an older status than the index: nothing noted the
+    changes to the index there."""
+    from app.memory import source_ledger as ledger
+    from app.self_improvement import integrator
+    from app.self_improvement.types import SkillRecord
+
+    def save(record_id: str, status: str) -> None:
+        assert integrator.update_record(SkillRecord(
+            id=record_id, topic="refunds", content_markdown="", kb="episteme",
+            status=status))
+
+    save("r1", "active")
+    save("r2", "active")
+    save("r1", "superseded")
+    # What the ledger has now is what a rebuild brings back.
+    noted = ledger.noted_rows("memory", "skill_records")
+    assert {name: labels["status"] for name, (_, labels) in noted.items()} == {
+        "r1": "superseded", "r2": "active"}
+
+    index = integrator._get_records_collection()
+    index.update(ids=["r2"], metadatas=[{"status": "archived"}])   # not noted
+    time.sleep(1.1)     # a write counts from a second before it
+    with ledger.worker_write("memory"):
+        ledger.append_row("memory", "another_collection", "x", "unrelated", {})
+
+    assert integrator.lesson_statuses(["r1", "r2"]) == {
+        "r1": "superseded", "r2": "archived"}
+
+
 def test_cutting_a_research_text_does_not_repeat_its_end():
     from app.episteme.ingestion import chunk_text
 

@@ -261,9 +261,8 @@ def _persist_record(record: SkillRecord) -> bool:
             "kb": record.kb, "status": record.status,
             "topic": record.topic[:200], "created_at": record.created_at,
         }
-        from app.memory.chromadb_manager import embed
-        col.upsert(ids=[record.id], documents=[doc], metadatas=[meta],
-                    embeddings=[embed(doc)])
+        from app.memory.library_store import put_entry
+        put_entry("memory", col, record.id, doc, meta)
         return True
     except Exception:
         logger.debug("_persist_record failed", exc_info=True)

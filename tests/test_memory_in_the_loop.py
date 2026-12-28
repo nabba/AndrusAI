@@ -283,7 +283,13 @@ def test_a_hanging_model_does_not_hold_up_the_task(tiers, monkeypatch, manager):
 
     assert time.monotonic() - started < 5
     assert asked == [TASK]      # the second task did not ask again
+    monkeypatch.setattr(tiers.curated, "_rest_until", 0.0)
+    assert "[Memory]" not in _context(loop, TASK)
+    assert asked == [TASK]      # nor does a later one, while the first still hangs
     answer.set()
+    for thread in threading.enumerate():
+        if thread.name == "episode-embed":
+            thread.join(timeout=10)
     monkeypatch.setattr(tiers.curated, "_rest_until", 0.0)
     monkeypatch.setattr(episode_store, "_PATIENCE_SECONDS", 5)
     assert "[Memory]" in _context(loop, TASK)

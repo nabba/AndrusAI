@@ -274,7 +274,7 @@ def remove_file(folder: Path, filename: str) -> None:
 def rows_now(kb: str, col: Any, ids: list[str]) -> dict[str, tuple[str, dict]]:
     """The text and labels of those of the passages that exist, also of what a
     worker process has written and the library does not have yet."""
-    from app.memory.source_ledger import noted_rows, waiting_writes
+    from app.memory.source_ledger import waiting_rows
 
     stored: dict[str, tuple[str, dict] | None] = {}
     for start in range(0, len(ids), _BATCH):
@@ -282,8 +282,7 @@ def rows_now(kb: str, col: Any, ids: list[str]) -> dict[str, tuple[str, dict]]:
                         include=["documents", "metadatas"]) or {}
         stored.update(zip(found.get("ids") or [], zip(
             found.get("documents") or [], found.get("metadatas") or [])))
-    if _notes_itself(col) or waiting_writes(kb):
-        stored.update(noted_rows(kb, col.name))
+    stored.update(waiting_rows(kb, col.name))
     return {name: (stored[name][0], stored[name][1] or {})
             for name in ids if stored.get(name)}
 
@@ -298,6 +297,18 @@ def add_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None
         earlier = rows_now(kb, col, [entry_id]).get(entry_id)
         write_passages(kb, col, [entry_id], [text],
                        [(earlier[1] or None) if earlier else labels])
+
+
+def put_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None:
+    """Store an entry, or the new version of one that is there already."""
+    from app.memory.chromadb_manager import embed
+
+    embedding = embed(text)
+    with library_lock(kb):
+        col.upsert(ids=[entry_id], documents=[text], metadatas=[labels],
+                   embeddings=[embedding])
+        if not _notes_itself(col):
+            _note_added(kb, col.name, [entry_id], [text], [labels])
 
 
 def write_passages(

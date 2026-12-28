@@ -22,7 +22,7 @@ from typing import Optional
 from .belief_adapter import BeliefAdapter
 from .claims import Figure
 from .notation import (
-    ABOUT, CODES, SCALE, amount_at, amounts_in, days_in, days_written, far_apart,
+    ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, days_in, days_written, far_apart,
     same_amount, split_days, whole_amount)
 from .source_registry import SourceRegistry
 
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Enough to find an amount. `whole_amount` says where it starts and ends.
 _NUMBER = r"\b\d[\d.,]*"
-_MONEY = (rf"(?:[€$£¥]|\b(?:{CODES})\b)\s*\d[\d.,]*"
+_MONEY = (rf"(?:[€$£¥]|\b(?:{CODES})\b)\s*{MINUS}?\d[\d.,]*"
           rf"|{_NUMBER}(?:\s*(?:{SCALE}|[kmb])\b)?\s*(?:[€$£¥]|(?:{CODES})\b)")
 
 _CORRECTION_PATTERNS = [
