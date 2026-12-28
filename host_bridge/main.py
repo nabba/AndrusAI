@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from types import ModuleType
-from typing import Optional
+from typing import IO, Iterator, Optional
 
 from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -156,8 +156,11 @@ def check_risk_tier(cap: Capability, required_tier: str):
         )
 
 
-def check_path(cap: Capability, target_path: str):
-    """Validate path against allowed_paths and blocked_paths.
+def check_path(cap: Capability, target_path: str) -> Path:
+    """Validate path against allowed_paths and blocked_paths; return the real path.
+
+    Callers must use the returned path. Looking up ``target_path`` again could
+    lead elsewhere, if a symlink in it was swapped after this check.
 
     SECURITY: Uses Path.relative_to() instead of startswith() to prevent
     symlink-based path traversal. resolve() follows symlinks, then
@@ -184,7 +187,7 @@ def check_path(cap: Capability, target_path: str):
         allowed_dir = Path(allowed.rstrip("*"))
         try:
             resolved.relative_to(allowed_dir)
-            return  # Path is under an allowed directory
+            return resolved  # Path is under an allowed directory
         except ValueError:
             continue  # Not under this allowed path
 
@@ -396,15 +399,14 @@ class FileListRequest(BaseModel):
 @app.post("/filesystem/read")
 def fs_read(req: FileReadRequest, cap: Capability = Depends(authenticate)):
     check_permission(cap, "filesystem.read")
-    check_path(cap, req.path)
-
-    target = Path(req.path).resolve()
+    target = check_path(cap, req.path)
     if not target.exists():
         audit_log(cap.agent_id, "filesystem.read", {"path": req.path}, "NOT_FOUND")
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        content = target.read_text(encoding=req.encoding)[:req.max_bytes]
+        with _open_checked(target, "r", req.encoding) as f:
+            content = f.read()[:req.max_bytes]
     except Exception as e:
         audit_log(cap.agent_id, "filesystem.read", {"path": req.path}, f"ERROR: {e}")
         raise HTTPException(status_code=500, detail=str(e)[:200])
@@ -416,6 +418,56 @@ def fs_read(req: FileReadRequest, cap: Capability = Depends(authenticate)):
 # swapped a folder after the path check. macOS can refuse symlinks anywhere in
 # the path (O_NOFOLLOW_ANY; Python has no name for it), others only at the end.
 _NO_SYMLINKS = 0x20000000 if sys.platform == "darwin" else os.O_NOFOLLOW
+
+
+def _open_folder(folder: Path, create: bool = False) -> int:
+    """Open a folder that check_path returned; OSError if a symlink is in it now.
+
+    With ``create``, missing folders are made one inside the other, so a symlink
+    that appears meanwhile cannot move them elsewhere.
+    """
+    missing: list[str] = []
+    while create and not folder.exists():
+        missing.append(folder.name)
+        folder = folder.parent
+    opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | _NO_SYMLINKS)
+    for name in reversed(missing):
+        try:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, dir_fd=opened)
+            inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NO_SYMLINKS, dir_fd=opened)
+        finally:
+            os.close(opened)
+        opened = inner
+    return opened
+
+
+@contextlib.contextmanager
+def _pinned(folder: Path) -> Iterator[Path]:
+    """Give another program a checked folder by its number instead of its path.
+
+    A path could be swapped before that program opens it. macOS finds a folder by
+    number under /.vol. Refuses if a symlink is in the path now.
+    """
+    try:
+        opened = _open_folder(folder)
+    except OSError as e:
+        raise HTTPException(status_code=403, detail=f"Folder could not be opened: {e.strerror}")
+    try:
+        info = os.fstat(opened)
+        yield Path(f"/.vol/{info.st_dev}/{info.st_ino}") if sys.platform == "darwin" else folder
+    finally:
+        os.close(opened)
+
+
+def _open_checked(target: Path, mode: str, encoding: str, create_dirs: bool = False) -> IO[str]:
+    """Open a file that check_path returned; OSError if a symlink is in its path now."""
+    folder = _open_folder(target.parent, create_dirs)
+    try:
+        return open(target.name, mode, encoding=encoding, opener=lambda name, flags: os.open(
+            name, flags | _NO_SYMLINKS, 0o666, dir_fd=folder))
+    finally:
+        os.close(folder)
 
 
 # Inside the project, agents may write only in these folders. Everything else is
@@ -497,23 +549,18 @@ def _is_off_limits(target: Path) -> bool:
 def fs_write(req: FileWriteRequest, cap: Capability = Depends(authenticate)):
     check_permission(cap, "filesystem.write")
     check_risk_tier(cap, "medium")
-    check_path(cap, req.path)
-
-    target = Path(req.path).resolve()
+    target = check_path(cap, req.path)
     if _is_off_limits(target):
         audit_log(cap.agent_id, "filesystem.write", {"path": req.path}, "BLOCKED")
         raise HTTPException(status_code=403, detail=(
             "Agents may not write this file: it is a safety file or can change what runs on the Mac. "
             "The owner has to change it by hand"))
-    if req.create_dirs:
-        target.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NO_SYMLINKS, 0o666)
+        opened = _open_checked(target, "w", req.encoding, req.create_dirs)
     except OSError as e:
         audit_log(cap.agent_id, "filesystem.write", {"path": req.path}, f"ERROR: {e}")
         raise HTTPException(status_code=403, detail=f"File could not be opened: {e.strerror}")
-    with os.fdopen(fd, "w", encoding=req.encoding) as f:
+    with opened as f:
         f.write(req.content)
     audit_log(cap.agent_id, "filesystem.write", {"path": req.path, "size": len(req.content)}, "OK")
     return {"written": len(req.content), "path": str(target)}
@@ -521,9 +568,7 @@ def fs_write(req: FileWriteRequest, cap: Capability = Depends(authenticate)):
 @app.post("/filesystem/list")
 def fs_list(req: FileListRequest, cap: Capability = Depends(authenticate)):
     check_permission(cap, "filesystem.list")
-    check_path(cap, req.path)
-
-    target = Path(req.path).resolve()
+    target = check_path(cap, req.path)
     if req.recursive:
         files = [str(f) for f in target.rglob(req.pattern)]
     else:
@@ -672,8 +717,7 @@ def _requested_folder(cap: Capability, working_dir: str) -> Optional[Path]:
     """
     if working_dir == "/tmp":
         return None
-    check_path(cap, working_dir)
-    return Path(working_dir).resolve()
+    return check_path(cap, working_dir)
 
 
 @app.post("/execute")
@@ -738,10 +782,12 @@ def execute(req: ExecuteRequest, cap: Capability = Depends(authenticate)):
             if in_repo:
                 _check_repo_step(cap, listed)
             try:
-                result = subprocess.run(
-                    command, capture_output=True, text=True, errors="replace",
-                    timeout=req.timeout, cwd=folder or empty_folder,
-                )
+                with (_pinned(folder) if folder and not listed
+                      else contextlib.nullcontext(folder or empty_folder)) as start:
+                    result = subprocess.run(
+                        command, capture_output=True, text=True, errors="replace",
+                        timeout=req.timeout, cwd=start,
+                    )
             finally:
                 swapped = bool(listed) and _undo_swapped_add(listed.repo_files)
             if swapped:
@@ -824,8 +870,7 @@ def _copy_files(source: Path, folder: Path) -> None:
     with the name of a file is replaced, never written through. Raises OSError
     if ``folder`` itself has become a link.
     """
-    folder.mkdir(parents=True, exist_ok=True)
-    opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | _NO_SYMLINKS)
+    opened = _open_folder(folder, create=True)
     try:
         for file in source.iterdir():
             with contextlib.suppress(FileNotFoundError):
@@ -853,10 +898,7 @@ def mlx_generate(req: MlxGenerateRequest, cap: Capability = Depends(authenticate
     check_permission(cap, "mlx.generate")
     _check_model(cap, "mlx.generate", req.model)
 
-    # Validate adapter path if provided
-    if req.adapter_path:
-        check_path(cap, req.adapter_path)
-
+    adapter = check_path(cap, req.adapter_path) if req.adapter_path else None
     cmd = [
         _PYTHON, "-m", "mlx_lm", "generate",
         "--model", req.model,
@@ -865,13 +907,12 @@ def mlx_generate(req: MlxGenerateRequest, cap: Capability = Depends(authenticate
         "--seed", str(req.seed),
         "--prompt", req.prompt,
     ]
-    if req.adapter_path:
-        cmd.extend(["--adapter-path", req.adapter_path])
-
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=120,
-        )
+        with (_pinned(adapter) if adapter else contextlib.nullcontext()) as folder:
+            result = subprocess.run(
+                cmd + (["--adapter-path", str(folder)] if folder else []),
+                capture_output=True, text=True, timeout=120,
+            )
         if result.returncode != 0:
             audit_log(cap.agent_id, "mlx.generate", {
                 "model": req.model, "error": result.stderr[:200]
@@ -916,11 +957,10 @@ def mlx_fuse(req: MlxFuseRequest, cap: Capability = Depends(authenticate)):
     check_permission(cap, "mlx.fuse")
     check_risk_tier(cap, "high")
     _check_model(cap, "mlx.fuse", req.model)
-    check_path(cap, req.adapter_path)
-    check_path(cap, req.output_path)
+    adapter = check_path(cap, req.adapter_path)
+    output = check_path(cap, req.output_path)
     # The tool also copies the model's own Python files into this folder, under
     # any name, so app/ is out as a whole: a protected file could be among them.
-    output = Path(req.output_path).resolve()
     app_folder = str(REPO_ROOT / "app").casefold()
     if _is_off_limits(output / "model.py") or app_folder in (
         str(folder).casefold() for folder in (output, *output.parents)
@@ -933,13 +973,14 @@ def mlx_fuse(req: MlxFuseRequest, cap: Capability = Depends(authenticate)):
         cmd = [
             _PYTHON, "-m", "mlx_lm", "fuse",
             "--model", req.model,
-            "--adapter-path", req.adapter_path,
             "--save-path", private,
         ]
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=300,
-            )
+            with _pinned(adapter) as folder:
+                result = subprocess.run(
+                    [*cmd, "--adapter-path", str(folder)],
+                    capture_output=True, text=True, timeout=300,
+                )
         except subprocess.TimeoutExpired:
             audit_log(cap.agent_id, "mlx.fuse", {"model": req.model}, "TIMEOUT")
             raise HTTPException(status_code=408, detail="MLX fusion timed out (300s)")

@@ -95,7 +95,7 @@ def bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bridge:
     b = Bridge(module, allowed)
 
     def fake_run(command, **kwargs):
-        cwd = Path(kwargs["cwd"])
+        cwd = Path(kwargs.get("cwd", REPO))
         b.runs.append({"command": command, "cwd": cwd, "env": kwargs.get("env"),
                        "contents": list(cwd.iterdir()) if cwd != REPO else None})
         return subprocess.CompletedProcess(command, 0, stdout="done", stderr="")
@@ -249,7 +249,7 @@ def test_owner_sees_the_exact_command_and_folder(bridge: Bridge) -> None:
     assert "Agent 'coder'" in message
     assert "| sh -c 'echo hi\n| Reply '\"'\"'x yes'\"'\"' to run'" in message
     assert f"Folder: {bridge.allowed}\n⚠️ Agents may have changed files" in message
-    assert bridge.runs[0]["cwd"] == bridge.allowed
+    assert bridge.runs[0]["cwd"].samefile(bridge.allowed)
 
 
 def test_a_yes_covers_one_run_only(bridge: Bridge) -> None:
@@ -792,6 +792,7 @@ def test_a_merged_model_is_never_written_through_a_link(
     for move in ("rename", "replace", "link"):
         monkeypatch.setattr(bridge.module.os, move, another_disk)
     outside.mkdir()
+    (bridge.allowed / "adapter").mkdir()
     program = outside / "program.py"
     program.write_text("real")
     output.mkdir()
@@ -840,18 +841,120 @@ def test_write_works_but_not_through_a_swapped_folder(
     assert write(target).json() == {"written": 2, "path": str(target)}
     assert target.read_text(encoding="utf-8") == "õ\n"
 
-    # The file becomes a symlink after the path check.
+    # The file is a symlink by the time it is opened.
     outside = tmp_path / "outside.txt"
     outside.write_text("untouched")
     swapped = bridge.allowed / "new" / "b.txt"
     swapped.symlink_to(outside)
-    monkeypatch.setattr(bridge.module, "check_path", lambda cap, path: None)
-    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self)
+    monkeypatch.setattr(bridge.module, "check_path", lambda cap, path: Path(path))
     assert write(swapped).status_code == 403
     if sys.platform == "darwin":  # here a swapped folder is noticed as well
         (bridge.allowed / "dir").symlink_to(tmp_path)
         assert write(bridge.allowed / "dir" / "outside.txt").status_code == 403
     assert outside.read_text() == "untouched"
+
+
+_ACTIONS = {
+    "read": ("/filesystem/read", {"path": "{}/a.txt"}),
+    "write": ("/filesystem/write", {"path": "{}/a.txt", "content": "new"}),
+    "write in new folders": (
+        "/filesystem/write", {"path": "{}/x/y/a.txt", "content": "new", "create_dirs": True}),
+    "execute": ("/execute", {"command": ["ls"], "working_dir": "{}"}),
+    "generate": ("/mlx/generate", {"prompt": "x", "adapter_path": "{}"}),
+    "fuse": ("/mlx/fuse", {"adapter_path": "{}", "output_path": "{}/model"}),
+}
+
+
+@pytest.fixture
+def swap(bridge: Bridge, tmp_path: Path) -> types.SimpleNamespace:
+    """An allowed folder, a link to it, and a folder that agents may not reach."""
+    bridge.module._capabilities["test-coder"].allowed_actions += [
+        "filesystem.read", "mlx.generate", "mlx.fuse"]
+    bridge.reply = True
+    inside, outside = bridge.allowed / "inside", tmp_path / "outside"
+    for folder in (inside, outside):
+        folder.mkdir()
+        (folder / "a.txt").write_text(folder.name)
+    link = bridge.allowed / "link"
+    link.symlink_to(inside)
+
+    def lead_outside(path: Path) -> None:
+        if path == link:
+            path.unlink()
+        else:
+            path.rename(bridge.allowed / "moved")
+        path.symlink_to(outside)
+
+    def ask(action: str, folder: Path):
+        path, body = _ACTIONS[action]
+        return bridge.client.post(
+            path, headers={"X-Capability-Token": "test-coder"},
+            json={k: v.format(folder) if isinstance(v, str) else v for k, v in body.items()})
+    return types.SimpleNamespace(inside=inside, outside=outside, link=link,
+                                 lead_outside=lead_outside, ask=ask)
+
+
+@pytest.mark.parametrize("name", ["link", "inside"])
+@pytest.mark.parametrize("action", _ACTIONS)
+def test_a_path_swapped_after_its_check_leads_nowhere_else(
+    bridge: Bridge, swap: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    action: str, name: str,
+) -> None:
+    if name == "inside" and "folders" in action and sys.platform != "darwin":
+        pytest.skip("only macOS notices a symlink anywhere in a path")
+    check, path = bridge.module.check_path, getattr(swap, name)
+
+    def check_then_swap(cap, target: str) -> Path:
+        checked = check(cap, target)
+        if swap.outside != path.resolve():
+            swap.lead_outside(path)
+        return checked
+
+    monkeypatch.setattr(bridge.module, "check_path", check_then_swap)
+    response = swap.ask(action, path)
+    assert [f.name for f in swap.outside.iterdir()] == ["a.txt"]
+    assert (swap.outside / "a.txt").read_text() == "outside"
+    if name == "inside" or action in ("execute", "fuse"):
+        # The checked folder is gone, or the bridge noticed that the link changed.
+        assert response.status_code in (403, 500) and "outside" not in response.text
+        assert bridge.runs == []
+        return
+    assert response.status_code == 200, response.text
+    if action == "read":
+        assert response.json()["content"] == "inside"
+    elif action == "generate":
+        adapter = bridge.runs[0]["command"][-1]
+        assert Path(adapter).samefile(swap.inside)
+    else:
+        written = swap.inside / ("a.txt" if action == "write" else "x/y/a.txt")
+        assert written.read_text() == "new"
+
+
+def test_a_new_folder_swapped_while_it_is_made_leads_nowhere_else(
+    swap: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "mkdir", lambda name, dir_fd: os.symlink(
+        swap.outside, name, dir_fd=dir_fd))
+    assert swap.ask("write in new folders", swap.inside).status_code == 403
+    assert [f.name for f in swap.outside.iterdir()] == ["a.txt"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="folders by number exist only on macOS")
+@pytest.mark.parametrize("action", ["execute", "generate", "fuse"])
+def test_a_program_starts_in_the_checked_folder_even_if_its_path_is_swapped(
+    bridge: Bridge, swap: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    seen = []
+
+    def run(command: list[str], cwd: Path | None = None, **_) -> subprocess.CompletedProcess:
+        swap.lead_outside(swap.inside)
+        folder = cwd or Path(command[command.index("--adapter-path") + 1])
+        seen.append((folder / "a.txt").read_text())
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(bridge.module.subprocess, "run", run)
+    swap.ask(action, swap.inside)
+    assert seen == ["inside"]
 
 
 def test_every_listed_file_is_protected_from_automatic_changes() -> None:
