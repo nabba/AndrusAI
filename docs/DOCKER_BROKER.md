@@ -39,7 +39,8 @@ The filter knows what is allowed and refuses the rest (`403 docker-broker: refus
   their memory limits, and details of the two images.
 
 Pulling or building images, `exec`, volumes, networks and copying files are
-refused. The rules are in `policy.py` (start requests) and `server.py` (the rest).
+refused. The filter hangs up on a caller that sends nothing for 30 seconds, and on
+callers beyond 64 at a time, so stalled ones cannot block it. The rules are in `policy.py` (start requests) and `server.py` (the rest).
 
 ## Giving code to a sandbox
 

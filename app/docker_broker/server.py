@@ -43,6 +43,8 @@ logger = logging.getLogger("docker_broker")
 _UPSTREAM_TIMEOUT = float(os.environ.get("DOCKER_BROKER_UPSTREAM_TIMEOUT", "1800"))
 _MAX_BODY_BYTES = 8 * 1024 * 1024
 _RETRY_SECONDS = 2.0
+# Every running job holds one connection, for its "wait".
+_MAX_CONNECTIONS = 64
 
 _VERSIONED = re.compile(r"(/v[0-9]{1,2}\.[0-9]{1,3})?(/.*)")
 _IMAGE = re.compile(r"/images/([^%?#]+)/json")
@@ -149,6 +151,7 @@ def _remove_leftovers(containers: list[str]) -> None:
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "docker-broker/2.0"
+    timeout = 30  # seconds without data from the caller, not the wait for Docker
 
     def log_message(self, fmt: str, *args: object) -> None:
         logger.info("%s %s", self.address_string(), fmt % args)
@@ -169,7 +172,11 @@ class _Handler(BaseHTTPRequestHandler):
                 or not length.isdigit() or int(length) > _MAX_BODY_BYTES):
             self.close_connection = True  # the rest of the body is still unread
             raise Refused("the body is too large or has no plain length")
-        return self.rfile.read(int(length))
+        try:
+            return self.rfile.read(int(length))
+        except TimeoutError:
+            self.close_connection = True
+            raise Refused("the body did not arrive in time") from None
 
     def _pass_on(self, body: bytes) -> tuple[int, str, bytes]:
         """Check one request, send it to Docker, and return the answer."""
@@ -225,6 +232,30 @@ class _Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = _handle
 
 
+class _Server(ThreadingHTTPServer):
+    """Hangs up on callers beyond _MAX_CONNECTIONS at a time."""
+
+    def __init__(self, *args: Any) -> None:
+        self._free = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        super().__init__(*args)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._free.acquire(blocking=False):
+            logger.warning("REFUSED a connection: %d are open already", _MAX_CONNECTIONS)
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # no thread was started, so nobody else frees it
+            self._free.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._free.release()
+
+
 def main() -> int:
     """Run the filter until it is stopped."""
     logging.basicConfig(
@@ -237,7 +268,7 @@ def main() -> int:
     leftovers = _find_leftovers()  # before new containers can start
     threading.Thread(target=_remove_leftovers, args=(leftovers,), daemon=True).start()
     host, _, port = os.environ.get("DOCKER_BROKER_LISTEN", "0.0.0.0:2375").rpartition(":")
-    server = ThreadingHTTPServer((host or "0.0.0.0", int(port)), _Handler)
+    server = _Server((host or "0.0.0.0", int(port)), _Handler)
     logger.info("docker-broker listening on %s:%s, Docker at %s:%d, images: %s",
                 host, port, *_upstream(), ", ".join(image_allowlist()))
     try:

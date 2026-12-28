@@ -6,7 +6,9 @@ around the filter that the December 2026 review found has a test here.
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
 from collections.abc import Iterator
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -137,6 +139,7 @@ class _FakeDocker(BaseHTTPRequestHandler):
     seen: list[tuple[str, str, bytes, dict[str, str]]] = []
     labels: dict[str, dict[str, str]] = {}  # of the containers created here
     refused_removals = 0
+    job_seconds = 0.0
 
     def log_message(self, *args: object) -> None:
         pass
@@ -145,6 +148,8 @@ class _FakeDocker(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         _FakeDocker.seen.append((self.command, self.path, body, dict(self.headers)))
         path = self.path.split("?")[0]
+        if path.endswith("/wait"):
+            time.sleep(_FakeDocker.job_seconds)
         status, answer = 200, {"StatusCode": 0, "MemTotal": 1, "Name": "the-mac"}
         if path.endswith("/containers/create"):
             _FakeDocker.labels[CREATED] = json.loads(body).get("Labels") or {}
@@ -180,8 +185,8 @@ def broker(monkeypatch) -> Iterator[int]:
     _FakeDocker.seen.clear()
     _FakeDocker.labels.clear()
     monkeypatch.setattr(broker_server, "_own_containers", set())
-    servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler)
-               for handler in (_FakeDocker, broker_server._Handler)]
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), _FakeDocker),
+               broker_server._Server(("127.0.0.1", 0), broker_server._Handler)]
     for server in servers:
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     monkeypatch.setenv("DOCKER_BROKER_UPSTREAM", f"http://127.0.0.1:{servers[0].server_port}")
@@ -285,6 +290,51 @@ def test_a_body_without_a_plain_length_is_refused(broker):
     assert _FakeDocker.seen == []
 
 
+@pytest.mark.parametrize("sent", [
+    b"", b"POST /containers/create HTTP/1.1\r\nContent-Length: 9\r\n\r\n{"])
+def test_a_silent_caller_is_cut_off(broker, monkeypatch, sent):
+    assert 0 < broker_server._Handler.timeout <= 60
+    monkeypatch.setattr(broker_server._Handler, "timeout", 0.05)
+    with socket.create_connection(("127.0.0.1", broker), timeout=5) as caller:
+        caller.sendall(sent)
+        answer = b"".join(iter(lambda: caller.recv(4096), b""))  # until it hangs up
+    assert answer.startswith(b"HTTP/1.1 403") if sent else answer == b""
+    assert _FakeDocker.seen == []
+
+
+def test_a_job_may_run_longer_than_a_caller_may_be_silent(broker, monkeypatch):
+    _ask(broker, "POST", "/containers/create", _evolver_body())
+    monkeypatch.setattr(broker_server._Handler, "timeout", 0.05)
+    monkeypatch.setattr(_FakeDocker, "job_seconds", 0.3)
+    assert _ask(broker, "POST", f"/containers/{CREATED}/wait")[0] == 200
+
+
+def test_callers_beyond_the_limit_are_turned_away_until_others_leave(monkeypatch):
+    monkeypatch.setattr(broker_server, "_MAX_CONNECTIONS", 2)
+    server = broker_server._Server(("127.0.0.1", 0), broker_server._Handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    callers = []
+    try:
+        for _ in range(3):  # more than once: every place is given back
+            callers = [socket.create_connection(server.server_address, timeout=5)
+                       for _ in range(3)]
+            assert callers[2].recv(1) == b""
+            callers[0].setblocking(False)
+            with pytest.raises(BlockingIOError):
+                callers[0].recv(1)
+            for caller in callers:
+                caller.close()
+            deadline = time.monotonic() + 5
+            while server._free._value < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server._free._value == 2
+    finally:
+        for caller in callers:
+            caller.close()
+        server.shutdown()
+        server.server_close()
+
+
 def test_a_restart_finds_only_what_this_installation_started(broker, monkeypatch):
     _ask(broker, "POST", "/containers/create", _evolver_body())
     _FakeDocker.labels["d" * 64] = {OWN_LABEL: "crewai-team-copy"}
@@ -321,7 +371,7 @@ def test_leftovers_are_found_before_new_containers_can_start(monkeypatch):
 
         def server_close(self) -> None: ...
 
-    monkeypatch.setattr(broker_server, "ThreadingHTTPServer", _Server)
+    monkeypatch.setattr(broker_server, "_Server", _Server)
     monkeypatch.setattr(broker_server, "_find_leftovers", lambda: order.append("find") or [CREATED])
     monkeypatch.setattr(broker_server, "_remove_leftovers",
                         lambda containers: containers == [CREATED] and removed.set())
