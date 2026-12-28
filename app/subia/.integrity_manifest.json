@@ -49,8 +49,8 @@
       "size": 6909
     },
     "app/subia/belief/store.py": {
-      "sha256": "e79ea6b1845c43484ec731bfc5b7525cd2b6e0f289ebb16a3a61eeefc5023eb5",
-      "size": 26617
+      "sha256": "7fc52a3db81f61065ec0aac14a9e06a094b58ce1f57812f218489dd864af215d",
+      "size": 26552
     },
     "app/subia/belief/world_model.py": {
       "sha256": "acbf50e5fba7568f6d1a8d8e3ec0bddf630f1a629861c952821dcd935c48d646",
@@ -133,20 +133,20 @@
       "size": 2939
     },
     "app/subia/grounding/belief_adapter.py": {
-      "sha256": "74dcab236042826c5e9dc336876806d0f19c7a88c1a0c0831da74b2c7c63def6",
-      "size": 9212
+      "sha256": "316c5b8a68a3a91f0cd60e75c376316eed80ef076b7ab007a31ffebe6460f6e9",
+      "size": 8134
     },
     "app/subia/grounding/claims.py": {
-      "sha256": "3701c4661f7612503e4848bdd8e131252d27fc8b61d2afd1ccaef2ba7913a4fd",
-      "size": 31539
+      "sha256": "7d31857acc9e7e0e94906fd5f89fe9cd057b0ab93658446f9906d1e18b72fa82",
+      "size": 31962
     },
     "app/subia/grounding/correction.py": {
-      "sha256": "4cb8b5ddb61bb07f360a542191f14d2a80941a6b1797f346373700a77b70c1e7",
-      "size": 30731
+      "sha256": "1d474cf4d9e78b5c6ff1a39aaffb45a85c3d61986c8cadaa763d2752ca4b2e0e",
+      "size": 31517
     },
     "app/subia/grounding/evidence.py": {
-      "sha256": "0f2f218733f2548dc1a07f8e8f1d1a1ddfe0218b8659059c9f39862e7adcb93a",
-      "size": 6599
+      "sha256": "400c3743c1f899535ec3e6c5818587d8696884c306b28509a36562c7407be8fc",
+      "size": 7094
     },
     "app/subia/grounding/notation.py": {
       "sha256": "7fed2b32b4b4576b6920c6044855cdfe5faee27aa689b78c9718a0c70e5d3be8",
@@ -157,8 +157,8 @@
       "size": 7930
     },
     "app/subia/grounding/rewriter.py": {
-      "sha256": "e3548c45d936cd6ee0304fbb120129092f70b79a4b3f61d892c39c5bef1f5a64",
-      "size": 4640
+      "sha256": "b1c1a9f9b6a6a20890b261014c9d48b62aa07ce31417a7d333f6dec2d0811c58",
+      "size": 4615
     },
     "app/subia/grounding/source_registry.py": {
       "sha256": "9ad8d5affd1e65036013f39e20fb3c507e647abe5c6562bb758851d08cd9a16e",

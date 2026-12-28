@@ -39,22 +39,26 @@ class GroundingVerdict:
 def topic_key_for(claim: FactualClaim) -> str:
     """Build a canonical lookup key for the belief store.
 
-    Format: ``{topic}.{measure}@{subject}::{day}``, e.g.
+    Format: ``{topic}.{measure}@{subject}::{day}::{form}``, e.g.
     ``share_price@tallink::2022-04-14``. Parts that are not known are left
     out. Falls back to ``general_fact::<hash-of-text>`` if no topic hint.
     However the day is written, the same day gives the same key.
     """
     if claim.topic_hint:
-        day = claim.day or min(days_in(claim.attributed_date), default="")
-        about = _about(claim)
-        return f"{about}::{day}" if day else about
+        day = _day_of(claim)
+        parts = [_about(claim), *([day, claim.form] if day else [])]
+        return "::".join(part for part in parts if part)
     import hashlib
     h = hashlib.sha256(claim.text.encode("utf-8")).hexdigest()[:12]
     return f"general_fact::{h}"
 
 
+def _day_of(claim: FactualClaim) -> str:
+    return claim.day or min(days_in(claim.attributed_date), default="")
+
+
 def _about(claim: FactualClaim) -> str:
-    """The key without its day: which figure, and whose."""
+    """The key without its day and form: which figure, and whose."""
     about = claim.topic_hint
     if claim.measure:
         about += f".{claim.measure}"
@@ -63,11 +67,20 @@ def _about(claim: FactualClaim) -> str:
     return about
 
 
-def _about_company(form: str, beliefs: list[GroundedBelief]) -> list[GroundedBelief]:
-    """Those about the company of this form. None when it can be several:
-    "Porsche" when there is a price of "Porsche AG" and one of "Porsche SE"."""
-    found = [belief for belief in beliefs if same_company(form, belief.form)]
-    return found if is_one_company(belief.form for belief in found) else []
+def beliefs_about(
+    claim: FactualClaim, belief_adapter: BeliefAdapter,
+) -> Optional[list[GroundedBelief]]:
+    """The beliefs about this figure of this company, of any day, newest first.
+
+    Most companies are called with and without "Group" or "AG". But once there
+    are beliefs about "Porsche AG" and "Porsche SE", "Porsche" can be either:
+    None for a claim about it, and what is stored about it is left out for both.
+    """
+    known = belief_adapter.find_all_days(_about(claim))
+    others = [belief.form for belief in known if not same_company(claim.form, belief.form)]
+    found = [belief for belief in known if same_company(claim.form, belief.form)
+             and not any(same_company(belief.form, other) for other in others)]
+    return found if is_one_company(belief.form for belief in found) else None
 
 
 def _belief_for(
@@ -80,22 +93,21 @@ def _belief_for(
     """
     if not (claim.topic_hint and claim.subject):
         return None
+    beliefs = beliefs_about(claim, belief_adapter) or []
     if not claim.day.startswith(ABOUT):
-        return next(iter(_about_company(
-            claim.form, belief_adapter.find_all(topic_key_for(claim)))), None)
+        return next((belief for belief in beliefs if belief.day == _day_of(claim)), None)
     # "4 years ago": the belief of the nearest day, if there is one near it.
     meant = date.fromisoformat(claim.day.removeprefix(ABOUT))
 
     def distance(belief: GroundedBelief) -> int:
         try:
-            day = date.fromisoformat(belief.topic_key.partition("::")[2])
+            day = date.fromisoformat(belief.day)
         except ValueError:
             return _NEAR_DAYS + 1     # about a longer time, or no day at all
         return abs((day - meant).days)
 
-    near = [belief for belief in belief_adapter.find_all_days(_about(claim))
-            if distance(belief) <= _NEAR_DAYS]
-    return min(_about_company(claim.form, near), key=distance, default=None)
+    nearest = min(beliefs, key=distance, default=None)
+    return nearest if nearest and distance(nearest) <= _NEAR_DAYS else None
 
 
 def decide_for_claim(

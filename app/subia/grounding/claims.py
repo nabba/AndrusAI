@@ -158,7 +158,7 @@ _FORMS = {"grupp": "group", "holding": "group", "holdings": "group", "corporatio
 
 
 def forms_of(subject: str, text: str) -> set[str]:
-    """What follows the name of a company in a text: "group as" for "Tallink
+    """What follows the name of a company in a text: "group_as" for "Tallink
     Grupp AS". One entry for every way it is written there."""
     name = r"[\s-]+".join(map(re.escape, subject.split("_")))
     found = set()
@@ -170,8 +170,14 @@ def forms_of(subject: str, text: str) -> set[str]:
                 break
             forms.append(_FORMS[word.lower()])
         if forms:
-            found.add(" ".join(forms))
+            found.add(full_form(forms))
     return found
+
+
+def full_form(forms: Iterable[str]) -> str:
+    """All that is known of the form of one company: "group_as"."""
+    words = {word for form in forms for word in form.split("_") if word}
+    return "_".join(sorted(words, key=lambda word: (word != "group", word)))
 
 
 def same_company(one: str, other: str) -> bool:
@@ -180,7 +186,7 @@ def same_company(one: str, other: str) -> bool:
     if not (one and other):
         return True
     (group, legal), (other_group, other_legal) = (
-        ("group" in form.split(), set(form.split()) - {"group"}) for form in (one, other))
+        ("group" in form.split("_"), set(form.split("_")) - {"group"}) for form in (one, other))
     return group == other_group and (
         not (legal and other_legal) or not legal.isdisjoint(other_legal))
 
@@ -339,7 +345,7 @@ def named(claim: FactualClaim) -> str:
         before = [word for word in words if _IS_QUALIFIER.fullmatch(word)]
         words = [*before, "share price", *(word for word in words if word not in before)]
     forms = [form.capitalize() if form in ("group", "corp", "inc", "ltd") else form.upper()
-             for form in claim.form.split()]
+             for form in claim.form.split("_") if form]
     return " ".join([whose, *forms, *words])
 
 
@@ -524,13 +530,13 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
         return None
     if about[0] in _ADDS_UP and _for_how_long_is_unclear([*texts, question]):
         return None
-    forms = next((found for text in [*texts, question]
-                  if (found := forms_of(subject, text))), {""})
-    form = max(forms, key=len)
+    # "Porsche was €65. Porsche SE is a holding." does not say whose price it is.
+    forms = (next((found for text in texts[:-1] if (found := forms_of(subject, text))), None)
+             or forms_of(subject, texts[-1]) | forms_of(subject, question))
     if not is_one_company(forms):
         return None
     # Said without a day, it is about the day it is said.
-    return Figure(*about, subject, day or today().isoformat(), form)
+    return Figure(*about, subject, day or today().isoformat(), full_form(forms))
 
 
 # "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70",
@@ -604,8 +610,9 @@ _SAID_LATER = re.compile(
     re.IGNORECASE)
 
 
-def _is_qualified_later(figure: Figure, after: str) -> bool:
+def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
     """Whether the words after an amount make it another figure than ``figure``."""
+    after = _sentence_at(text, amount.start()).partition(amount[0])[2]
     others = [found.start() for pattern, _ in _TOPIC_HINTS if (found := pattern.search(after))]
     words = after[:min(others, default=None)].split()
     while others and words and _IS_QUALIFIER.fullmatch(words[-1]):
@@ -647,8 +654,7 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
         figure = figure_meant([sentence, text], question) if clear else None
         if figure and _is_of_another(figure.subject, sentence, text):
             figure = None
-        if figure and _is_qualified_later(
-                figure, sentence[sentence.find(amount[0]) + len(amount[0]):]):
+        if figure and is_another_later(figure, text, amount):
             figure = None
         if figure and is_per_share(text, amount.span()):
             figure = for_one_share(figure)

@@ -188,6 +188,22 @@ def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
     assert "0.595" not in result.text
 
 
+@pytest.mark.parametrize("answer", [
+    "Tallink share price was €0.30 adjusted for the split on April 14, 2022.",
+    "Tallink share price was €0.30 (adjusted) on April 14, 2022. Nordea was €9.",
+])
+def test_a_correction_of_an_adjusted_price_is_not_the_price(beliefs, pipeline, answer):
+    for correction in "actually it was €0.40", "No, the price was €0.40":
+        assert "NOT SAVED" in _teach(pipeline, answer, correction)[0]
+    assert _values(beliefs) == []
+
+    # Said by the user, it is clear.
+    _teach(pipeline, answer, "Actually, the Tallink average share price was €0.60 on April 14, 2022.")
+    assert _values(beliefs) == ["€0.60"]
+    assert pipeline().check_egress(
+        "Tallink share price was €0.60 on April 14, 2022.").decision == GroundingDecision.ESCALATE
+
+
 def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipeline):
     adjusted = "Tallink adjusted share price was {} (adjusted for the split) on April 14, 2022."
     _teach(pipeline, adjusted.format("€0.65"), "actually it's €0.595")
@@ -265,6 +281,75 @@ def test_two_companies_of_one_name_each_keep_their_correction(either_pipeline, m
     assert price("Porsche AG", "€85") == price("Porsche SE", "€66") == GroundingDecision.ALLOW
 
 
+def test_a_correction_without_the_form_is_of_the_company_that_is_known(either_pipeline):
+    _teach(either_pipeline, PRICE.format("Porsche AG", "€80"), "actually it's €85")
+    _teach(either_pipeline, PRICE.format("Porsche", "€85"), "actually it's €86")
+
+    other = either_pipeline().check_egress(PRICE.format("Porsche SE", "€60"))
+    assert other.decision == GroundingDecision.ESCALATE and "€86" not in other.text
+
+    _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
+    for company, value in ("Porsche AG", "€86"), ("Porsche SE", "€65"):
+        assert either_pipeline().check_egress(
+            PRICE.format(company, value)).decision == GroundingDecision.ALLOW
+
+
+def test_the_company_can_be_known_from_another_day(either_pipeline):
+    for company, value in ("Porsche AG", "€85"), ("Porsche SE", "€65"):
+        _teach(either_pipeline, PRICE.format(company, "€80"), f"actually it's {value}")
+    may = "{} share price was {} on May 2, 2022."
+    _teach(either_pipeline, may.format("Porsche AG", "€80"), "actually it's €90")
+
+    assert either_pipeline().check_egress(
+        may.format("Porsche", "€70")).decision == GroundingDecision.ESCALATE
+    assert "NOT SAVED" in _teach(
+        either_pipeline, may.format("Porsche", "€70"), "actually it's €71")[0]
+
+
+def test_corrections_at_the_same_time_leave_each_other_alone(either_pipeline, monkeypatch):
+    """While one of "Porsche" is being stored, those of "Porsche AG" and
+    "Porsche SE" are."""
+    first = either_pipeline()
+    look_up, others = first.beliefs.find_all_days, [("Porsche AG", "€85"), ("Porsche SE", "€65")]
+
+    def find_all_days(about: str) -> list:
+        found = look_up(about)
+        while others:
+            company, value = others.pop(0)
+            _teach(either_pipeline, PRICE.format(company, "€80"), f"actually it's {value}")
+        return found
+
+    monkeypatch.setattr(first.beliefs, "find_all_days", find_all_days)
+    first.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
+    assert not others
+
+    for company, right in ("Porsche AG", "€85"), ("Porsche SE", "€65"):
+        assert either_pipeline().check_egress(
+            PRICE.format(company, right)).decision == GroundingDecision.ALLOW
+        assert either_pipeline().check_egress(
+            PRICE.format(company, "€71")).decision == GroundingDecision.BLOCK
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche", "€71")).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("draft, decision", [
+    ("Porsche share price was {} on April 14, 2022. Porsche SE is a holding company.",
+     GroundingDecision.ESCALATE),
+    ("Porsche share price was {} on April 14, 2022. Porsche AG makes cars.",
+     GroundingDecision.BLOCK),
+    ("Porsche share price was {} on April 14, 2022.", GroundingDecision.BLOCK),
+    ("It was {} on April 14, 2022.", GroundingDecision.BLOCK),
+])
+def test_which_company_of_that_name_can_be_said_in_the_question(
+        beliefs, pipeline, draft, decision):
+    for company, value in ("Porsche AG", "€85"), ("Porsche SE", "€65"):
+        _teach(pipeline, PRICE.format(company, "€80"), f"actually it's {value}")
+
+    assert pipeline().check_egress(
+        draft.format("€65"), user_message="What was the Porsche AG share price on April 14, 2022?",
+    ).decision == decision
+
+
 def test_a_correction_with_group_replaces_the_one_without(either_pipeline):
     for company, value in ("Tallink", "€0.61"), ("Tallink Grupp AS", "€0.62"), (
             "Tallink", "€0.595"):
@@ -272,6 +357,14 @@ def test_a_correction_with_group_replaces_the_one_without(either_pipeline):
             either_pipeline, PRICE.format(company, "€0.65"), f"actually it's {value}")[0]
         for name in "Tallink", "Tallink Grupp", "Tallink Grupp AS":
             assert value in either_pipeline().check_egress(PRICE.format(name, "€0.65")).text
+
+
+def test_what_was_stored_without_the_full_name_is_retired(beliefs, pipeline):
+    for company, value in ("Tallink", "€0.61"), ("Tallink Grupp", "€0.62"), (
+            "Tallink Grupp AS", "€0.595"):
+        _teach(pipeline, PRICE.format(company, "€0.65"), f"actually it's {value}")
+
+    assert _values(beliefs) == ["€0.595"]
 
 
 def test_an_answer_with_two_companies_of_one_name_does_not_say_which(beliefs, pipeline):

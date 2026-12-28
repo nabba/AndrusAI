@@ -21,7 +21,7 @@ from typing import Optional
 
 from .belief_adapter import BeliefAdapter
 from .claims import (
-    Figure, is_one_company, names_someone, plain_words, same_company, without_dots_in_names,
+    Figure, full_form, names_someone, plain_words, same_company, without_dots_in_names,
     without_topics)
 from .notation import (
     ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
@@ -326,7 +326,8 @@ def _figure_corrected(
     """Which figure the user corrects: what they say, and for the rest what
     the answer said. None unless it is clear."""
     from .claims import (
-        figure_meant, figures_of, may_be_a_loss, subjects_in, topics_in)
+        _sentence_at, figure_meant, figures_of, is_another_later, may_be_a_loss, subjects_in,
+        topics_in)
     if _names_another(message, value, prior_response):
         return None
     named = subjects_in(message, loose=True)
@@ -338,10 +339,15 @@ def _figure_corrected(
     answers = figures_of(prior_response)
     texts = [message, prior_response]
     if len(answers) == 1:
-        from .claims import _sentence_at
         texts.insert(1, _sentence_at(prior_response, answers[0][0].start()))
     figure = figure_meant(texts)
     if not figure or figure.day.startswith(ABOUT):
+        return None
+    # After "€0.30 adjusted for the split", "it was €0.40" is adjusted as well.
+    if not any(measure for _, measure in topics_in(message)) and any(
+            is_another_later(figure, prior_response, amount) for amount, _ in answers
+            if len(answers) == 1 or (figure.topic, figure.measure)
+            in topics_in(_sentence_at(prior_response, amount.start()))):
         return None
     if may_be_a_loss(figure, amount_at(message, value.span(1)), texts[:2]):
         return None      # "actually it was €12 million", after a loss: is that one?
@@ -530,7 +536,7 @@ class CorrectionCapture:
             refused = ("it is not clear which figure, whose or of which day, "
                        "or whether it is certain")
         elif correction.normalized_value:
-            from .evidence import topic_key_for
+            from .evidence import beliefs_about, topic_key_for
             from .claims import FactualClaim, ClaimKind
             fake_claim = FactualClaim(
                 text=correction.normalized_value,
@@ -542,20 +548,21 @@ class CorrectionCapture:
                 measure=correction.measure,
                 subject=correction.subject,
                 day=correction.day,
+                form=correction.form,
             )
-            key = topic_key_for(fake_claim)
             try:
+                same = beliefs_about(fake_claim, self._beliefs)
+                if same is None:
+                    refused = "there are corrections for several companies of that name"
+                    raise ValueError(refused)
+                # "Porsche" is "Porsche AG", if that is the only one known.
+                fake_claim.form = full_form([correction.form, *(b.form for b in same)])
+                key = topic_key_for(fake_claim)
                 evidence = [{
                     "source": "user_correction",
                     "phrase": correction.suggested_source_phrase or "",
                     "url": correction.suggested_source_url or "",
-                    "form": correction.form,
                 }]
-                forms = {belief.form for belief in self._beliefs.find_all(key)
-                         if same_company(correction.form, belief.form)}
-                if not is_one_company(forms):
-                    refused = "there are corrections for several companies of that name"
-                    raise ValueError(refused)
                 surviving = self._beliefs.upsert(
                     key, correction.normalized_value, evidence,
                     confidence=0.9,
@@ -566,6 +573,11 @@ class CorrectionCapture:
                     key, surviving.belief_id,
                     reason="user_correction",
                 )
+                # What was stored before more of its name was known.
+                report["beliefs_superseded"] += sum(
+                    self._beliefs.retract(older.belief_id, "user_correction")
+                    for older in same
+                    if older.day == surviving.day and older.topic_key != key)
             except Exception as exc:
                 logger.warning("correction.persist: belief upsert failed: %s", exc)
 

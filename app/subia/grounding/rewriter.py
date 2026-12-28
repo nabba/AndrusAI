@@ -90,7 +90,7 @@ def _render_block(check: EvidenceCheck) -> str:
         if s
     )[:200]
     # Say which date the value is for: the draft may be about another one.
-    date = cb.topic_key.partition("::")[2].replace("_", " ")
+    date = cb.day.replace("_", " ")
     date = re.sub(r"^(\d{4})-([qh]\d)$", lambda day: f"{day[2].upper()} {day[1]}", date)
     figure = named(v.claim)
     return (
