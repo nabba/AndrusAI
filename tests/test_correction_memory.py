@@ -175,7 +175,7 @@ def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
 
 @pytest.mark.parametrize("later", [
     " adjusted for the split", ", adjusted for dividends,", " (unadjusted)",
-    " on an adjusted basis", " on average",
+    " on an adjusted basis", " on average", " adjusted downwards", " adjusted retroactively",
 ])
 def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
     said = f"Tallink share price was €0.30{later} on April 14, 2022."
@@ -197,6 +197,11 @@ def test_a_correction_of_an_adjusted_price_is_not_the_price(beliefs, pipeline, a
         assert "NOT SAVED" in _teach(pipeline, answer, correction)[0]
     assert _values(beliefs) == []
 
+    profit = "Tallink profit was €10 million (net) in Q3 2024."
+    for correction in "No, the profit was €12 million", "actually it was €12 million":
+        assert "NOT SAVED" in _teach(pipeline, profit, correction)[0]
+    assert _values(beliefs) == []
+
     # Said by the user, it is clear.
     _teach(pipeline, answer, "Actually, the Tallink average share price was €0.60 on April 14, 2022.")
     assert _values(beliefs) == ["€0.60"]
@@ -215,7 +220,8 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     assert "0.595" in pipeline().check_egress(both).text
 
     for what_else in ("with average volume rising", "and net debt fell", "at gross margins of 5%",
-                      "up 3% from the average", "after tax changes", "before interest rates rose"):
+                      "up 3% from the average", "after tax changes", "before interest rates rose",
+                      "while adjusted volume increased"):
         said = f"Tallink share price was €0.65 on April 14, 2022, {what_else}."
         assert "0.595" in pipeline().check_egress(said).text
 
@@ -297,6 +303,19 @@ def test_a_correction_without_the_form_is_of_the_company_that_is_known(either_pi
     for company, value in ("Porsche AG", "€86"), ("Porsche SE", "€65"):
         assert either_pipeline().check_egress(
             PRICE.format(company, value)).decision == GroundingDecision.ALLOW
+
+
+def test_the_user_can_say_which_company_of_that_name_was_meant(either_pipeline):
+    _teach(either_pipeline, PRICE.format("Porsche", "€80"), "actually it's €85")
+    said = PRICE.format("Porsche", "€85")
+
+    assert "NOT SAVED" not in _teach(
+        either_pipeline, said, "No, the Porsche AG share price was €85 on April 14, 2022.")[0]
+
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche SE", "€60")).decision == GroundingDecision.ESCALATE
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche AG", "€85")).decision == GroundingDecision.ALLOW
 
 
 def test_the_company_can_be_known_from_another_day(either_pipeline):

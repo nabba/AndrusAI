@@ -611,12 +611,17 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
 # "€0.30 adjusted for the split", "€5 million (net)", "€0.30 on average", but not
 # "€0.30, with average volume", "after tax changes" or "above the average".
 _SAID_LATER = re.compile(
-    r"\b(?:(?:un)?adjusted"
-    r"|(?:pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross"
-    r"|(?<!from the )(?<!than the )(?<!above the )(?<!below the )(?<!to the )average)"
+    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross"
+    r"|(?<!from the )(?<!than the )(?<!above the )(?<!below the )(?<!to the )average)\b"
     r"(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
-    r"|and|or|but|while|when|basis|terms|figures?|prices?|values?)\b)\w))\b",
-    re.IGNORECASE)
+    r"|and|or|but|while|when|with|basis|terms|figures?|prices?|values?|clos(?:e|ing)"
+    r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)", re.IGNORECASE)
+
+
+def says_which_kind(text: str) -> bool:
+    """Whether a text names a kind of a figure, "net profit", not just "profit"."""
+    return any(_IS_QUALIFIER.fullmatch(word)
+               for _, measure in topics_in(text) for word in measure.split("_"))
 
 
 def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:

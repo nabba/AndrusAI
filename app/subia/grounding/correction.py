@@ -276,7 +276,9 @@ def _is_called_wrong_elsewhere(message: str, value: tuple[int, int]) -> bool:
 
 def _repeats_the_answer(figure: Figure, value: str, prior_response: str) -> bool:
     from .claims import figures_of
+    # "No, Porsche AG was €85" says more than "Porsche was €85".
     return any(said == figure and same_company(said.form, figure.form)
+               and full_form([said.form, figure.form]) == said.form
                and equal_amounts(amount[0], value)
                for amount, said in figures_of(prior_response))
 
@@ -326,8 +328,8 @@ def _figure_corrected(
     """Which figure the user corrects: what they say, and for the rest what
     the answer said. None unless it is clear."""
     from .claims import (
-        _sentence_at, figure_meant, figures_of, is_another_later, may_be_a_loss, subjects_in,
-        topics_in)
+        _sentence_at, figure_meant, figures_of, is_another_later, may_be_a_loss,
+        says_which_kind, subjects_in, topics_in)
     if _names_another(message, value, prior_response):
         return None
     named = subjects_in(message, loose=True)
@@ -344,7 +346,7 @@ def _figure_corrected(
     if not figure or figure.day.startswith(ABOUT):
         return None
     # After "€0.30 adjusted for the split", "it was €0.40" is adjusted as well.
-    if not any(measure for _, measure in topics_in(message)) and any(
+    if not says_which_kind(message) and any(
             is_another_later(figure, prior_response, amount) for amount, _ in answers
             if len(answers) == 1 or (figure.topic, figure.measure)
             in topics_in(_sentence_at(prior_response, amount.start()))):
