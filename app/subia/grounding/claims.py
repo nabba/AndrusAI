@@ -14,7 +14,8 @@ from enum import Enum
 from typing import Any, Optional
 
 from .notation import (
-    CODES, SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, is_negative, today)
+    CODES, SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, is_negative,
+    split_days, today)
 
 
 class ClaimKind(str, Enum):
@@ -279,6 +280,34 @@ def for_one_share(figure: Figure) -> Figure:
     return replace(figure, measure=f"{figure.measure}_per_share")
 
 
+# What these count adds up over a time. That a year or a quarter is meant is
+# clear, and how long the time was that "ended September 30, 2024" is not.
+_ADDS_UP = frozenset({"company_financials", "economic_indicator"})
+_LENGTH_OF_TIME = re.compile(
+    r"\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|several"
+    r"|few|past|trailing|rolling)[\s-]*(?:month|week|quarter|year)(?:s|ly)?\b"
+    r"|\bhalf[\s-]year(?:ly)?\b|\b(?:ended|ending|cumulative(?:ly)?|ytd|ttm|ltm)\b"
+    r"|\bto[\s-]date\b"
+    # Before a day, of which `split_days` leaves only the space.
+    r"|\b(?:from|to|through|until|till|since|by|end\s+of)(?:\s+the)?\s{4,}"
+    r"|\b(?:3|6|9|12)M\s{4,}|\s{4,}/\s?\d{2}\b", re.IGNORECASE)
+
+
+def _for_how_long_is_unclear(texts: Iterable[str]) -> bool:
+    """Whether the first of the texts that names a day, or one before it, leaves
+    open how long the time was that ended then."""
+    for text in texts:
+        days, rest = split_days(text)
+        # "Yesterday" is a day long.
+        if _LENGTH_OF_TIME.search(rest) or any(
+                re.fullmatch(r"\d{4}-\d\d-\d\d", day) and re.search(r"\d", written)
+                for _, written, day in days_written(text)):
+            return True
+        if days:
+            break
+    return False
+
+
 def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     """Which figure is meant, from the first of the texts that says so, and
     last from the question. None unless it is clear.
@@ -292,6 +321,8 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
     if not about or not subject or day in (None, VAGUE):
         return None
     if any(_is_forecast(text, day, question) for text in texts[:-1]):
+        return None
+    if about[0] in _ADDS_UP and _for_how_long_is_unclear([*texts, question]):
         return None
     # Said without a day, it is about the day it is said.
     return Figure(*about, subject, day or today().isoformat())
@@ -308,8 +339,10 @@ _INEXACT_AFTER = re.compile(
     r"(?:(?:more|less|cheaper|higher|lower|extra|too|off|above|below|over|under"
     rf")\b|per\s+(?!share)|(?:to|-|–|/)\s*(?:[€$£¥\d]|(?:{CODES})\b)"
     rf"|and\s+(?:[€$£¥]|(?:{CODES})\b)"
-    r"|[,.;]?\s*or\b|\?|\+|-ish\b"
-    r"|,?\s*(?:plus|min(?:imum)?|max(?:imum)?|approx(?:imately)?|roughly"
+    # Spaces only after a comma: those before it are taken above, and twice in
+    # a row would take minutes on a long gap.
+    r"|(?:[,.;]\s*)?or\b|\?|\+|-ish\b"
+    r"|(?:,\s*)?(?:plus|min(?:imum)?|max(?:imum)?|approx(?:imately)?|roughly"
     r"|give\s+or\s+take|at\s+(?:least|most))\b)", re.IGNORECASE)
 
 
@@ -320,17 +353,18 @@ def is_exact_value(text: str, span: tuple[int, int]) -> bool:
                 or _INEXACT_AFTER.match(text, span[1]))
 
 
-# "Not €0.65", "is no longer at €0.65", "the €0.65 I gave was wrong", "€0.65,
-# that is not right".
+# "Not €0.65", "is no longer at €0.65", "the €0.65 I gave was wrong", "€0.65
+# is not what it cost", "€0.65, that is not right".
 _WRONG = (r"(?:(?:simply|just|clearly|completely|obviously)\s+)?"
-          r"(?:wrong|incorrect|false|outdated|mistaken)|not\s+(?:right|correct|true)")
+          r"(?:wrong|incorrect|false|outdated|mistaken)|not\s+(?:right|correct|true"
+          r"|it|(?:the|its)\s+(?:\w+\s+){0,2}?(?:price|value|figure|number|amount|one))")
 _CALLED_WRONG_BEFORE = re.compile(
     r"(?:\b(?:not|never|cannot|no\s+longer|instead\s+of|rather\s+than)|n['’]t)\s+"
     r"(?:(?:be|been|at|the|worth|trading|now|currently|actually)\s+){0,3}$",
     re.IGNORECASE)
 _CALLED_WRONG_AFTER = re.compile(
     r"(?:\s+(?!(?:and|but|while|so)\b)[\w’'-]+){0,5}?\s+(?:is|was)(?:"
-    rf"\s+(?:{_WRONG})|n['’]t\s+(?:right|correct|true))\b"
+    rf"\s+(?:{_WRONG}|not|never)|n['’]t)\b"
     r"|[^.!?\n]*?[\s,;–—-](?:that|this|which|it)(?:['’]s|\s+(?:is|was))"
     rf"\s+(?:{_WRONG})\b",
     re.IGNORECASE)

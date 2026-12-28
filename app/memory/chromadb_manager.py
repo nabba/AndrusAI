@@ -469,13 +469,13 @@ def _is_dimension_error(exc: Exception) -> bool:
     return "dimension" in str(exc).lower()
 
 
-def _get_count(col, name: str) -> int:
+def _get_count(col, name: str, wanted: int = 1) -> int:
     """Get collection count, using cached value when available.
 
-    Zero is counted again: others fill collections without going through
-    `store`, and an empty one would stay unsearched until a restart.
+    Less than ``wanted`` is counted again: others fill collections without
+    going through `store`, and what they add would stay unseen until a restart.
     """
-    if not _count_cache.get(name):
+    if _count_cache.get(name, 0) < wanted:
         _count_cache[name] = col.count()
     return _count_cache[name]
 
@@ -542,7 +542,7 @@ def store(collection_name: str, text: str, metadata: dict = None):
 def retrieve(collection_name: str, query: str, n: int = 5) -> list[str]:
     n = min(max(1, n), 50)
     col = _get_col(collection_name)
-    cnt = _get_count(col, collection_name)
+    cnt = _get_count(col, collection_name, n)
     if cnt == 0:
         return []
     embedding = embed(query)
@@ -592,7 +592,7 @@ def retrieve_with_metadata(
     """
     n = min(max(1, n), 50)
     col = _get_col(collection_name)
-    cnt = _get_count(col, collection_name)
+    cnt = _get_count(col, collection_name, n)
     if cnt == 0:
         return []
     embedding = embed(query)

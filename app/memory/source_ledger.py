@@ -201,13 +201,19 @@ def _append_lock(kb_name: str, path: Path) -> Iterator[None]:
     Reentrant: an outer hold may legitimately wrap inner appends (e.g.
     compaction's final tail-stab + atomic-rename block).
     """
-    with one_at_a_time(_get_kb_lock(kb_name), path.parent / APPEND_LOCK_FILENAME):
+    with one_at_a_time(_get_kb_lock(kb_name), path.parent / APPEND_LOCK_FILENAME,
+                       or_refuse=False):
         yield
 
 
 @contextlib.contextmanager
-def one_at_a_time(thread_lock: "threading.RLock", lock_path: Path) -> Iterator[None]:
+def one_at_a_time(
+    thread_lock: "threading.RLock", lock_path: Path, *, or_refuse: bool,
+) -> Iterator[None]:
     """Hold ``thread_lock``, and ``lock_path`` against other processes.
+
+    If other processes would not see it, raises OSError with ``or_refuse``,
+    unless that is so on this file system for good. Goes on without it.
 
     The RLock handles thread-level recursion; the fcntl flock is acquired ONLY
     on the outermost frame because flock(2) on the same file via
@@ -232,13 +238,16 @@ def one_at_a_time(thread_lock: "threading.RLock", lock_path: Path) -> Iterator[N
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
                 flock_handle = lock_path.open("w")
                 fcntl.flock(flock_handle.fileno(), fcntl.LOCK_EX)
-            except (ImportError, OSError):
+            except (ImportError, OSError) as exc:
                 if flock_handle is not None:
                     try:
                         flock_handle.close()
                     except Exception:
                         pass
                     flock_handle = None
+                from app.memory.library_store import NO_LOCKS
+                if or_refuse and getattr(exc, "errno", None) not in NO_LOCKS:
+                    raise
         yield
     finally:
         if flock_handle is not None:
@@ -568,22 +577,12 @@ def hook_collection_add(kb_name: str, collection: str,
     ledger. Used by KB-specific vectorstores (episteme, experiential,
     philosophy) that bypass ``chromadb_manager.store``.
 
-    Returns the number of rows successfully appended. Failure-isolated
-    per-row — one bad row doesn't break the rest.
+    Returns the number of rows appended: all that have a text, or 0.
     """
-    if not ids:
-        return 0
-    metas = metadatas or [{}] * len(ids)
-    n_appended = 0
-    for i, doc_id in enumerate(ids):
-        text = documents[i] if i < len(documents) else ""
-        meta = metas[i] if i < len(metas) else {}
-        if not text:
-            continue
-        row = append_row(kb_name, collection, str(doc_id), text, meta or {})
-        if row is not None:
-            n_appended += 1
-    return n_appended
+    metas = metadatas or []
+    return len(_append_rows(kb_name, OP_ADD, collection, [
+        (str(doc_id), text, metas[i] if i < len(metas) else None)
+        for i, (doc_id, text) in enumerate(zip(ids, documents)) if text]))
 
 
 def hook_collection_delete(kb_name: str, collection: str,
@@ -610,25 +609,15 @@ def hook_collection_update(kb_name: str, collection: str,
     the supplied facets are recorded. Replay folds updates over the
     last add/update per doc_id.
 
-    Failure-isolated per-row.
+    All of them, or none and 0, as with deletions.
     """
-    if not ids:
-        return 0
-    n_appended = 0
+    texts, metas = documents or [], metadatas or []
+    rows = []
     for i, doc_id in enumerate(ids):
-        new_text = None
-        if documents is not None and i < len(documents):
-            new_text = documents[i]
-        new_meta = None
-        if metadatas is not None and i < len(metadatas):
-            new_meta = metadatas[i]
-        row = append_update(
-            kb_name, collection, str(doc_id),
-            new_text=new_text, new_metadata=new_meta,
-        )
-        if row is not None:
-            n_appended += 1
-    return n_appended
+        labels = metas[i] if i < len(metas) else None
+        rows.append((str(doc_id), (texts[i] if i < len(texts) else None) or "",
+                     _META_NO_CHANGE_SENTINEL if labels is None else labels))
+    return len(_append_rows(kb_name, OP_UPDATE, collection, rows))
 
 
 # ── What a worker process has written ────────────────────────────────────
@@ -1390,9 +1379,13 @@ def bootstrap_kb(kb_name: str, max_rows: Optional[int] = None) -> dict:
 
     from app.memory.library_store import library_lock
 
-    # A passage deleted after it is read here would be noted as a new one.
-    with library_lock(kb_name):
-        return _fill_ledger(kb_name, max_rows, info)
+    try:
+        # A passage deleted after it is read here would be noted as a new one.
+        with library_lock(kb_name):
+            return _fill_ledger(kb_name, max_rows, info)
+    except OSError as exc:
+        info["error"] = f"bootstrap: {exc}"
+        return info
 
 
 def _fill_ledger(kb_name: str, max_rows: Optional[int], info: dict) -> dict:

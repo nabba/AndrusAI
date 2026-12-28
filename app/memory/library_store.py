@@ -15,8 +15,9 @@ The copies shared four faults, all of which lose text without saying so:
     ledger replay brought everything back.
 
 Rules kept here: opening and searching never delete; a replacement is in place
-before the old copy goes; a deletion is recorded in the source ledger before it
-happens; one change at a time per library.
+before the old copy goes; a deletion, or a change of what the ledger knows, is
+recorded in the source ledger before it happens; one change at a time per
+library.
 
 What the owner deletes goes through ``delete_passages``. Automatic pruning
 (cache, retention) may note its deletions afterwards: it prunes again.
@@ -32,7 +33,7 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -131,14 +132,16 @@ def library_lock(kb: str) -> Iterator[None]:
     """Let one change at a time into a library, from any process.
 
     Two uploads of one text at the same time would otherwise keep both
-    versions, or delete each other's.
+    versions, or delete each other's. Raises OSError if other processes would
+    not see the lock.
     """
     from app.memory.source_ledger import ledger_path, one_at_a_time
 
     with _LOCKS_GUARD:
         change = _CHANGES.setdefault(kb, threading.RLock())
     # In this order: whoever waits for another process must not hold up a replay.
-    with one_at_a_time(change, ledger_path(kb).with_name(".library.lock")), replay_lock(kb):
+    file = ledger_path(kb).with_name(".library.lock")
+    with one_at_a_time(change, file, or_refuse=True), replay_lock(kb):
         yield
 
 
@@ -154,7 +157,8 @@ def replay_lock(kb: str) -> threading.RLock:
         return _LOCKS.setdefault(kb, threading.RLock())
 
 
-_NO_LOCKS = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOLCK}
+# A file system without locks answers with one of these.
+NO_LOCKS = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOLCK}
 
 
 class _Turn:
@@ -189,7 +193,7 @@ class _Turn:
             file = path.open("w")
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            if exc.errno not in _NO_LOCKS:
+            if exc.errno not in NO_LOCKS:
                 if file is not None:
                     file.close()
                 self._lock.release()
@@ -321,10 +325,10 @@ def put_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None
 
     embedding = embed(text)
     with library_lock(kb):
+        if not _notes_itself(col):
+            _note_changed(kb, col.name, [entry_id], [text], [labels])
         col.upsert(ids=[entry_id], documents=[text], metadatas=[labels],
                    embeddings=[embedding])
-        if not _notes_itself(col):
-            _note_added(kb, col.name, [entry_id], [text], [labels])
 
 
 def write_passages(
@@ -380,15 +384,18 @@ def replace_passages(
         noted = noted_rows(kb, col.name)
         for start in range(0, len(ids), _BATCH):
             part = slice(start, start + _BATCH)
+            rows = [] if _notes_itself(col) else _not_noted(
+                noted, ids[part], passages[part], metadatas[part])
+            _note_changed(kb, col.name, *_columns(
+                row for row in rows if row[0] in noted))
             col.upsert(
                 ids=ids[part],
                 documents=passages[part],
                 metadatas=metadatas[part],
                 embeddings=embeddings[part],
             )
-            if not _notes_itself(col):
-                _note_added(kb, col.name, *_not_noted(
-                    noted, ids[part], passages[part], metadatas[part]))
+            _note_added(kb, col.name, *_columns(
+                row for row in rows if row[0] not in noted))
         delete_passages(kb, col, old_ids)
     return len(ids)
 
@@ -436,7 +443,7 @@ def delete_passages(kb: str, col: Any, ids: list[str]) -> int:
 
 def update_labels(kb: str, col: Any, doc_ids: list[str], changes: dict) -> list[dict]:
     """Change some labels of the passages. Returns all labels of each one
-    that exists.
+    that exists. Raises if the ledger cannot note the change.
 
     A ledger replay takes the labels of an update as the complete set, so the
     complete set is what gets stored, not only the changed ones.
@@ -451,10 +458,10 @@ def update_labels(kb: str, col: Any, doc_ids: list[str], changes: dict) -> list[
                 continue
             ids = list(rows)
             labels = [{**old, **changes} for _, old in rows.values()]
-            col.update(ids=ids, metadatas=labels)
             if not _notes_itself(col) and hook_collection_update(
                     kb, col.name, ids, metadatas=labels) < len(ids):
-                logger.error("library_store: %s label change not in ledger", kb)
+                raise _not_in_ledger(kb, "changed")
+            col.update(ids=ids, metadatas=labels)
         updated += labels
     return updated
 
@@ -467,11 +474,11 @@ def empty_collection(kb: str, client: Any, col: Any) -> Any:
     """
     from app.memory.source_ledger import surviving_ids
 
-    if _notes_itself(col):      # a worker process cannot drop it
-        delete_passages(kb, col, col.ids_where({}))
-        return col
     name = col.name
     with library_lock(kb):
+        if _notes_itself(col):      # a worker process cannot drop it
+            delete_passages(kb, col, matching_ids(kb, col, {}))
+            return col
         ids = set((col.get(include=[]) or {}).get("ids") or [])
         ids.update(surviving_ids(kb, name))
         # Noted first: cut off in the middle, the texts are still there and
@@ -490,7 +497,7 @@ def _notes_itself(col: Any) -> bool:
 def _not_noted(
     noted: dict[str, tuple[str, dict] | None],
     ids: list[str], passages: list[str], metadatas: list[dict],
-) -> tuple[list[str], list[str], list[dict]]:
+) -> list[tuple[str, str, dict]]:
     """The passages that differ from what the ledger has in more than the time.
 
     The books are read again every day. Noting them all would fill the ledger.
@@ -499,26 +506,49 @@ def _not_noted(
         return text, {key: value for key, value in (labels or {}).items()
                       if value is not None and key != "ingested_at"}
 
-    new = [row for row in zip(ids, passages, metadatas)
-           if not noted.get(row[0]) or content(*noted[row[0]]) != content(*row[1:])]
-    return [row[0] for row in new], [row[1] for row in new], [row[2] for row in new]
+    return [row for row in zip(ids, passages, metadatas)
+            if not noted.get(row[0]) or content(*noted[row[0]]) != content(*row[1:])]
+
+
+def _columns(
+    rows: Iterable[tuple[str, str, dict]],
+) -> tuple[list[str], list[str], list[dict]]:
+    """Ids, texts and labels of the rows."""
+    rows = list(rows)
+    return [row[0] for row in rows], [row[1] for row in rows], [row[2] for row in rows]
 
 
 def _note_added(
     kb: str, name: str, ids: list[str], passages: list[str], metadatas: list[dict],
 ) -> None:
-    """Note stored passages. A gap is filled by the daily ledger bootstrap."""
+    """Note stored passages that the ledger does not know. A gap is filled by
+    the daily ledger bootstrap."""
     from app.memory.source_ledger import hook_collection_add
 
-    noted = hook_collection_add(kb, name, ids, passages, metadatas)
+    noted = hook_collection_add(kb, name, ids, passages, metadatas) if ids else 0
     if noted < len(ids):
         logger.error("library_store: %d of %d %s passages not in ledger",
                      len(ids) - noted, len(ids), kb)
+
+
+def _note_changed(
+    kb: str, name: str, ids: list[str], passages: list[str], metadatas: list[dict],
+) -> None:
+    """Note passages before they are stored, or raise. The bootstrap leaves out
+    those that the ledger has a version of: a rebuild would bring that back."""
+    from app.memory.source_ledger import hook_collection_add
+
+    if ids and hook_collection_add(kb, name, ids, passages, metadatas) < len(ids):
+        raise _not_in_ledger(kb, "changed")
 
 
 def _note_deleted(kb: str, name: str, ids: list[str]) -> None:
     from app.memory.source_ledger import hook_collection_delete
 
     if hook_collection_delete(kb, name, ids) < len(ids):
-        raise RuntimeError(
-            f"{kb}: nothing was deleted, because the ledger could not be written")
+        raise _not_in_ledger(kb, "deleted")
+
+
+def _not_in_ledger(kb: str, undone: str) -> RuntimeError:
+    return RuntimeError(
+        f"{kb}: nothing was {undone}, because the ledger could not be written")

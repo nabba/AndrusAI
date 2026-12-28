@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
+import time
 from typing import Any, Callable
 
 import pytest
@@ -522,6 +523,110 @@ def test_what_follows_the_amount_must_be_understood(beliefs, pipeline, message):
 
 
 @pytest.mark.parametrize("message", [
+    "actually it was €0.595, not sure",
+    "actually it was €0.595, but I'm not certain",
+    "actually it was €0.595, I guess",
+    "actually it was €0.595. Not sure though.",
+    "I'm not sure, but I think the price was €0.595",
+    "actually it was €0.595, maybe",
+    "actually it was €0.595, probably",
+    "actually it was €0.595 if I remember right",
+    "actually it was €0.595, if I'm not mistaken",
+    "actually it was €0.595, right?",
+    "actually it was €0.595, no?",
+    "actually it was €0.595 - can you check that",
+    "actually it was €0.595, or so I heard",
+    "actually it was €0.595, but don't quote me on that",
+    "actually, was it €0.595",
+    "Apparently it was different: actually it was €0.595",
+    "actually it was €0.595, just kidding",
+    "no, €0.595, could be",
+    "actually it was €0.595, I think",
+    "actually it was €0.595, as far as I know",
+    "actually it was €0.595, to my knowledge",
+    "actually it was €0.595, that's what they say",
+    "actually it was €0.595 is what he said",
+    "actually it was €0.595, he said",
+    "actually it was €0.595, according to a friend",
+    "actually it was €0.595, more or less",
+    "actually it was €0.595. No, wait.",
+    "actually it was €0.595. Scratch that.",
+    "actually it was €0.595 in my dream",
+    "In my dream it was actually €0.595",
+    "actually it was €0.595, for a ticket",
+])
+def test_a_guess_is_not_saved_as_a_fact(beliefs, pipeline, message):
+    findings = _teach(pipeline, SAID, message)
+
+    assert not findings or "NOT SAVED" in findings[0]
+    assert not _values(beliefs)
+
+
+@pytest.mark.parametrize("message", [
+    "actually €0.71 is not the price",
+    "actually €0.71 is not it",
+    "actually €0.71 isn't the share price",
+    "actually €0.71 wasn't what it cost",
+    "actually €0.71 was never the price",
+    "actually €0.71, that's not the price",
+    "actually €0.71, that is not it",
+    "actually €0.71 has nothing to do with it",
+    "actually €0.71 cannot be the price",
+])
+def test_a_value_that_is_denied_is_not_saved(beliefs, pipeline, message):
+    _teach(pipeline, SAID, "actually it was €0.595")
+    findings = _teach(pipeline, SAID, message)
+
+    assert not findings or "NOT SAVED" in findings[0]
+    assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ALLOW
+
+
+NINE_MONTHS = "Tallink revenue was €700 million in the nine months ended September 30, 2024."
+
+
+@pytest.mark.parametrize("when", [
+    "in the nine months ended September 30, 2024",
+    "on September 30, 2024",
+    "in the quarter ended September 30, 2024",
+    "in the first nine months of 2024",
+    "in 9M 2024",
+    "from January to September 2024",
+    "in the twelve months to September 2024",
+    "since January 2024",
+    "by the end of September 2024",
+    "year to date in 2024",
+    "in the two years to 2024",
+    "in 2023/24",
+])
+def test_a_figure_of_an_unknown_length_of_time_is_not_saved(beliefs, pipeline, when):
+    """The revenue of a quarter and of nine months can end on the same day."""
+    said = f"Tallink revenue was €700 million {when}."
+
+    assert "NOT SAVED" in _teach(pipeline, said, "actually it was €787 million")[0]
+    assert not _values(beliefs)
+
+
+def test_figures_of_periods_that_end_together_are_not_mixed_up(beliefs, pipeline):
+    _teach(pipeline, NINE_MONTHS, "actually it was €787 million")
+    _teach(pipeline, NINE_MONTHS.replace("the nine months ended September 30,", "Q3"),
+           "actually it was €250 million")
+
+    result = pipeline().check_egress(NINE_MONTHS)
+    assert "250" not in result.text
+    assert result.decision != GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("when", [
+    "in Q3 2024", "in 2024", "in September 2024", "in H1 2024", "for the full year 2024"])
+def test_a_figure_of_a_known_length_of_time_is_saved(beliefs, pipeline, when):
+    said = f"Tallink revenue was €700 million {when}."
+
+    assert "NOT SAVED" not in _teach(pipeline, said, "actually it was €787 million")[0]
+    right = said.replace("700", "787")
+    assert pipeline().check_egress(right).decision == GroundingDecision.ALLOW
+
+
+@pytest.mark.parametrize("message", [
     "actually it was €12 million gross",
     "actually it was €12 million (adjusted)",
     "actually it was €12 million, adjusted",
@@ -541,7 +646,11 @@ def test_another_kind_of_figure_does_not_replace_this_one(beliefs, pipeline, mes
     "actually €0.595 is correct",
     "actually it was €0.595 according to Nasdaq Baltic",
     "actually it was €0.595, please remember that",
-    "actually it was €0.595 because the market fell",
+    "actually it was €0.595 (Nasdaq Baltic)",
+    "actually it was €0.595, I checked it myself. Can you redo the total?",
+    "that is wrong. actually it was €0.595. where did you get €0.65?",
+    "you said €0.65 but actually it was €0.595",
+    "actually it's €0.595, you may have the wrong day",
     "actually it was €0.595 and you were wrong",
     "no, €0.595 for Tallink",
 ])
@@ -849,3 +958,10 @@ def test_without_a_date_only_a_corrected_figure_is_stopped(beliefs, pipeline, wh
         said.replace("700", "787"))
     other = f"Nordea revenue was €700 million {when}."
     assert pipeline().check_egress(other).skipped
+
+
+def test_a_long_gap_in_a_text_does_not_hold_up_the_reply(pipeline):
+    gap, started = " " * 30_000, time.perf_counter()
+    pipeline().observe_user_message(f"{CORRECTION}{gap}x", prior_response=SAID)
+    pipeline().check_egress(f"Tallink share price was €0.595{gap}x")
+    assert time.perf_counter() - started < 3

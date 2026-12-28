@@ -562,16 +562,20 @@ def _replaced_passages(collection: Any, source_file: str, new: list[str]) -> lis
     """Ids of the passages that go once the passages ``new`` of a book are stored.
 
     Also those with the same text under the name of its file alone, as a book
-    in a folder used to be stored. No text is lost that way, whichever book
-    they were of.
+    in a folder used to be stored. Not if they have the title of another book
+    of that file name: both can quote one text.
     """
     from app.memory.library_store import matching_rows
 
     old, book = passages_of(collection, source_file), Path(source_file)
     if not book.is_absolute():      # else it is not a book of the library
+        titles = _titles_by_file(book.name)
+        its_own = {title for file, title in titles.items() if book_name(file) == source_file}
+        others = set(titles.values()) - its_own
         rows = matching_rows("memory", collection, {"source_file": book.name})
-        old += [passage_id for passage_id, (text, _) in rows.items()
-                if not _says_whose_it_is(passage_id) and text in new]
+        old += [passage_id for passage_id, (text, labels) in rows.items()
+                if not _says_whose_it_is(passage_id) and text in new
+                and not others & {"", labels.get("book_title", "")}]
     return old
 
 

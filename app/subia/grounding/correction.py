@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter
-from .claims import _QUALIFIER, Figure
+from .claims import Figure
 from .notation import (
     ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
     equal_amounts, far_apart, same_amount, split_days, whole_amount)
@@ -134,27 +134,95 @@ def _states_the_value(message: str, match: re.Match, prior_response: str) -> boo
     )
 
 
-# Where what is said of the value ends: "€0.595 because", "€0.595, please".
-_VALUE_ENDS = re.compile(
-    rf"[,(](?!\s*(?:{_QUALIFIER}|before|after|with|without|excl\w*|incl\w*)\b)"
-    r"|[.;:!?)\n]|\s[-–—]\s|\b(?:and|but|because|as|since|while|so|according|from"
-    r"|per|via|when|where|which|who|instead|rather|despite|not)\b", re.IGNORECASE)
-_AFTER_VALUE = (_LINKING_WORDS | {"day", "time", "then", "back"}) - {
-    "no", "nope", "wrong", "sorry", "around", "about",
+# What may stand beside a correction in its sentence, next to linking words. "#"
+# is an amount. Anything else can take the correction back ("or so I heard"), or
+# make it one of another figure ("before the split").
+_SOURCES = "|".join(r"\s+".join(name.split()) for name in _SOURCE_URL_MAP)
+_BESIDE = re.compile(rf"""
+    (?:(?:please|pls|just)\s+)*
+        (?:note|remember|save|store|keep|correct|fix|update|change|use|learn|record)
+        (?:\s+(?:it|that|this|the|your|my|answer|figure|price|value|number|memory|notes?
+              |records?|for|next|time|from|on|in|future|one|correct|right))*
+    |i(?:['’]ve|\s+have)?\s+(?:just\s+|also\s+)?(?:double[\s-]?)?(?:checked|verified|looked)
+        (?:\s+(?:it|that|this|up|again|myself|twice|there|on|at|with|in|the|website
+              |homepage|exchange|report|now|{_SOURCES}))*
+    |(?:i(?:['’]m|\s+am)\s+)?(?:(?:quite|very|pretty|absolutely|completely|100\s?%)\s+)*
+        (?:sure|certain)(?:\s+(?:of|about)\s+(?:it|that|this))?
+    |for\s+sure|(?:trust|believe)\s+me|definitely|certainly
+    |(?:no|without\s+a)\s+doubt(?:\s+about\s+(?:it|that|this))?
+    |(?:i\s+(?:already\s+)?|you\s+(?:just\s+)?)
+        (?:said|told\s+(?:you|me)|mentioned|wrote|gave|quoted|claimed)
+        (?:\s+(?:me|you|it|that|this|was|is|the|price|\#|before|earlier|already))*
+    |(?:you(?:['’](?:re|ve))?|your)(?:\s+(?!(?:not|never|if)\b)[^\W_]+){{0,6}}?
+        \s+(?:wrong|incorrect|mistaken|outdated)
+        (?:\s+(?:day|date|figure|price|number|value|amount|company|share|stock|one
+              |about|that|this|it|there))*
+    |(?:that|this|it|\#|the\s+\#\s+you\s+(?:gave|said))(?:['’]s|\s+(?:is|was))
+        \s+(?:wrong|incorrect|outdated|not\s+(?:right|correct|true))
+    |(?:(?:that|this|it)(?:\s+(?:is|was))?\s+)?(?:not|instead\s+of|rather\s+than)
+        \s+(?:(?:the|at)\s+)?\#
+    |(?:that|this|it)\s+(?:is|was)n['’]t\s+(?:(?:the|at)\s+)?\#
+    |why\s+\#|(?:where|why|how)\s+(?:did|do|have)\s+you(?:\s+(?:[^\W_]+|\#))+
+    |(?:(?:see|source|according\s+to|per|via|from|on|at|check)\s+)?(?:the\s+)?
+        (?:{_SOURCES}|(?:annual|quarterly|interim|financial)\s+report)
+        (?:\s+(?:homepage|website|page|site|data|exchange))*
+    |(?:up|down)\s+\#|despite\s+(?:the|its|their|a)\s+\w+|now
+    |thank(?:s|\s+you)(?:\s+(?:a\s+lot|very\s+much))?|cheers|hi|hello|hey|ok(?:ay)?|well|yes
+    """, re.VERBOSE | re.IGNORECASE)
+_CLAUSE_END = re.compile(
+    r"[,.;:!?()]|\s[-–—]\s|\b(?:and|but|because|so|since|as|while|though)\b", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[.!?]+(?:\s+|$)|\n+")
+_AFTER_VALUE = (_LINKING_WORDS | {"day", "time", "then", "back", "per", "each", "#"}) - {
+    "no", "nope", "wrong", "sorry", "around", "about", "see", "think", "believe",
     "net", "gross", "operating", "average", "annual", "quarterly"}
 
+# What takes a correction back, or asks about it, in another sentence too. It is
+# better to be told again than to keep a guess.
+_DOUBT = re.compile(
+    r"(?:\b(?:not|cannot|never|hardly)|n['’]t)\s+(?:\w+\s+){0,2}?(?:sure|certain|confident"
+    r"|know|remember|recall|say|tell|verified|confirmed|checked|official|quote|trust"
+    r"|mistaken|100)\b"
+    r"|\b(?:unsure|uncertain|unverified|unconfirmed|maybe|perhaps|possibly|probably"
+    r"|likely|presumably|supposedly|allegedly|apparently|seemingly|hypothetical(?:ly)?"
+    r"|guess(?:ing|ed)?|suppose|assum(?:e|ing)|suspect|(?<!no )(?<!a )doubt|no\s+idea"
+    r"|rumou?rs?|heard|from\s+memory|memory\s+serves|or\s+something|joking|kidding"
+    r"|pretend|for\s+example|let['’]?s\s+say|(?<!you )(?:could|may|might)\s+(?:be|have)"
+    r"|if\s+(?:i|it|that|this|my)|unless|correct\s+me|(?:check|verify|confirm)\s+(?:it|that|this)"
+    r"|wait|scratch\s+that|never\s*mind|(?:forget|ignore)\s+(?:it|that|this)|oops"
+    r"|my\s+(?:mistake|bad)|i(?:['’]m|\s+(?:am|was))\s+wrong|misread"
+    r"|made\s+(?:it|that|this)\s+up|take\s+(?:it|that)\s+back)\b"
+    r"|\b(?:is|was)\s+(?:it|that|this)\s+(?:not\s+)?[#\d]", re.IGNORECASE)
 
-def _goes_on_as_expected(rest: str, prior_response: str) -> bool:
-    """Whether the words right after the value leave it as it is. In "€0.65
-    seems off", "0.65 dollars" or "€0.65 below the peak" they do not."""
-    if re.match(r"\s*[%‰]", rest):
+
+def _outline(message: str) -> str:
+    """The message with "#" for every amount and blanks for every day. What is
+    left stands where it stood."""
+    letters = list(message)
+    for start, written, _ in days_written(message):
+        letters[start:start + len(written)] = " " * len(written)
+    for amount in amounts_in(message):
+        letters[slice(*amount.span())] = "#".ljust(len(amount[0]))
+    return "".join(letters)
+
+
+def _is_sure_and_clear(message: str, match: re.Match, prior_response: str) -> bool:
+    """Whether all that stands beside the correction is understood, and leaves
+    the value as it is. In "€0.65 seems off" or "€0.65, before tax" it does not."""
+    from .claims import _COMPANY_WORDS
+    outline, (start, end) = _outline(message), whole_amount(message, match.span(1))
+    before = _SENTENCE_END.split(outline[:start])[-1]
+    stop = _SENTENCE_END.search(outline, end)
+    after = outline[end:stop.start() if stop else None]
+    if _DOUBT.search(outline) or (stop and "?" in stop[0]) or re.match(r"\s*[%‰]", after):
         return False
-    end = _VALUE_ENDS.search(rest)
-    known = _AFTER_VALUE | _name_words(prior_response)
+    names = _name_words(prior_response)
     return all(
-        word.lower() in known or word[0].isupper()
-        for word in re.findall(
-            r"[^\W\d_]+", _plain_words(rest[:end.start()] if end else rest)))
+        _BESIDE.fullmatch(" ".join(clause.split()))
+        or all(word.lower() in known | names
+               for word in re.findall(r"[^\W_]+|[#%]", _without_topics(clause)))
+        for text, known in (
+            (before, _LINKING_WORDS | _COMPANY_WORDS | {"#"}), (after, _AFTER_VALUE))
+        for clause in _CLAUSE_END.split(text))
 
 
 def _repeats_the_answer(figure: Figure, value: str, prior_response: str) -> bool:
@@ -187,8 +255,11 @@ def _gives_another_value(
 
 def _plain_words(text: str) -> str:
     """The text without its days, amounts and topic words."""
+    return _without_topics(split_days(text)[1])
+
+
+def _without_topics(text: str) -> str:
     from .claims import _TOPIC_HINTS
-    _, text = split_days(text)
     for topic_words, _ in _TOPIC_HINTS:
         text = topic_words.sub(" ", text)
     return text
@@ -344,8 +415,7 @@ class CorrectionCapture:
                 figure = _figure_corrected(user_message, match, prior_response)
                 written = amount_at(user_message, match.span(1))
                 value = _in_the_currency_of(prior_response, written)
-                rest = user_message[whole_amount(user_message, match.span(1))[1]:]
-                if not value or not _goes_on_as_expected(rest, prior_response):
+                if not value or not _is_sure_and_clear(user_message, match, prior_response):
                     figure = None
                 elif figure and _repeats_the_answer(figure, value, prior_response):
                     continue
@@ -429,7 +499,8 @@ class CorrectionCapture:
         # against another figure.
         refused = "the belief store refused it"
         if correction.normalized_value and not correction.subject:
-            refused = "it is not clear which figure, whose or of which day"
+            refused = ("it is not clear which figure, whose or of which day, "
+                       "or whether it is certain")
         elif correction.normalized_value:
             from .evidence import topic_key_for
             from .claims import FactualClaim, ClaimKind

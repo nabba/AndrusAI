@@ -280,6 +280,75 @@ def test_a_settled_tension_keeps_its_other_labels(workspace):
     assert update_labels("tensions", store._collection, ["unknown"], {"a": 1}) == []
 
 
+def test_a_search_sees_what_was_added_after_the_first_one(workspace):
+    """Others fill collections without going through `store`."""
+    manager = workspace.manager
+    manager.store("team_shared", "one word")
+    assert manager.retrieve("team_shared", "word", n=3) == ["one word"]
+
+    manager.get_client().get_collection("team_shared").add(
+        ids=["b", "c"], documents=["two word", "three word"],
+        embeddings=[_fake_embed("two word"), _fake_embed("three word")])
+
+    assert len(manager.retrieve("team_shared", "word", n=3)) == 3
+    assert len(manager.retrieve_with_metadata("team_shared", "word", n=3)) == 3
+
+
+@pytest.mark.parametrize("change", ["entry", "labels", "passage"])
+def test_a_change_that_cannot_be_noted_is_not_made(workspace, monkeypatch, change):
+    """The daily bootstrap leaves out what the ledger has a version of, so a
+    rebuild would bring back the old one: a withdrawn lesson would be active."""
+    from app.memory import library_store, source_ledger
+
+    col = _open("philosophy", workspace.root)._collection
+    library_store.put_entry("philosophy", col, "p1", "one text", {"status": "active"})
+    withdraw = {
+        "entry": lambda: library_store.put_entry(
+            "philosophy", col, "p1", "one text", {"status": "archived"}),
+        "labels": lambda: library_store.update_labels(
+            "philosophy", col, ["p1"], {"status": "archived"}),
+        "passage": lambda: library_store.write_passages(
+            "philosophy", col, ["p1"], ["one text"], [{"status": "archived"}]),
+    }[change]
+
+    with monkeypatch.context() as full:
+        full.setattr(source_ledger, "_safe_append", _disk_full)
+        with pytest.raises(RuntimeError, match="ledger could not be written"):
+            withdraw()
+    assert col.get(ids=["p1"])["metadatas"] == [{"status": "active"}]
+
+    withdraw()
+
+    assert col.get(ids=["p1"])["metadatas"] == [{"status": "archived"}]
+    assert source_ledger.noted_rows("philosophy", col.name)["p1"][1] == {"status": "archived"}
+
+
+def test_of_several_changes_all_are_noted_or_none(workspace, monkeypatch):
+    from app.memory import source_ledger
+    from app.memory.library_store import update_labels, write_passages
+
+    col = _open("philosophy", workspace.root)._collection
+    write_passages("philosophy", col, ["p1", "p2"], ["one", "two"], [{"n": 1}, {"n": 1}])
+    before, append, calls = source_ledger.noted_rows("philosophy", col.name), \
+        source_ledger._safe_append, []
+
+    def fail_the_second_time(*args: Any) -> None:
+        calls.append(args)
+        if len(calls) == 2:
+            _disk_full()
+        append(*args)
+
+    monkeypatch.setattr(source_ledger, "_safe_append", fail_the_second_time)
+    update_labels("philosophy", col, ["p1", "p2"], {"n": 2})
+    with pytest.raises(RuntimeError):
+        update_labels("philosophy", col, ["p1", "p2"], {"n": 3})
+
+    noted = source_ledger.noted_rows("philosophy", col.name)
+    assert [row[1] for row in before.values()] == [{"n": 1}] * 2
+    assert [row[1] for row in noted.values()] == [{"n": 2}] * 2
+    assert col.get()["metadatas"] == [{"n": 2}] * 2
+
+
 def test_deletions_do_not_look_like_lost_data(workspace):
     from app.memory.library_store import delete_passages, write_passages
     from app.memory.source_ledger import check_drift
@@ -1028,6 +1097,31 @@ def test_old_passages_of_a_namesake_stay(workspace, fiction_folder, change, titl
     assert ("Of the uploaded." in texts) == (title == "1984")
 
 
+def test_a_passage_that_two_books_share_stays_with_the_other_one(
+        workspace, fiction_folder):
+    """Both books quote it. The one in the folder is left out after a failure,
+    so that this passage is all there is of it."""
+    import app.fiction_inspiration as fiction
+    from app.api.fiction import save_book
+
+    shared = _one_passage("A verse that both of them quote.")
+    (fiction_folder / "a").mkdir(parents=True)
+    (fiction_folder / "a" / "book.md").write_text(f"---\ntitle: The Other\n---\n{shared}")
+    _store_as_before("book.md", "The Other", shared)
+    [old] = fiction._get_collection().get()["ids"]
+
+    save_book(f"---\ntitle: The Uploaded\n---\n{shared}", "book.md")
+
+    rows = fiction._get_collection().get()
+    assert old in rows["ids"]
+    assert rows["documents"].count(shared) == 2
+
+    fiction.ingest_book(fiction_folder / "a" / "book.md", source_file="a/book.md")
+
+    assert old not in fiction._get_collection().get()["ids"]
+    assert _books(workspace) == {"book.md", "a/book.md"}
+
+
 def test_a_half_stored_book_does_not_cost_what_was_stored_before(
         workspace, fiction_folder, monkeypatch):
     import app.fiction_inspiration as fiction
@@ -1465,7 +1559,8 @@ def test_new_labels_the_ledger_could_not_note_are_noted_the_next_time(workspace,
     corrected = ("a.md", ["kept"], [{"source_file": "a.md", "author": "right"}])
     with monkeypatch.context() as broken:
         broken.setattr(source_ledger, "_safe_append", _disk_full)
-        store.replace_source(*corrected)
+        with pytest.raises(RuntimeError, match="nothing was changed"):
+            store.replace_source(*corrected)
 
     store.replace_source(*corrected)
 
@@ -2091,6 +2186,35 @@ def test_without_the_lock_for_other_processes_nobody_gets_the_turn(workspace, mo
         assert not turn.acquire(blocking=False)
 
 
+def test_without_the_lock_for_other_processes_no_library_is_changed(workspace, monkeypatch):
+    """Two uploads of one text would otherwise keep both versions."""
+    import fcntl
+    from app.memory.library_store import delete_passages, write_passages
+    from app.memory.source_ledger import bootstrap_kb, ledger_path
+
+    col = _open("philosophy", workspace.root)._collection
+    write_passages("philosophy", col, ["p1"], ["one"], [{"n": 1}])
+    lock = ledger_path("philosophy").with_name(".library.lock")
+    lock.unlink()
+    lock.mkdir()
+
+    for _ in range(2):      # the first try gives back what it has taken
+        with pytest.raises(OSError):
+            write_passages("philosophy", col, ["p2"], ["two"], [{"n": 2}])
+        with pytest.raises(OSError):
+            delete_passages("philosophy", col, ["p1"])
+    assert col.get()["documents"] == ["one"]
+    assert bootstrap_kb("philosophy")["error"]
+    lock.rmdir()
+
+    def no_locks(*_: Any) -> None:
+        raise OSError(errno.ENOTSUP, "this file system has no locks")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    write_passages("philosophy", col, ["p2"], ["two"], [{"n": 2}])
+    assert set(col.get()["documents"]) == {"one", "two"}
+
+
 @pytest.mark.parametrize("library, route", [
     ("episteme", "app.episteme.api.reingest"),
     ("philosophy", "app.philosophy.api.reingest_all"),
@@ -2691,6 +2815,35 @@ def test_all_a_worker_notes_of_a_text_is_marked_as_waiting(worker, monkeypatch):
     write_passages("philosophy", worker.collection, ["p3"], ["three"], [{"n": 4}])
 
     assert marks == [1, 2, 3]
+
+
+def test_a_worker_empties_a_library_at_once(worker, monkeypatch):
+    """Not a text that is replaced in between: its new half would stay."""
+    from app.memory import library_store
+
+    library_store.write_passages(
+        "philosophy", worker.store._collection, ["p1"], ["one"], [{"n": 1}])
+    ids_where, held = worker.collection.ids_where, []
+    monkeypatch.setattr(worker.collection, "ids_where", lambda where: (
+        held.append(library_store._CHANGES["philosophy"]._is_owned()), ids_where(where))[1])
+
+    library_store.empty_collection("philosophy", None, worker.collection)
+    worker.settle()
+
+    assert held == [True]
+    assert _texts(worker.store) == set()
+
+
+def test_a_worker_also_empties_what_the_gateway_has_not_seen(worker):
+    from app.memory.library_store import empty_collection
+
+    worker.gateway.replays = False
+    worker.collection.add(ids=["p1"], documents=["one"], metadatas=[{"n": 1}])
+
+    empty_collection("philosophy", None, worker.collection)
+    _daily_pass()
+
+    assert _texts(worker.store) == set()
 
 
 def test_when_the_waiting_writes_cannot_be_read_everything_is_replayed(worker):
