@@ -317,16 +317,34 @@ def test_kill_switch_pressed_while_waiting_for_another_git_step_wins(
     bridge: Bridge, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class KilledDuringTheWait:
-        def __enter__(self) -> None:
+        def acquire(self, timeout: float) -> bool:
             bridge.module.KILL_SWITCH_PATH.touch()
+            return True
 
-        def __exit__(self, *args: object) -> None: ...
+        def release(self) -> None: ...
 
     monkeypatch.setattr(bridge.module, "_repo_lock", KilledDuringTheWait())
     response = bridge.execute("change_requests", ["git", "reset", "--hard", "origin/main"],
                               working_dir=str(REPO))
     assert response.status_code == 503
     assert bridge.runs == [] and bridge.git_queries == []
+
+
+def test_a_git_step_whose_caller_has_given_up_does_not_run(bridge: Bridge) -> None:
+    step = ["git", "reset", "--hard", "origin/main"]
+    with bridge.module._repo_lock:  # another step takes too long
+        response = bridge.execute("change_requests", step, working_dir=str(REPO))
+        assert response.status_code == 403 and "not run" in response.json()["detail"]
+        assert bridge.runs == [] and bridge.git_queries == []
+    for _ in range(2):  # and every step hands the turn on
+        assert bridge.execute("change_requests", step, working_dir=str(REPO)).status_code == 200
+
+
+def test_the_app_waits_as_long_as_the_bridge_may() -> None:
+    bridge_source = (REPO / "host_bridge" / "main.py").read_text()
+    client_source = (REPO / "app" / "bridge_client.py").read_text()
+    assert "\nAPPROVAL_TIMEOUT_S = 300\n" in bridge_source
+    assert "\nOWNER_APPROVAL_WAIT_S = 300\n" in client_source
 
 
 def test_only_the_kill_file_stops_and_resumes_the_bridge(bridge: Bridge) -> None:

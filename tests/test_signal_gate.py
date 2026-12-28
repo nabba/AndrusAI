@@ -284,6 +284,10 @@ def test_without_the_folder_the_programs_use_the_old_address(gate, monkeypatch, 
     assert not gate.in_use()
 
 
+def test_the_forwarders_image_has_what_it_loads():
+    assert "COPY forwarder.py signal_gate.py /app/" in (REPO / "signal/Dockerfile").read_text()
+
+
 def test_the_forwarder_reads_over_the_private_socket(signal_cli, gate, monkeypatch):
     forwarder = _load("signal/forwarder.py")
     monkeypatch.setattr(forwarder, "signal_gate", gate)

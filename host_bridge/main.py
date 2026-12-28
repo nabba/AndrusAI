@@ -724,13 +724,18 @@ def execute(req: ExecuteRequest, cap: Capability = Depends(authenticate)):
         if folder and Path(req.working_dir).resolve() != folder:
             raise refuse("BLOCKED_PATH", "The folder changed while waiting for approval")
 
-    with _repo_lock if listed and listed.in_repo else contextlib.nullcontext():
+    in_repo = bool(listed and listed.in_repo)
+    # app/bridge_client.py waits this long for the owner and then gives up, so a
+    # step that has not started by then must not run any more.
+    if in_repo and not _repo_lock.acquire(timeout=APPROVAL_TIMEOUT_S):
+        raise refuse("BUSY", "Other git steps took too long, so this one was not run")
+    try:
         # Waiting for the owner or for the lock can take minutes.
         check_kill_switch()
         # Not inside BRIDGE_DIR: ".." would then lead to the approval secret.
         empty_folder = None if folder else tempfile.mkdtemp(prefix="crewai-bridge-")
         try:
-            if listed and listed.in_repo:
+            if in_repo:
                 _check_repo_step(cap, listed)
             try:
                 result = subprocess.run(
@@ -750,6 +755,9 @@ def execute(req: ExecuteRequest, cap: Capability = Depends(authenticate)):
         finally:
             if empty_folder:
                 shutil.rmtree(empty_folder, ignore_errors=True)
+    finally:
+        if in_repo:
+            _repo_lock.release()
 
     audit_log(cap.agent_id, "execute", {
         "cmd": req.command, "dir": folder or "empty", "authority": authority,

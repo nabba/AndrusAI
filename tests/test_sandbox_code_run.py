@@ -119,6 +119,7 @@ def test_output_from_before_a_failed_exit_is_not_a_result():
 
 
 def test_large_parameters_fit():
+    # About 540 KB once encoded; macOS allows 1 MB ("sysctl kern.argmax").
     outcome = _forge("def run(text):\n    return len(text)", {"text": "x" * 400_000})
     assert outcome["result"] == 400_000, outcome["error"]
 
