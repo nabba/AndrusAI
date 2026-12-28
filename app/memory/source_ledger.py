@@ -1217,6 +1217,8 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                 result.client_wedged_errors += 1
             continue
 
+        from app.memory.library_store import only_these_labels
+
         for batch_start in range(0, len(rows), _REPLAY_BATCH):
             batch = rows[batch_start : batch_start + _REPLAY_BATCH]
             try:
@@ -1259,7 +1261,8 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
                         col.upsert(
                             ids=kept_ids,
                             documents=[docs[i] for i, _ in keep],
-                            metadatas=[metas[i] for i, _ in keep],
+                            metadatas=only_these_labels(
+                                col, kept_ids, [metas[i] for i, _ in keep]),
                             embeddings=[e for _, e in keep],
                         )
                 result.rows_upserted += len(kept_ids)

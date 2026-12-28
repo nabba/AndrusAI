@@ -238,6 +238,7 @@ def test_replay_kb_uses_sentinel_correctly(ledger_module, tmp_path, monkeypatch)
         def __init__(self): self.upserts = []
         def upsert(self, *, ids, documents, metadatas, embeddings):
             self.upserts.append({"ids": ids, "documents": documents, "metadatas": metadatas})
+        def get(self, *, ids, include): return {"ids": [], "metadatas": []}
 
     class _FakeClient:
         def __init__(self): self.cols = {}

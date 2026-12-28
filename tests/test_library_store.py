@@ -3492,12 +3492,12 @@ def test_a_text_that_was_stored_in_part_is_taken_back(
     with pytest.raises(OSError):
         replace_passages(
             "philosophy", collection, lambda: ["x9", "x9"], ["x1", "x2", "x3"],
-            ["new one", "new two", "new three"], [{"part": "new"}] * 3)
+            ["new one", "new two", "new three"], [{"part": "new", "status": "shadow"}] * 3)
     worker.settle()
 
     now = store._collection.get(include=["documents", "metadatas"])
     assert dict(zip(now["ids"], now["documents"])) == earlier
-    assert [labels["part"] for labels in now["metadatas"]] == now["ids"]
+    assert now["metadatas"] == [{"part": name} for name in now["ids"]]
     assert _noted("philosophy", store._collection.name) == noted
 
 
@@ -3576,3 +3576,24 @@ def test_a_text_that_only_its_owner_can_read_stays_that(tmp_path, mode):
         raise RuntimeError("the library is down")
 
     assert (file.read_text(), file.stat().st_mode & 0o777) == ("after", mode)
+
+
+@pytest.mark.parametrize("way", ["replace", "put", "worker", "rebuild"])
+def test_a_new_version_does_not_keep_the_labels_of_the_old_one(worker, way):
+    """ChromaDB only adds the labels of a new version to those it has."""
+    from app.memory import source_ledger
+    from app.memory.library_store import put_entry, replace_passages
+
+    col = worker.store._collection
+    put_entry("philosophy", col, "x1", "one", {"part": 1, "status": "shadow"})
+    if way == "put":
+        put_entry("philosophy", col, "x1", "one", {"part": 2})
+    elif way == "rebuild":
+        source_ledger.append_row("philosophy", col.name, "x1", "one", {"part": 2})
+        assert source_ledger.replay_kb("philosophy").ok
+    else:
+        replace_passages("philosophy", worker.collection if way == "worker" else col,
+                         lambda: [], ["x1"], ["one"], [{"part": 2}])
+        worker.settle()
+
+    assert col.get()["metadatas"] == [{"part": 2}]

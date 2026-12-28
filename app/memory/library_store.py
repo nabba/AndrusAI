@@ -309,6 +309,22 @@ def rows_now(kb: str, col: Any, ids: list[str]) -> dict[str, tuple[str, dict]]:
             for name in ids if stored.get(name)}
 
 
+def only_these_labels(
+    col: Any, ids: list[str], metadatas: list[dict | None],
+) -> list[dict | None]:
+    """The labels to store the entries with, so that they have no others.
+
+    ChromaDB adds the labels of a new version to those of the old one. One that
+    the new version does not have goes when it is given as None.
+    """
+    if _notes_itself(col):      # the ledger replaces them
+        return metadatas
+    found = col.get(ids=ids, include=["metadatas"]) or {}
+    there = dict(zip(found.get("ids") or [], found.get("metadatas") or []))
+    return [{**dict.fromkeys(there.get(name) or {}), **(labels or {})} or None
+            for name, labels in zip(ids, metadatas)]
+
+
 def add_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None:
     """Store a new entry. One that is there already keeps its labels, but is
     noted again: its deletion may have been noted and then failed."""
@@ -329,8 +345,8 @@ def put_entry(kb: str, col: Any, entry_id: str, text: str, labels: dict) -> None
     with library_lock(kb):
         if not _notes_itself(col):
             _note_changed(kb, col.name, [entry_id], [text], [labels])
-        col.upsert(ids=[entry_id], documents=[text], metadatas=[labels],
-                   embeddings=[embedding])
+        col.upsert(ids=[entry_id], documents=[text], embeddings=[embedding],
+                   metadatas=only_these_labels(col, [entry_id], [labels]))
 
 
 def write_passages(
@@ -395,7 +411,7 @@ def replace_passages(
                 col.upsert(
                     ids=ids[part],
                     documents=passages[part],
-                    metadatas=metadatas[part],
+                    metadatas=only_these_labels(col, ids[part], metadatas[part]),
                     embeddings=embeddings[part],
                 )
                 _note_added(kb, col.name, *_columns(
@@ -436,8 +452,9 @@ def _take_back(
         col.delete(ids=new)
     if changed := [name for name in stored if there.get(name) != stored[name]]:
         texts = [stored[name][0] for name in changed]
+        labels = [stored[name][1] for name in changed]
         col.upsert(ids=changed, documents=texts,
-                   metadatas=[stored[name][1] or None for name in changed],
+                   metadatas=only_these_labels(col, changed, labels),
                    embeddings=[embed(text) for text in texts])
 
 

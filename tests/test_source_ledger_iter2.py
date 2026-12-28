@@ -157,6 +157,8 @@ class _FakeCol:
         self.upserts = []
     def upsert(self, *, ids, documents, metadatas, embeddings):
         self.upserts.append({"ids": ids, "documents": documents, "metadatas": metadatas})
+    def get(self, *, ids, include):
+        return {"ids": [], "metadatas": []}
     def count(self):
         return sum(len(u["ids"]) for u in self.upserts)
 
