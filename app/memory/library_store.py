@@ -23,6 +23,7 @@ What the owner deletes goes through ``delete_passages``. Automatic pruning
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import importlib
@@ -153,9 +154,15 @@ def replay_lock(kb: str) -> threading.RLock:
         return _LOCKS.setdefault(kb, threading.RLock())
 
 
+_NO_LOCKS = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOLCK}
+
+
 class _Turn:
     """A lock that other processes see too. It can be asked for without
-    waiting, and given back by another thread than the one that took it."""
+    waiting, and given back by another thread than the one that took it.
+
+    Taking it raises OSError when other processes would not see it, unless
+    that is so on this file system for good."""
 
     def __init__(self, library: str) -> None:
         self._library = library
@@ -181,11 +188,14 @@ class _Turn:
             path.parent.mkdir(parents=True, exist_ok=True)
             file = path.open("w")
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            file.close()
-            self._lock.release()
-            return False
-        except OSError:
+        except OSError as exc:
+            if exc.errno not in _NO_LOCKS:
+                if file is not None:
+                    file.close()
+                self._lock.release()
+                if isinstance(exc, BlockingIOError):    # another one has it
+                    return False
+                raise
             logger.error("library_store: other processes do not see the turn of %s",
                          self._library, exc_info=True)
         self._file = file

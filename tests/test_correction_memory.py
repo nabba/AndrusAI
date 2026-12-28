@@ -485,6 +485,26 @@ def test_a_loss_is_not_a_profit(beliefs, pipeline, loss):
             said.replace("€10 million", right)).decision == GroundingDecision.ALLOW
 
 
+@pytest.mark.parametrize("bound", [
+    ">€787 million", "> €787 million", ">=€787 million", "≥ €787 million",
+    "<€787 million", "≤€787 million", "≈€787 million", "±€787 million",
+    "€787 million+", "€787 million plus", "€787 million-ish", "€787 million minimum",
+    "€787 million max", "€787 million approximately", "€787 million, give or take",
+    "€787 million, roughly",
+])
+def test_a_bound_or_an_estimate_is_not_the_value(beliefs, pipeline, bound):
+    said = "Tallink revenue was €700 million in Q3 2024."
+    findings = _teach(pipeline, said, f"actually it was {bound}")
+    assert not findings or "NOT SAVED" in findings[0]
+
+    assert pipeline().check_egress(
+        said.replace("700", "800")).decision == GroundingDecision.ESCALATE
+    # Nor does such an answer say what the value is.
+    _teach(pipeline, said, "actually it was €790 million")
+    assert pipeline().check_egress(
+        said.replace("€700 million", bound)).decision == GroundingDecision.ESCALATE
+
+
 PROFIT = "Tallink net profit was €10 million in Q3 2024."
 
 

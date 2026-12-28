@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import gzip
 import hashlib
 import importlib
@@ -2066,6 +2067,28 @@ def test_a_worker_process_waits_for_the_turn_too(workspace, monkeypatch):
         assert not here.acquire(blocking=False)
     with library_store.text_turn("philosophy"), here:
         pass
+
+
+def test_without_the_lock_for_other_processes_nobody_gets_the_turn(workspace, monkeypatch):
+    from app.memory import library_store
+    from app.memory.source_ledger import ledger_path
+
+    turn = library_store.text_turn("philosophy")
+    blocked = ledger_path("memory").with_name(".philosophy.turn.lock")
+    blocked.mkdir(parents=True)
+    for _ in range(2):      # the first try gives back what it has taken
+        with pytest.raises(OSError):
+            turn.acquire(timeout=1)
+    blocked.rmdir()
+    with turn:
+        pass
+
+    def no_locks(*_: Any) -> None:
+        raise OSError(errno.ENOTSUP, "this file system has no locks")
+
+    monkeypatch.setattr(library_store.fcntl, "flock", no_locks)
+    with turn:      # nor would it have them later
+        assert not turn.acquire(blocking=False)
 
 
 @pytest.mark.parametrize("library, route", [

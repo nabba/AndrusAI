@@ -298,17 +298,19 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
 
 
 # "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70",
-# "€0.60 or €0.70", "€0.60?".
+# "€0.60 or €0.70", "€0.60?", ">€0.60", "€0.60+", "€0.60 at most".
 _INEXACT_BEFORE = re.compile(
     r"(?:\b(?:by|up|down|than|from|between|least|most|about|around|roughly"
     r"|approximately|nearly|almost|over|under|above|below|rose|fell|gained"
-    r"|lost|added|dropped|shed)\s+|~\s*)$", re.IGNORECASE)
+    r"|lost|added|dropped|shed)\s+|[~<>≤≥≈±]=?\s*)$", re.IGNORECASE)
 _INEXACT_AFTER = re.compile(
     rf"\s*(?:(?:{SCALE}|[kmb])\b\s*)?"
     r"(?:(?:more|less|cheaper|higher|lower|extra|too|off|above|below|over|under"
     rf")\b|per\s+(?!share)|(?:to|-|–|/)\s*(?:[€$£¥\d]|(?:{CODES})\b)"
     rf"|and\s+(?:[€$£¥]|(?:{CODES})\b)"
-    r"|[,.;]?\s*or\b|\?)", re.IGNORECASE)
+    r"|[,.;]?\s*or\b|\?|\+|-ish\b"
+    r"|,?\s*(?:plus|min(?:imum)?|max(?:imum)?|approx(?:imately)?|roughly"
+    r"|give\s+or\s+take|at\s+(?:least|most))\b)", re.IGNORECASE)
 
 
 def is_exact_value(text: str, span: tuple[int, int]) -> bool:
