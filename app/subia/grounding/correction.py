@@ -16,14 +16,13 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter
 from .claims import (
-    Figure, full_form, names_someone, plain_words, same_company, without_dots_in_names,
-    without_topics)
+    ClaimKind, FactualClaim, Figure, full_form, names_someone, plain_words, same_company,
+    without_dots_in_names, without_topics)
 from .notation import (
     ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
     equal_amounts, far_apart, same_amount, whole_amount)
@@ -31,9 +30,12 @@ from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
 
-# From looking up what is known of a company to replacing it, one correction at
-# a time: two sessions can correct "Porsche" and "Porsche AG" at once.
-_SAVING = threading.RLock()
+# How often a correction looks whether another one was stored at the same time.
+_LOOKS = 4
+
+
+class _UnclearCompany(ValueError):
+    """The value can be that of several companies."""
 
 
 # ── Detection patterns (deterministic; LLM disambiguation optional) ─
@@ -381,13 +383,25 @@ def _figure_said(
         return None
     # After "€0.30 adjusted for the split", "it was €0.40" is adjusted as well.
     if not says_which_kind(message) and any(
-            is_another_later(figure, prior_response, amount) for amount, _ in answers
-            if len(answers) == 1 or (figure.topic, figure.measure)
-            in topics_in(_sentence_at(prior_response, amount.start()))):
+            is_another_later(figure, prior_response, amount)
+            for amount in _amounts_said_of(figure, prior_response)):
         return None
     if may_be_a_loss(figure, amount_at(message, value.span(1)), texts[:2]):
         return None      # "actually it was €12 million", after a loss: is that one?
     return _in_the_unit_meant(figure, message, value, prior_response)
+
+
+def _amounts_said_of(figure: Figure, answer: str) -> list[re.Match]:
+    """The amounts in an answer that are given for a figure. A single one is."""
+    from .claims import _sentence_at, subjects_in, topics_in
+    amounts = amounts_in(answer)
+    if len(amounts) == 1:
+        return amounts
+    sentences = [_sentence_at(answer, amount.start()) for amount in amounts]
+    of_it = {sentence for sentence in set(sentences)
+             if (figure.topic, figure.measure) in topics_in(sentence)
+             and figure.subject in (subjects_in(sentence) or {figure.subject})}
+    return [amount for amount, sentence in zip(amounts, sentences) if sentence in of_it]
 
 
 _SCALED = re.compile(rf"\d\s*(?:{SCALE}|[kmb])\b", re.IGNORECASE)
@@ -400,18 +414,14 @@ def _in_the_unit_meant(
     """The figure as a total or for one share. "Actually it was €0.20" has the
     unit of the answer. None if that is not clear: "€10,000,000" is no profit
     per share, and "total profit was €0.20" may be one."""
-    from .claims import (
-        _sentence_at, for_one_share, is_per_share, measures_a_share, topics_in)
+    from .claims import for_one_share, is_per_share, measures_a_share
     if figure.topic == "share_price":
         return figure
     amount = whole_amount(message, value.span(1))
-    answers = amounts_in(prior_response)
     total = _AS_A_TOTAL.search(message)
     per_share = is_per_share(message, amount)
     if not per_share:
-        before = [said for said in answers
-                  if len(answers) == 1 or (figure.topic, figure.measure)
-                  in topics_in(_sentence_at(prior_response, said.start()))]
+        before = _amounts_said_of(figure, prior_response)
         units = {is_per_share(prior_response, said.span()) for said in before}
         if len(units) > 1:
             return None
@@ -537,6 +547,42 @@ class CorrectionCapture:
         return "", ""
 
     # ── Persistence (synchronous, idempotent) ───────────────────────
+    def _save(self, claim: FactualClaim, evidence: list, report: dict) -> None:
+        """Store a value under all that is known of the name of its company, and
+        withdraw what it replaces.
+
+        While "Porsche" is being stored, another session, perhaps on another
+        server, can store "Porsche AG". Each looks again after it has stored, so
+        at least one of them sees both."""
+        from .evidence import beliefs_about, topic_key_for
+        stored = None
+        for _ in range(_LOOKS):
+            known = beliefs_about(claim, self._beliefs)
+            if known is None:
+                if stored:
+                    self._beliefs.retract(stored.belief_id, "unclear_company")
+                    report["belief_upserted"] = False
+                raise _UnclearCompany("there are corrections for several companies of that name")
+            # "Porsche" is "Porsche AG", if that is the only one known.
+            claim.form = full_form([claim.form, *(belief.form for belief in known)])
+            key = topic_key_for(claim)
+            is_new = not stored or stored.topic_key != key
+            if is_new:
+                stored = self._beliefs.upsert(
+                    key, claim.normalized_value, evidence, confidence=0.9)
+                report["belief_upserted"] = True
+                # Asymmetric confirmation: supersede prior beliefs on same topic
+                report["beliefs_superseded"] += self._beliefs.supersede_others(
+                    key, stored.belief_id, reason="user_correction")
+            # What was stored before more of its name was known.
+            report["beliefs_superseded"] += sum(
+                self._beliefs.retract(older.belief_id, "user_correction",
+                                      replaced_by=stored.belief_id)
+                for older in known
+                if older.day == stored.day and older.topic_key != key)
+            if not is_new:
+                return
+
     def persist(
         self,
         correction: DetectedCorrection,
@@ -572,8 +618,6 @@ class CorrectionCapture:
             refused = ("it is not clear which figure, whose or of which day, "
                        "or whether it is certain")
         elif correction.normalized_value:
-            from .evidence import beliefs_about, topic_key_for
-            from .claims import FactualClaim, ClaimKind
             fake_claim = FactualClaim(
                 text=correction.normalized_value,
                 kind=ClaimKind.NUMERIC_PRICE,
@@ -587,35 +631,13 @@ class CorrectionCapture:
                 form=correction.form,
             )
             try:
-                with _SAVING:
-                    same = beliefs_about(fake_claim, self._beliefs)
-                    if same is None:
-                        refused = "there are corrections for several companies of that name"
-                        raise ValueError(refused)
-                    # "Porsche" is "Porsche AG", if that is the only one known.
-                    fake_claim.form = full_form([correction.form, *(b.form for b in same)])
-                    key = topic_key_for(fake_claim)
-                    evidence = [{
-                        "source": "user_correction",
-                        "phrase": correction.suggested_source_phrase or "",
-                        "url": correction.suggested_source_url or "",
-                    }]
-                    surviving = self._beliefs.upsert(
-                        key, correction.normalized_value, evidence,
-                        confidence=0.9,
-                    )
-                    report["belief_upserted"] = True
-                    # Asymmetric confirmation: supersede prior beliefs on same topic
-                    report["beliefs_superseded"] = self._beliefs.supersede_others(
-                        key, surviving.belief_id,
-                        reason="user_correction",
-                    )
-                    # What was stored before more of its name was known.
-                    report["beliefs_superseded"] += sum(
-                        self._beliefs.retract(older.belief_id, "user_correction",
-                                              replaced_by=surviving.belief_id)
-                        for older in same
-                        if older.day == surviving.day and older.topic_key != key)
+                self._save(fake_claim, [{
+                    "source": "user_correction",
+                    "phrase": correction.suggested_source_phrase or "",
+                    "url": correction.suggested_source_url or "",
+                }], report)
+            except _UnclearCompany as exc:
+                refused = str(exc)
             except Exception as exc:
                 logger.warning("correction.persist: belief upsert failed: %s", exc)
 

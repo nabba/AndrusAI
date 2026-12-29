@@ -632,8 +632,8 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
 
 # "€0.30 adjusted for the split", "€5 million (net)", "€0.30 on average", but not
 # "€0.30, with average volume", "after tax changes" or "above the average".
-_AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|being|using|and|or|but|while|when"
-            r"|though|although|because|since|also|only|just|\w+ed)\s+)"
+_AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using|and|or|but"
+            r"|while|when|though|although|because|since|also|only|just|\w+ed)\s+)"
             r"(?:(?:an?|the|its|their)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
             r"average")
@@ -645,12 +645,19 @@ _KIND_SAID_LATER = re.compile(
     r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross)"
     + _NOT_OF_A_NOUN, re.IGNORECASE)
 _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
-# "while volume was high on average", "up 5% on average": that is no average price.
+# "while volume was adjusted for the season", "; volume was high on average": a
+# clause that begins with something else than the figure, or how it is measured.
 _SAID_OF_ANOTHER = re.compile(
-    r"\b(?:while|whereas|and|but|although|though|because|since|when)\s+"
-    r"(?!(?:(?:also|only|just|all|both|then|thus|so)\s+)*(?:it|this|that|these|those|which|an?|the"
-    r"|its|their|our|on|is|was|net|gross|prices?|average|weighted|simple|moving|rolling|daily"
-    r"|weekly|monthly|quarterly|yearly|annual|closing|\w+ed|\d\S*)\b).*", re.IGNORECASE)
+    r"(?:\b(?:while|whereas|and|but|although|though|because|since|when|with)\s+|;\s*(?=\S)"
+    r"|(?:,|\bas\s)\s*(?=(?:[^\s,;]+\s+){1,6}?"
+    r"(?:is|was|are|were|has|had|rose|fell|grew|stayed|remained)\b))"
+    r"(?!(?:(?:while|whereas|and|but|although|though|because|since|when|with|also|only|just"
+    r"|all|both|then|thus|so)\s+)*"
+    r"(?:it|this|that|these|those|which|is|was|in|at|for|by|from|per|on|as|before|after"
+    r"|net|gross|pre-tax|\w+ed|\d\S*"
+    r"|(?:(?:an?|the|its|their|our)\s+)?(?:[\w-]+\s+){0,3}?"
+    r"(?:average|prices?|figures?|values?|shares?|stock|splits?|dividends?))\b).*",
+    re.IGNORECASE)
 _MOVED_ON_AVERAGE = re.compile(
     r"\b(?:up|down|r[io]s(?:e|es|en|ing)|f[ae]ll(?:s|en|ing)?|gr[eo]w(?:s|n|ing)?|gain(?:s|ed|ing)"
     r"|los(?:t|es|ing)|declin(?:ed|es|ing)|dropp(?:ed|ing)|(?:in|de)creas(?:ed|es|ing)"
@@ -670,9 +677,10 @@ def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
     words = after[:min(others, default=None)].split()
     while others and words and _IS_QUALIFIER.fullmatch(words[-1]):
         words.pop()     # "and the average share price of Nordea"
-    text = " ".join(words)
+    text = _SAID_OF_ANOTHER.sub("", " ".join(words))
     said = {"_".join(kind[0].lower().split()) for kind in _KIND_SAID_LATER.finditer(text)}
-    if _AVERAGE_SAID_LATER.search(_MOVED_ON_AVERAGE.sub("", _SAID_OF_ANOTHER.sub("", text))):
+    # "Up 5% on average" does not make the price an average one.
+    if _AVERAGE_SAID_LATER.search(_MOVED_ON_AVERAGE.sub("", text)):
         said.add("average")
     return any(f"_{word}_" not in f"_{figure.measure}_" for word in said)
 

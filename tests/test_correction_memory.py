@@ -9,7 +9,6 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
-import threading
 import time
 from datetime import date
 from typing import Any, Callable
@@ -180,7 +179,9 @@ def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
     " adjusted for the split", ", adjusted for dividends,", " (unadjusted)",
     " on an adjusted basis", " on average", " adjusted downwards", " adjusted retroactively",
     " on a weighted average basis", ", the 30-day moving average", " (average)",
-    " and that is on average", ", but measured on average",
+    " and that is on average", ", but measured on average", ", and that is adjusted",
+    ", but prices are adjusted for the split", " with splits adjusted for",
+    "; the figure is adjusted for the split",
 ])
 def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
     said = f"Tallink share price was €0.30{later} on April 14, 2022."
@@ -339,34 +340,55 @@ def test_a_kind_said_far_before_the_figure_is_not_overlooked(beliefs, pipeline):
     assert "NOT SAVED" in _teach(pipeline, said.format("€0.65"), "actually it's €0.60")[0]
 
 
-def test_two_sessions_can_correct_one_company_at_once(tmp_path):
-    """One reads "Porsche" and saves while another says that it is Porsche AG."""
-    is_saving, other_is_done = threading.Event(), threading.Event()
+@pytest.mark.parametrize("already_known", [True, False])
+@pytest.mark.parametrize("moment", ["before", "after"])
+def test_two_servers_can_correct_one_company_at_once(
+    either_pipeline, monkeypatch, moment, already_known,
+):
+    """While one stores a price of "Porsche", the other hears of "Porsche AG"."""
+    if already_known:
+        _teach(either_pipeline, PRICE.format("Porsche", "€80"), "actually it's €81")
+    one = either_pipeline()
+    store, other = one.beliefs.upsert, [PRICE.format("Porsche AG", "€81")]
 
-    class Slow(InMemoryBeliefAdapter):
-        def upsert(self, topic_key: str, value: str, evidence: list, **how: Any) -> GroundedBelief:
-            if value == "€86":
-                is_saving.set()
-                other_is_done.wait(0.5)
-            return super().upsert(topic_key, value, evidence, **how)
+    def upsert(*what: Any, **how: Any) -> GroundedBelief:
+        stored = store(*what, **how) if moment == "after" else None
+        if other:
+            _teach(either_pipeline, other.pop(), "actually it's €85")
+        return stored or store(*what, **how)
 
-    store, registry = Slow(), SourceRegistry(path=tmp_path / "sources.json")
+    monkeypatch.setattr(one.beliefs, "upsert", upsert)
+    one.observe_user_message("actually it's €86", prior_response=PRICE.format("Porsche", "€81"))
 
-    def correct(said: str, message: str) -> None:
-        CorrectionCapture(belief_adapter=store, source_registry=registry).detect_and_persist(
-            message, prior_response=said)
+    left = either_pipeline().beliefs.find_all_days("share_price@porsche")
+    assert [belief.form for belief in left] == ["ag"]
+    _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche AG", left[0].value)).decision == GroundingDecision.ALLOW
 
-    correct(PRICE.format("Porsche", "€80"), "actually it's €81")
-    one = threading.Thread(target=correct, args=(
-        PRICE.format("Porsche", "€81"), "actually it's €86"))
-    one.start()
-    assert is_saving.wait(5)
-    correct(PRICE.format("Porsche AG", "€81"), "actually it's €85")
-    other_is_done.set()
-    one.join()
 
-    assert [(belief.form, belief.value)
-            for belief in store.find_all_days("share_price@porsche")] == [("ag", "€85")]
+def test_what_the_answer_says_of_another_company_does_not_count(beliefs, pipeline):
+    other = "Nordea share price was €9 adjusted for the split on April 14, 2022."
+    for said in f"{SAID} {other}", f"{other} {SAID}":
+        assert "NOT SAVED" not in _teach(
+            pipeline, said, "No, Tallink share price was €0.60 on April 14, 2022.")[0]
+    profits = ("Tallink net profit was €10 million in Q3 2024."
+               " Nordea net profit was €0.20 per share in Q3 2024.")
+    assert "NOT SAVED" not in _teach(
+        pipeline, profits,
+        "No, Tallink net profit was €12 million in Q3 2024.")[0]
+
+
+@pytest.mark.parametrize("what_else", [
+    "while volume was adjusted for seasonality", "with volume adjusted for the season",
+    "but the volume was adjusted", "volume was adjusted for seasonality",
+])
+def test_an_undated_price_is_checked_whatever_is_said_after_it(either_pipeline, what_else):
+    said = "Tallink share price was {}."
+    _teach(either_pipeline, said.format("€0.65"), "actually it's €0.595")
+
+    assert either_pipeline().check_egress(
+        said.format(f"€0.65, {what_else}")).decision == GroundingDecision.BLOCK
 
 
 def test_a_company_form_in_small_letters_is_one_too(either_pipeline):
