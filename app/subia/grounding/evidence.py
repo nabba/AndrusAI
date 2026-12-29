@@ -92,8 +92,10 @@ def what_is_known(claim: FactualClaim, of_that_name: list[GroundedBelief]) -> Op
     """
     forms = {belief.form for belief in of_that_name}
     others = [form for form in forms if not same_company(claim.form, form)]
-    its_forms = [form for form in forms
-                 if not any(same_company(form, other) for other in others)]
+    said = set(claim.form.split("_"))
+    its_forms = [form for form in forms if form not in others and (
+        # "Acme Co. Ltd." is "Acme Ltd.", also when there is an "Acme Co. Inc."
+        said <= set(form.split("_")) or not any(same_company(form, other) for other in others))]
     if not is_one_company(its_forms):
         return None
     return Known(

@@ -363,6 +363,8 @@ def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
     "Tallink shares trade at €0.65. Tallink ticket is €0.595.",
     "Tallink shares trade at €0.65. Tallink's stock photo costs €0.595.",
     "Tallink shares trade at €0.65. Nordea trades at €0.595.",
+    "It is €0.595. It is now €0.65.", "A Tallink share currently costs €0.65.", "Tallink hit €0.65.",
+    "The stock goes for €0.65.",
     "Tallink shares trade at €0.65. It costs €0.595 to park.",
     "Tallink shares trade at €0.65. €0.595 is what a ticket costs.",
     "I found €0.65.", "Closing price: €0.65.", "Today: €0.65.", "My data says it is €0.65.",
@@ -616,7 +618,9 @@ def test_only_the_share_price_itself_excuses_another_amount(pipeline, said):
         return [pipeline.check_egress(" ".join(order), user_message=question).decision
                 for order in (sentences, sentences[::-1])]
 
-    for another in "It opened at €0.58.", "The day's high was €0.61.", "It was €0.58 before.":
+    for another in (
+            "It opened at €0.58.", "The day's high was €0.61.", "It was €0.58 before.",
+            "A ticket costs €45. It is €50 at the door.", "Nordea rose, too. It is €9.10."):
         assert check(said.format("€0.595"), another) == [GroundingDecision.ALLOW] * 2, another
     for another in (
             "A ticket costs €0.595.", "Tallink ticket is €0.595.", "It costs €0.595 to park.",
@@ -628,6 +632,7 @@ def test_only_the_share_price_itself_excuses_another_amount(pipeline, said):
 
 @pytest.mark.parametrize("draft", [
     "It closed at {} yesterday, up 3%.", "Yesterday it closed at {}, up 3%.", "Yesterday's close was {}, up 3%.",
+    "It closed at {} (yesterday), up 3%.", "It closed yesterday at {}, up 3%.",
     "Tallink shares closed at {} yesterday, up 3%.", "The last close, {} yesterday, was a high."])
 def test_a_guessed_figure_is_of_the_day_beside_its_amount(pipeline, draft):
     question = "What is the Tallink share price today?"
@@ -640,3 +645,17 @@ def test_a_guessed_figure_is_of_the_day_beside_its_amount(pipeline, draft):
     # "Since yesterday" is not the day of the amount.
     assert pipeline.check_egress(
         "It is €0.595, up 3% since yesterday.", user_message=question).decision == ASK
+
+
+def test_a_fuller_form_is_of_the_company_when_a_shorter_one_is_unclear(pipeline):
+    pipeline.observe_user_message(f"Actually, the share price of Acme Co. on {DAY} was €71.")
+    for form in "Co. Ltd.", "Co. Inc.":
+        pipeline.observe_user_message(f"Actually, the net profit of Acme {form} in 2023 was €10 million.")
+    assert len(_verified(pipeline)) == 3
+
+    assert not pipeline.observe_user_message(
+        "Actually, the net profit of Acme Ltd. in 2023 was €12 million.").not_saved
+
+    assert sorted(_verified(pipeline).values()) == ["€10 million", "€12 million", "€71"]
+    assert pipeline.observe_user_message(
+        "Actually, the net profit of Acme in 2023 was €13 million.").not_saved

@@ -250,11 +250,14 @@ _OF_A_SHARE = frozenset("share shares stock".split())
 _BESIDE_IT = frozenset(
     "it its that this price quote value figure number amount the a an one per of is are now right"
     " s today currently current latest market correct verified actual trade trades trading stands at"
-    " costs cost worth remains stays equals exactly still only just actually i found see get you pay my data says shows".split())
+    " costs cost worth remains stays equals exactly still only just actually i found see get"
+    " you pay my data says shows".split()) | _COMPANY_WORDS | frozenset(" ".join(SOURCE_URLS).split())
+# "Up 3% since yesterday": not of that day.
+_NOT_ON = frozenset("since from than after until before to with unlike versus vs".split())
 _FOR_ANOTHER = re.compile(r"\#\ (?:for|per|an?|of|to)\ (?!shares?\b)", re.IGNORECASE)
 # "It closed at #" can well be of the share price. "A ticket is #" is not.
 _ABOUT_IT = re.compile(
-    r"\b(?:it|shares?|stock|quote|says|shows|traded|clos(?:es|ed|ing))\b", re.IGNORECASE)
+    r"\b(?:it|shares?|quote|says|shows|traded|clos(?:es|ed|ing))\b", re.IGNORECASE)
 _DENIED = re.compile(
     r"(?:\b(?:not|never|no longer)|n['’]t)(?: ~)?"
     r"(?: (?:yet|trading|standing|quoted|priced|valued))?(?: \w+)? $", re.IGNORECASE)
@@ -493,25 +496,50 @@ def _figures_inside(sentence: Sentence) -> list[tuple[re.Match, Figure]]:
     return [(match, said.figure) for match, said in found if said and said.figure.subject]
 
 
-def _as_another_amount(guess: Figure, sentence: Sentence, place: int, is_first: bool) -> Figure:
+def _as_written(subject: str) -> str:
+    """The name of a company in its key, as a pattern for the name in a text."""
+    return r"[\W_]+".join(map(re.escape, subject.split("_")))
+
+
+def _names_another(sentence: Sentence, known: set[str]) -> bool:
+    """Whether a sentence has a name that is not known: "Nordea shares are at #".
+    "Sadly, it is at #" names nobody."""
+    return any(
+        word[0].isupper() and _key(word) not in known and not re.fullmatch(_NO_NAME, word)
+        and not _ABOUT_IT.fullmatch(word) and not _topic_hint_for(word)
+        for word in re.findall(r"[^\W_]+(?!\w|,)", sentence.outline))
+
+
+def _day_beside(sentence: Sentence, place: int) -> str:
+    """The day of an amount: "it closed at # yesterday", "yesterday it closed at #".
+    Not "at #, up 3% since yesterday"."""
+    outline = sentence.outline
+    before = re.search(r"(?:^|(\w+)\ )~(?:['’]s\b|,)?[^~\#,;()]*$", outline[:place], re.VERBOSE)
+    if re.compile(r"\#\ (?:\(|on\ )?~", re.VERBOSE).match(outline, place):
+        day = sentence.days[outline.count("~", 0, place)]
+    elif before and (before[1] or "").lower() not in _NOT_ON:
+        day = sentence.days[outline.count("~", 0, place) - 1]
+    else:
+        return ""
+    return "" if day == VAGUE else day
+
+
+def _as_another_amount(guess: Figure, sentence: Sentence, place: int, is_it: bool) -> Figure:
     """The figure asked for, as what an amount is perhaps the value of. With whether
-    it can well be another amount, and whether it may be of something else."""
+    it can well be another amount, and whether it may be of something else. `is_it`
+    tells whether "it" is the figure asked for."""
     plain = _STATEMENT.fullmatch(sentence.outline)
     said = figure_said(plain, []) if plain else None
     if said and not said.figure.can_be(guess):
         said = None
     words = set(_key(sentence.outline[:place]).split("_")) - {""}
     its_own = _OF_A_SHARE | set(guess.subject.split("_"))
-    known = its_own | _BESIDE_IT | _COMPANY_WORDS | set(_key(" ".join(SOURCE_URLS)).split("_"))
-    is_for_another = bool(_FOR_ANOTHER.match(sentence.outline, place)) or any(
-        # "Nordea shares are at #". "Sadly, it is at #" names nobody.
-        word[0].isupper() and _key(word) not in known and not re.fullmatch(_NO_NAME, word)
-        and not _ABOUT_IT.fullmatch(word) and not _topic_hint_for(word)
-        for word in re.findall(r"[^\W_]+(?!\w|,)", sentence.outline))
+    known = its_own | _BESIDE_IT
+    is_for_another = bool(_FOR_ANOTHER.match(sentence.outline, place)) or _names_another(sentence, known)
     is_all_of_it = bool(words) and not is_for_another and words <= known
     is_present_value = (
-        is_first and bool(said and said.is_now or is_all_of_it)
-        # "Nordea rose, too. Its shares trade at #", after the first amount.
+        is_it and bool(said and said.is_now or is_all_of_it)
+        # "Nordea rose, too. Its shares trade at #."
         or is_all_of_it and bool(words & its_own) and "its" not in words)
     return replace(guess, is_asked=not is_present_value, is_aside=is_for_another or not (
         said or is_all_of_it or _topic_hint_for(sentence.outline) == guess.topic
@@ -528,10 +556,14 @@ def _glimpses(
     if (days_in(text) | days_in(question)) - {now}:
         now = ""
     day_asked = asked.day if asked else ""
+    # "The stock goes for #", "Novo Nordisk hit #".
+    its_own = asked and re.compile(rf"\b(?:shares?|stock|{_as_written(asked.subject)})\b", re.IGNORECASE)
+    is_it = True
     for sentence in sentences_of(text):
         guess = asked and replace(asked, day=day_asked or now, is_sure=False)
         places = [place.start() for place in re.finditer("#", sentence.outline)]
-        names = [*_IT.finditer(sentence.outline, 0, 40), *_FIGURE_INSIDE.finditer(sentence.outline)]
+        names = [*_IT.finditer(sentence.outline, 0, 40), *_FIGURE_INSIDE.finditer(sentence.outline),
+                 *(its_own.finditer(sentence.outline) if its_own else ())]
         values = [place for place in places if not _NOT_SAID.match(sentence.outline)
                   and not _CALLED_WRONG.match(sentence.outline, place)
                   and (_GIVEN_AS_IT.search(sentence.outline, max(0, place - 40), place)
@@ -554,14 +586,16 @@ def _glimpses(
         for amount, place in zip(sentence.amounts, places):
             figure = seen.get(place)
             if guess and not figure and place in values:
-                figure = _as_another_amount(guess, sentence, place, is_first=not found)
-                # "Yesterday it closed at #, up 3%", "it closed at # yesterday, up 3%".
-                beside = sentence.outline.count("~", 0, place) if sentence.outline.startswith(
-                    "~", place + 2) else 0 if sentence.outline.startswith("~") else len(sentence.days)
-                own_day = "".join(sentence.days[beside:beside + 1])
-                if own_day and own_day != VAGUE:
-                    figure = replace(figure, day=own_day)
+                figure = _as_another_amount(guess, sentence, place, is_it)
+                figure = replace(figure, day=_day_beside(sentence, place) or figure.day)
             found.append((amount, figure))
+        if asked and _names_another(sentence, _BESIDE_IT | set(asked.subject.split("_"))):
+            is_it = False
+        elif asked and places:
+            figure = found[-1][1]
+            is_it = bool(figure and figure.can_be(asked) and not figure.is_aside)
+        elif its_own and its_own.search(sentence.outline):
+            is_it = True
     return found
 
 
