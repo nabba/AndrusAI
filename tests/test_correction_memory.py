@@ -550,13 +550,49 @@ def test_a_profit_that_leaves_something_out_is_another(beliefs, pipeline, kind, 
     assert pipeline().check_egress(form.format(kind)).decision == GroundingDecision.ESCALATE
 
 
-@pytest.mark.parametrize("name", ["Core Scientific", "Organic Valley", "Planned Systems", "Acme Core"])
+@pytest.mark.parametrize("name", [
+    "Core Scientific", "Organic Valley", "Planned Systems", "Acme Core", "Core & Main", "Median Technologies",
+    "Median AB", "Weighted Labs", "Intraday Labs", "HERE Technologies", "Note AB", "All Nippon Airways",
+    "Using Labs", "United Airlines"])
 def test_a_company_named_like_a_kind_has_one_key(beliefs, pipeline, name):
     said = f"{name} share price was €80 on April 14, 2022."
     _teach(pipeline, said, "actually it's €90")
     for same in (said, f"The share price of {name} was €80 on April 14, 2022.",
                  f"{name}'s share price was €80 on April 14, 2022."):
         assert pipeline().check_egress(same).decision == GroundingDecision.BLOCK, same
+
+
+def test_companies_keep_the_names_they_were_saved_under():
+    from app.subia.grounding.claims import subjects_in
+    for name, saved in (("Note AB", "note"), ("HERE Technologies", "here_technologies"),
+                        ("All Nippon Airways", "all_nippon_airways"), ("Median Technologies", "median_technologies"),
+                        ("Core & Main", "core_main"), ("Intraday Labs", "intraday_labs")):
+        assert subjects_in(f"{name} share price") == subjects_in(f"share price of {name}") == {saved}
+
+
+@pytest.mark.parametrize("name", ["Median Technologies", "Core Scientific", "All Nippon Airways", "United Airlines"])
+def test_a_note_is_read_beside_such_a_name(beliefs, pipeline, name):
+    said = f"{name} share price was €80 on April 14, 2022."
+    _teach(pipeline, said, "actually it's €90")
+    for note, decision in ((f"{name} share prices are adjusted.", GroundingDecision.ESCALATE),
+                           ("The price is a median.", GroundingDecision.ESCALATE),
+                           ("All share prices are adjusted.", GroundingDecision.ESCALATE),
+                           ("Nordea share prices are adjusted.", GroundingDecision.BLOCK),
+                           (f"{name} grew quickly.", GroundingDecision.BLOCK)):
+        assert pipeline().check_egress(f"{said} {note}").decision == decision, note
+
+
+@pytest.mark.parametrize("detail", ["{}", "{} per share", "{} before tax", "record {} per share"])
+def test_the_same_detail_does_not_make_it_the_same_figure(beliefs, pipeline, detail):
+    was, is_now = ("€0.20", "€0.22") if "share" in detail else ("€10 million", "€12 million")
+    said = f"Tallink {detail.format('net profit')} was {was} in Q3 2024."
+    _teach(pipeline, said, f"actually it was {is_now}")
+    for note in "The {} is adjusted.", "Tallink's {} is an average.", "This year the {} was adjusted.":
+        for other in "revenue", "EBITDA", "operating profit":
+            assert pipeline().check_egress(
+                f"{said} {note.format(detail.format(other))}").decision == GroundingDecision.BLOCK, (note, other)
+        assert pipeline().check_egress(
+            f"{said} {note.format(detail.format('net profit'))}").decision == GroundingDecision.ESCALATE, note
 
 
 @pytest.mark.parametrize("kind", ["Core", "Preliminary", "Underlying", "Pro forma", "Adjusted"])

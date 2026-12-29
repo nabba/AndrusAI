@@ -121,12 +121,12 @@ class Figure:
 # With a capital these can be part of a name: "Core Scientific".
 _LESS_COMMON = (r"(?:projected|planned|budgeted|preliminary|provisional|restated|recurring|organic"
                 r"|annuali[sz]ed|statutory|core|standalone|implied|indicative|theoretical|trailing"
-                r"|pro[\s-]forma|non-gaap|like-for-like|weighted|median|minimum|maximum|diluted"
+                r"|pro[\s-]forma|non-gaap|like-for-like|weighted|median|minimum|maximum|intraday|(?:un)?diluted"
                 r"|underlying|comparable|normali[sz]ed|attributable)")
 # With what is joined to them: "split-adjusted", "non-operating".
 _QUALIFIER = (r"(?:[^\W\d_]+-)*"
               r"(?:net|gross|operating|adjusted|unadjusted|(?:pre|post|before|after)-tax|average|highest|lowest"
-              r"|intraday|pre-market|after-hours|record|opening|target|estimated|expected|forecast|consensus"
+              r"|pre-market|after-hours|record|opening|target|estimated|expected|forecast|consensus"
               rf"|quarterly|annual|yearly|monthly|(?-i:{_LESS_COMMON}))")
 _IS_QUALIFIER = re.compile(_QUALIFIER, re.IGNORECASE)
 _WITH_A_CAPITAL = re.compile(rf"\b(?!(?-i:[a-z])){_LESS_COMMON}\b", re.IGNORECASE)
@@ -152,7 +152,6 @@ _NOT_A_NAME = re.compile(
         |current|currently|historical|historically|latest|last|closing|real|actual|correct|right|old|new
         |yesterday|today|day|week|month|quarter|half|year|period
         |however|meanwhile|also|then|so|yes|hi|hello|ok|sorry|correction|source
-        |based|using|here|note|all
         |january|february|march|april|may|june|july|august|september|october|november|december
         |[qh]?\d+
     )""",
@@ -398,14 +397,18 @@ def _name(before: str, after: str, loose: bool) -> str:
     words = _words(clause)[::-1]
     while words and _NOT_A_NAME.fullmatch(words[0]):
         words.pop(0)
-    return _leading_name(words, loose, backwards=True)
+    return _leading_name(words, loose, backwards=True,
+                         alone=not re.search(r"['’]s\s*\Z", before))
 
 
 def _words(clause: str) -> list[str]:
     return _WORD.findall(re.sub(r"['’]s\b", "", clause))
 
 
-def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str:
+def _leading_name(
+    words: list[str], loose: bool, backwards: bool = False, alone: bool = False,
+) -> str:
+    """The name that begins the words. ``alone``: "Core" may be no name."""
     name: list[str] = []
     joining: list[str] = []
     for word in words:
@@ -420,8 +423,9 @@ def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str
             break
         name += [*joining, word]
         joining = []
-    if all(_WITH_A_CAPITAL.fullmatch(word) for word in name):
-        name = []       # "Preliminary net profit"
+    if alone and all(_WITH_A_CAPITAL.fullmatch(word) for word in name) and not any(
+            word.lower() in _COMPANY_WORDS for word in words[:len(name) + 1]):
+        name = []       # "Preliminary net profit", but not "Median AB net profit"
     if not name and loose:
         typed = [word for word in words if word.lower() not in _COMPANY_WORDS][:1]
         name = [word for word in typed if not _NOT_A_NAME.fullmatch(word)]
@@ -465,7 +469,7 @@ _NAMES_NOBODY = frozenset(
     "here there let who where answer answers result results note data shares stocks"
     " price prices value figure amount trading market markets session quote exchange"
     " why maybe perhaps probably apparently did does do has have will would can could"
-    " should once while exactly only just since until till from after before during"
+    " all based using should once while exactly only just since until till from after before during"
     " with monday tuesday wednesday thursday friday saturday sunday".split()
 ) | set(CODES.lower().split("|"))
 # What follows the name of whom a sentence is about: "Nordea was", "Nordea: ~",
@@ -776,7 +780,9 @@ _IS_NOT_GIVEN = re.compile(
     r"|published|provided|listed|quoted|disclosed|determined|exist|what|this|that|the\s+(?:one|same))"
     r"|\b(?:unavailable|unknown|missing|unclear|pending|unpublished|undisclosed|differ(?:s|ed|ent)?"
     r"|separate|elsewhere|another|(?:higher|lower)(?!\s+than\s+(?!this|that|it\b))))\b", re.IGNORECASE)
-_THE_ONE_GIVEN = re.compile(r"\b(?:this|that|these|those|which|it|such)\b", re.IGNORECASE)
+_THE_ONE_GIVEN = re.compile(
+    r"\b(?:this|that|these|those|which|it|such)\b(?!\s+(?:year|half|quarter|month|week|day|time)s?\b)",
+    re.IGNORECASE)
 # "The gross profit is shown", "we use the gross profit", "this gross profit".
 _IS_THE_ONE_GIVEN = re.compile(
     _THE_ONE_GIVEN.pattern + r"|\b(?:use[sd]?|using|show(?:s|n|ed)?|give[ns]?|gave|quote[sd]?|mean(?:s|t)?"
@@ -857,7 +863,7 @@ _AS_A_SOURCE = re.compile(
     r"(?:[^\s,;:()]+\s+){0,4}$", re.IGNORECASE)
 # At the start of a sentence these are no company: "Quoted prices are adjusted".
 _NO_COMPANY = re.compile(
-    r"(?:\w+(?:ed|ly)|both|such|most|many|some|any|several|other|earlier|previous|prior|past|older"
+    r"(?:\w+(?:ed|ly)|all|here|note|both|such|most|many|some|any|several|other|earlier|previous|prior|past|older"
     r"|recent|market|above|below|following|nominal|raw|official|public|different|similar|these|those"
     r"|\w+ing)", re.IGNORECASE)
 _ADJUSTED_FOR = re.compile(r"\b(?:adjusted\s+for|net\s+of)\s+(?:the\s+)?[\w-]+", re.IGNORECASE)
@@ -931,9 +937,9 @@ def _names_the_figure(figure: Figure, form: str, text: str) -> Optional[bool]:
     figure. The form is there because figures that differ only in it are equal."""
     text = _ADJUSTED_FOR.sub(" ", text)     # "for inflation", "for earnings"
     named = [is_kind_of(figure, topic, measure)
-             and _whose(before, after) in ("", figure.subject)
+             and _whose(before, after, figure.subject) in ("", figure.subject)
              for topic, measure, before, after in _mentions(text)
-             ] or [whose == figure.subject for whose in _whose_figures(text)]
+             ] or [whose == figure.subject for whose in _whose_figures(text, figure.subject)]
     if not named:
         return None
     forms = forms_of(figure.subject, text)
@@ -941,16 +947,18 @@ def _names_the_figure(figure: Figure, form: str, text: str) -> Optional[bool]:
         not forms or any(same_company(form, other) for other in forms))
 
 
-def _whose_figures(text: str) -> set[str]:
+def _whose_figures(text: str, known: str = "") -> set[str]:
     """The companies of "Nordea's figures" and "the prices of Nordea"."""
-    return {_whose(before, _just_after(text, figures.end()))
+    return {_whose(before, _just_after(text, figures.end()), known)
             for figures in _FIGURES.finditer(text)
             if not _AS_A_SOURCE.search(before := _just_before(text, figures.start()))} - {""}
 
 
-def _whose(before: str, after: str) -> str:
+def _whose(before: str, after: str, known: str) -> str:
     """The company named next to a figure. "Quoted" and the like, with which a
-    sentence begins, is none."""
+    sentence begins, is none, unless it is part of the ``known`` "United Airlines"."""
+    if known and _name(before, after, False) == known:
+        return known
     clause = re.split(r"[.,;:!?()\n]", before)[-1]
     first = _WORD.search(clause)
     if first and _NO_COMPANY.fullmatch(first[0]):
@@ -970,7 +978,16 @@ def _kinds(measure: str) -> set[str]:
 
 
 def _which(measure: str) -> set[str]:
-    return set(measure.split("_")) - _kinds(measure)
+    """Which figure it is: "profit" for "net_profit_per_share"."""
+    words = {"earnings" if word == "eps" else word for word in measure.split("_")}
+    return {word for word in words - _kinds(measure) if not _SAYS_MORE.fullmatch(word)}
+
+
+# "Growth", "margin", "per share": two figures that have only these in common differ.
+_SAYS_MORE = re.compile(
+    r"per|share|before|after|tax|interest|(?:target|forecast|estimate|guidance|outlook|expectation"
+    r"|change|increase|decrease|rise|fall|gain|drop|growth|range|average|high|low|record|margin)s?"
+    r"|(?:un)?adjusted")
 
 
 def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str:
@@ -988,7 +1005,8 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
     for_that_day = False    # "for May 2, 2023, the price is adjusted"
     for begins_with, clause in [("", first), *zip(rest[::2], rest[1::2])]:
         told = clause.strip()
-        told = told[_FIRST_WORDS.match(told).end():]
+        if not (figure.subject and told.lower().startswith(figure.subject.replace("_", " "))):
+            told = told[_FIRST_WORDS.match(told).end():]        # not of "All Nippon Airways"
         if not told:
             continue
         verb = _ITS_VERB.match(told)
@@ -1068,6 +1086,8 @@ def is_perhaps_another(figure: Figure, text: str, amount: re.Match) -> bool:
     sentence says so of all: "The prices are adjusted for splits."."""
     if is_per_share(text, amount.span()):
         figure = for_one_share(figure)
+    if _WITH_A_CAPITAL.search(text):
+        figure, text = _with_names_marked(figure, text)
     before = _SENTENCE_END.split(text[max(0, amount.start() - _AROUND):amount.start()])[-1]
     if amounts_in(before):      # what follows an earlier one can be about that
         before = before[max((named.end() for pattern, topic in _TOPIC_HINTS if topic == figure.topic
@@ -1083,6 +1103,39 @@ def is_perhaps_another(figure: Figure, text: str, amount: re.Match) -> bool:
                     figure, subject="", day=figure.day if names_a_day else "", form=""),
                 figure.form if names_one else "", sentence, now)
             for sentence, names_one, names_a_day in _said_of_a_kind(text))
+
+
+def _marked(word: re.Match) -> str:
+    return ("x" if word[0].islower() else "X") + word[0][1:]
+
+
+def _with_names_marked(figure: Figure, text: str) -> tuple[Figure, str]:
+    """The figure and the text, with "Xedian Technologies" for "Median Technologies".
+    So no word of a company's name is taken for a kind of figure. Every letter
+    stays in its place."""
+    whose = "_".join(re.sub(rf"\b{_LESS_COMMON}\b", _marked, word)
+                     for word in figure.subject.split("_"))
+    names = _names_like_kinds(text)
+    if whose != figure.subject:
+        names |= {figure.subject}
+    return replace(figure, subject=whose), _mark_names(text, frozenset(names))
+
+
+@lru_cache(maxsize=64)
+def _names_like_kinds(text: str) -> frozenset[str]:
+    return frozenset(name for name in subjects_in(text) if any(
+        re.fullmatch(_LESS_COMMON, word) for word in name.split("_")))
+
+
+@lru_cache(maxsize=64)
+def _mark_names(text: str, names: frozenset[str]) -> str:
+    if not names:
+        return text
+    longest_first = sorted(names, key=lambda name: (-len(name), name))
+    return re.sub(
+        r"\b(?!(?-i:[a-z]))(?:" + "|".join(
+            r"[\W_]{1,3}".join(map(re.escape, name.split("_"))) for name in longest_first) + r")\b",
+        lambda name: _WITH_A_CAPITAL.sub(_marked, name[0]), text, flags=re.IGNORECASE)
 
 
 @lru_cache(maxsize=4096)
@@ -1124,9 +1177,13 @@ def _is_called_another(figure: Figure, text: str) -> bool:
             or a_share and not measures_a_share(measure) and _IN_TOTAL.search(text)
             for measure in measures):
         return True
-    said = {kind for measure in measures for kind in _kinds(measure)}
-    return bool(said and _kinds(figure.measure)) and not any(
-        _is_called(figure, kind) for kind in said)
+    said, own = {kind for measure in measures for kind in _kinds(measure)}, _kinds(figure.measure)
+    if said & _WHICH_PROFIT and own & _WHICH_PROFIT:
+        return not said & own & _WHICH_PROFIT       # both can be "record" or "adjusted"
+    return bool(said and own) and not any(_is_called(figure, kind) for kind in said)
+
+
+_WHICH_PROFIT = frozenset(("net", "gross", "operating"))
 
 
 # "The price target", "the net profit margin": not a kind of that price or profit.
