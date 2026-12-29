@@ -39,7 +39,10 @@ import logging
 import os
 import threading
 import time
-from typing import Optional
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from typing import Any, Optional
 
 import psycopg2
 from psycopg2 import pool as pg_pool
@@ -48,6 +51,11 @@ logger = logging.getLogger(__name__)
 
 _pool: pg_pool.ThreadedConnectionPool | None = None
 _pool_lock = threading.Lock()
+# The connection of the ``transaction()`` that the caller is in.
+_in_transaction: ContextVar[Any] = ContextVar("control_plane_transaction", default=None)
+
+
+_FAILED = 3     # psycopg2.extensions.TRANSACTION_STATUS_INERROR
 
 
 class DBUnavailable(Exception):
@@ -339,6 +347,8 @@ def execute_required(
             (pool is reset as a side effect)
         psycopg2.Error: SQL error (missing table/column, syntax, etc.)
     """
+    if (conn := _in_transaction.get()) is not None:
+        return _run_query(conn, query, params, fetch)
     p = get_pool()
     if not p:
         _diag_record_failure("pool_unavailable")
@@ -358,6 +368,49 @@ def execute_required(
                 _diag_record_release()
             except Exception:
                 pass
+
+
+@contextmanager
+def transaction() -> Iterator[None]:
+    """Run all queries of the block as one: either every one of them counts,
+    or none does. Raises like ``execute_required``, and also when a query of the
+    block failed and only its error was swallowed.
+    """
+    if _in_transaction.get() is not None:
+        yield       # part of the one around it
+        return
+    p = get_pool()
+    if not p:
+        _diag_record_failure("pool_unavailable")
+        raise DBUnavailable("control_plane pool is not available")
+    conn = _checkout(p)
+    try:
+        conn.autocommit = False
+        token = _in_transaction.set(conn)
+        try:
+            yield
+        except BaseException:
+            with suppress(psycopg2.Error):
+                conn.rollback()
+            raise
+        finally:
+            _in_transaction.reset(token)
+        if conn.get_transaction_status() == _FAILED:
+            conn.rollback()
+            raise psycopg2.InternalError("a query of the transaction failed")
+        conn.commit()
+    except (psycopg2.InterfaceError, psycopg2.OperationalError):
+        # Waiting too long for a lock is one too: the connection is still good.
+        if conn.closed:
+            _diag_record_failure("connection_error")
+            _reset_pool()
+        raise
+    finally:
+        try:
+            p.putconn(conn)
+            _diag_record_release()
+        except Exception:
+            pass
 
 
 def execute_one_required(query: str, params: tuple = ()) -> dict | None:

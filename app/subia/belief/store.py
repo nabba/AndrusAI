@@ -16,10 +16,12 @@ and cannot be overridden by belief state. The constitution sits above beliefs.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -37,6 +39,9 @@ VALID_STATUSES = frozenset({"ACTIVE", "SUSPENDED", "RETRACTED", "SUPERSEDED"})
 # A fact is stored as "<key> = <value>" and found by its key, word for word.
 FACT_DOMAIN = "world_model"
 _FACT_SEPARATOR = " = "
+# For another session that replaces facts about the same company. The gateway
+# answers nobody while it waits.
+_LONGEST_WAIT = "2s"
 
 
 def _is_user_correction(evidence: list | None) -> bool:
@@ -183,6 +188,71 @@ class BeliefStore:
     def save_fact(self, key: str, value: str, evidence: list[dict],
                   confidence: float) -> Belief:
         """Store one fact under an exact key. Raises when it was not stored."""
+        belief = self._insert_fact(key, value, evidence, confidence)
+        self._make_searchable(belief)
+        return belief
+
+    def replace_facts(
+        self, whose: str, choose: Callable[[list[Belief]], tuple[str, list[str]]],
+        value: str, evidence: list[dict], confidence: float,
+    ) -> int:
+        """Store one fact about ``whose`` in place of others. Returns how many
+        it replaced. Raises when it was not stored; then nothing is changed.
+
+        ``choose`` gets the active facts about ``whose``. It returns the key of
+        the new one and the ids of those that it replaces, or raises. Until all
+        is stored, nobody else can do this for ``whose``, on any server."""
+        from app.control_plane.db import execute_required, transaction
+
+        lock = int.from_bytes(
+            hashlib.sha256(f"{FACT_DOMAIN}:{whose}".encode()).digest()[:8],
+            "big", signed=True)
+        with transaction():
+            execute_required("SELECT set_config('lock_timeout', %s, true)", (_LONGEST_WAIT,))
+            execute_required("SELECT pg_advisory_xact_lock(%s)", (lock,))
+            key, old_ids = choose(self.find_facts_of(whose))
+            belief = self._insert_fact(key, value, evidence, confidence)
+            replaced = [old_id for old_id in old_ids if execute_required(
+                """
+                UPDATE beliefs
+                SET belief_status = 'SUPERSEDED', superseded_by = %s, last_updated = NOW()
+                WHERE belief_id = %s AND belief_status = 'ACTIVE'
+                RETURNING belief_id
+                """,
+                (belief.belief_id, old_id), fetch=True,
+            )]
+        self._make_searchable(belief)
+        for old_id in replaced:
+            self._mirror_replaced(old_id, belief.belief_id)
+        return len(replaced)
+
+    def _make_searchable(self, belief: Belief) -> None:
+        """Add what only searches by meaning need. A fact is found by its key."""
+        self._mirror(belief)
+        try:
+            from app.control_plane.db import execute_required
+            from app.memory.chromadb_manager import embed
+            belief.content_embedding = embed(belief.content[:500])
+            if belief.content_embedding:
+                execute_required(
+                    "UPDATE beliefs SET content_embedding = %s::vector WHERE belief_id = %s",
+                    (belief.content_embedding, belief.belief_id),
+                )
+        except Exception:
+            logger.warning("belief_store: fact saved without embedding", exc_info=True)
+
+    @staticmethod
+    def _mirror_replaced(old_id: str, new_id: str) -> None:
+        try:
+            from app.subia.belief import neo4j_mirror
+            neo4j_mirror.mirror_belief(old_id, belief_status="SUPERSEDED")
+            neo4j_mirror.mirror_supersession(old_id, new_id)
+        except Exception:
+            logger.debug("belief_store: neo4j mirror failed", exc_info=True)
+
+    @staticmethod
+    def _insert_fact(key: str, value: str, evidence: list[dict],
+                     confidence: float) -> Belief:
         from app.control_plane.db import execute_required
 
         belief = Belief(
@@ -191,57 +261,24 @@ class BeliefStore:
             confidence=max(0.0, min(1.0, confidence)),
             evidence_sources=list(evidence),
         )
-        belief.content_embedding = self._embedding_of(belief.content)
-
         rows = execute_required(
             """
             INSERT INTO beliefs
-                (belief_id, content, content_embedding, domain, confidence,
-                 evidence_sources, formed_at, last_validated, last_updated,
-                 belief_status)
-            VALUES (%s, %s, %s::vector, %s, %s, %s, %s, %s, %s, %s)
+                (belief_id, content, domain, confidence, evidence_sources,
+                 formed_at, last_validated, last_updated, belief_status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING belief_id
             """,
             (
-                belief.belief_id, belief.content, belief.content_embedding or None,
-                belief.domain, belief.confidence, json.dumps(belief.evidence_sources),
-                belief.formed_at, belief.last_validated, belief.last_updated,
-                belief.belief_status,
+                belief.belief_id, belief.content, belief.domain, belief.confidence,
+                json.dumps(belief.evidence_sources), belief.formed_at,
+                belief.last_validated, belief.last_updated, belief.belief_status,
             ),
             fetch=True,
         )
         if not rows:
             raise RuntimeError("the database did not confirm the new belief")
-        self._mirror(belief)
         return belief
-
-    @staticmethod
-    def _embedding_of(content: str) -> list[float] | None:
-        try:
-            from app.memory.chromadb_manager import embed
-            return embed(content[:500])
-        except Exception:
-            # Only searches by meaning need it. The fact is found by its key.
-            logger.warning("belief_store: fact saved without embedding", exc_info=True)
-            return None
-
-    def move_fact(self, belief_id: str, key: str, value: str) -> bool:
-        """Put an active fact under another key. False when it is not active."""
-        from app.control_plane.db import execute_required
-
-        content = f"{key}{_FACT_SEPARATOR}{value}"
-        moved = execute_required(
-            """
-            UPDATE beliefs
-            SET content = %s, last_updated = NOW(),
-                content_embedding = COALESCE(%s::vector, content_embedding)
-            WHERE belief_id = %s AND domain = %s AND belief_status = 'ACTIVE'
-            RETURNING belief_id
-            """,
-            (content, self._embedding_of(content) or None, belief_id, FACT_DOMAIN),
-            fetch=True,
-        )
-        return bool(moved)
 
     def find_facts(self, key: str) -> list[Belief]:
         """Return the active facts under exactly ``key``, newest first."""
@@ -315,41 +352,8 @@ class BeliefStore:
             fetch=True,
         )
         for row in rows:
-            old_id = str(row["belief_id"])
-            try:
-                from app.subia.belief import neo4j_mirror
-                neo4j_mirror.mirror_belief(old_id, belief_status="SUPERSEDED")
-                neo4j_mirror.mirror_supersession(old_id, surviving_id)
-            except Exception:
-                logger.debug("belief_store: neo4j mirror failed", exc_info=True)
+            self._mirror_replaced(str(row["belief_id"]), surviving_id)
         return len(rows)
-
-    def take_back_fact(self, belief_id: str) -> bool:
-        """Withdraw a fact, and make those that it replaced count again. False
-        when it no longer counts itself, as another one has replaced it."""
-        from app.control_plane.db import execute_required
-
-        rows = execute_required(
-            """
-            UPDATE beliefs
-            SET belief_status = CASE WHEN belief_id = %s THEN 'RETRACTED' ELSE 'ACTIVE' END,
-                superseded_by = NULL, last_updated = NOW()
-            WHERE domain = %s AND (belief_id = %s OR superseded_by = %s)
-              AND EXISTS (SELECT 1 FROM beliefs
-                          WHERE belief_id = %s AND belief_status = 'ACTIVE')
-            RETURNING belief_id, belief_status
-            """,
-            (belief_id, FACT_DOMAIN, belief_id, belief_id, belief_id),
-            fetch=True,
-        )
-        for row in rows:
-            try:
-                from app.subia.belief import neo4j_mirror
-                neo4j_mirror.mirror_belief(
-                    str(row["belief_id"]), belief_status=row["belief_status"])
-            except Exception:
-                logger.debug("belief_store: neo4j mirror failed", exc_info=True)
-        return bool(rows)
 
     def query_relevant(self, query: str, domain: str = None, n: int = 5,
                        min_confidence: float = 0.0) -> list[Belief]:
@@ -530,22 +534,17 @@ class BeliefStore:
 
     def retract_belief(self, belief_id: str, reason: str,
                        replacement_id: str = None) -> MetacognitiveUpdate | None:
-        """Retract a belief (strong contradicting evidence). Another one can
-        replace it only while it is active; otherwise None is returned."""
+        """Retract a belief (strong contradicting evidence)."""
         try:
             from app.control_plane.db import execute
-            only = "AND belief_status = 'ACTIVE'" if replacement_id else ""
-            rows = execute(
-                f"""
+            execute(
+                """
                 UPDATE beliefs
                 SET belief_status = 'RETRACTED', superseded_by = %s, last_updated = NOW()
-                WHERE belief_id = %s {only}
-                RETURNING belief_id
+                WHERE belief_id = %s
                 """,
-                (replacement_id, belief_id), fetch=True,
+                (replacement_id, belief_id),
             )
-            if replacement_id and rows == []:    # None: no answer from the database
-                return None
 
             # Mirror retraction + supersession edge to Neo4j (best-effort).
             try:

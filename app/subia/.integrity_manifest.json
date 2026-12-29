@@ -49,8 +49,8 @@
       "size": 6909
     },
     "app/subia/belief/store.py": {
-      "sha256": "ab3b156d6a5946d32632ad92e42bb103ba42bcc2f23d65339dd27f1e1979dea4",
-      "size": 29421
+      "sha256": "d03c65de11d7680ab9c52602cdeb7a95cbb9880cf0aff785361474271f5d8b80",
+      "size": 29459
     },
     "app/subia/belief/world_model.py": {
       "sha256": "acbf50e5fba7568f6d1a8d8e3ec0bddf630f1a629861c952821dcd935c48d646",
@@ -133,20 +133,20 @@
       "size": 2939
     },
     "app/subia/grounding/belief_adapter.py": {
-      "sha256": "0d27a0266c3128ecf4ad4246ee9d782e59db647d262f97fdda34404e3a46d4eb",
-      "size": 10412
+      "sha256": "218983a369767e51c89e8e2337ac5a1530f218a74865502376925898c842fe3c",
+      "size": 9959
     },
     "app/subia/grounding/claims.py": {
       "sha256": "b4bd7d95916102feb619a4fbeaa3b347defc1e2bd7a2edc30afc565e7ba13b5e",
       "size": 38981
     },
     "app/subia/grounding/correction.py": {
-      "sha256": "240cdabf28e9a8f0b87fb7a88df55a6cd4bb6ab0e3a92361c8597b21188f63b2",
-      "size": 36019
+      "sha256": "8d7ce4bd1aca8150c2cbb250b9adfc86de45f27882460a08e0083910b797ebf9",
+      "size": 34202
     },
     "app/subia/grounding/evidence.py": {
-      "sha256": "25f739ba2214d6c1a1a3064aa37532bba549a0b2c0f55f973791e862960b1250",
-      "size": 8254
+      "sha256": "d94da03000af62e2d8a3f0fa392067e30855a82a730da0d680f69e741bcd9c1a",
+      "size": 8287
     },
     "app/subia/grounding/notation.py": {
       "sha256": "7fed2b32b4b4576b6920c6044855cdfe5faee27aa689b78c9718a0c70e5d3be8",

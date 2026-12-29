@@ -9,15 +9,19 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
 
 import app.control_plane.db as db
 from app.subia.belief.store import BeliefStore
-from app.subia.grounding import notation
+from app.subia.grounding import evidence, notation
 from app.subia.grounding.belief_adapter import (
     GroundedBelief, InMemoryBeliefAdapter, Phase2BeliefAdapter)
 from app.subia.grounding.correction import CorrectionCapture
@@ -31,11 +35,22 @@ CORRECTION = "actually it's €0.595"
 CORRECT = "Tallink share price was €0.595 on April 14, 2022."
 
 
+class _Table(sqlite3.Connection):
+    """Also notes what it is asked, and which locks were taken."""
+    asked: list[str]
+    locks: list[int]
+
+
 @pytest.fixture
-def beliefs(monkeypatch) -> sqlite3.Connection:
+def beliefs(monkeypatch) -> _Table:
     """The beliefs table, reached through the real statements."""
-    con = sqlite3.connect(":memory:", isolation_level=None)
+    con = sqlite3.connect(
+        ":memory:", isolation_level=None, check_same_thread=False, factory=_Table)
+    con.asked, con.locks = [], []
     con.row_factory = sqlite3.Row
+    con.create_function("set_config", 3, lambda *_what: "")
+    con.create_function("pg_advisory_xact_lock", 1, con.locks.append)
+    one_at_a_time = threading.RLock()
     con.execute(
         "CREATE TABLE beliefs (belief_id TEXT PRIMARY KEY, content TEXT, "
         "content_embedding TEXT, domain TEXT, confidence REAL, "
@@ -46,14 +61,28 @@ def beliefs(monkeypatch) -> sqlite3.Connection:
         for postgres, sqlite in (("%s::vector", "?"), ("%s", "?"),
                                  ("NOW()", "datetime('now')")):
             query = query.replace(postgres, sqlite)
+        con.asked.append(query)
         values = [p if isinstance(p, (str, float, type(None))) else str(p)
                   for p in params]
-        rows = [dict(row) for row in con.execute(query, values).fetchall()]
+        with one_at_a_time:
+            rows = [dict(row) for row in con.execute(query, values).fetchall()]
         for row in rows:
             if "evidence_sources" in row:
                 row["evidence_sources"] = json.loads(row["evidence_sources"])
         return rows if fetch else []
 
+    @contextmanager
+    def transaction() -> Iterator[None]:
+        with one_at_a_time:
+            run("BEGIN")
+            try:
+                yield
+            except BaseException:
+                run("ROLLBACK")
+                raise
+            run("COMMIT")
+
+    monkeypatch.setattr(db, "transaction", transaction)
     monkeypatch.setattr(db, "execute_required", run)
     monkeypatch.setattr(db, "execute", run)
     manager = importlib.import_module("app.memory.chromadb_manager")
@@ -342,68 +371,57 @@ def test_a_kind_said_far_before_the_figure_is_not_overlooked(beliefs, pipeline):
     assert "NOT SAVED" in _teach(pipeline, said.format("€0.65"), "actually it's €0.60")[0]
 
 
-@pytest.mark.parametrize("already_known", [True, False])
-@pytest.mark.parametrize("moment", ["before", "after"])
-def test_two_servers_can_correct_one_company_at_once(
-    either_pipeline, monkeypatch, moment, already_known,
-):
-    """While one stores a price of "Porsche", the other hears of "Porsche AG"."""
-    if already_known:
-        _teach(either_pipeline, PRICE.format("Porsche", "€80"), "actually it's €81")
-    one = either_pipeline()
-    store, other = one.beliefs.upsert, [PRICE.format("Porsche AG", "€81")]
+@pytest.mark.parametrize("known", [None, "Porsche", "Porsche AG"])
+@pytest.mark.parametrize("first, second, left", [
+    ("Porsche", "Porsche AG", {"ag": "€86"}), ("Porsche AG", "Porsche", {"ag": "€86"}),
+    ("Porsche AG", "Porsche AG", {"ag": "€86"}),
+    ("Porsche AG", "Porsche SE", {"ag": "€71", "se": "€86"}),
+    ("Porsche SE", "Porsche AG", {"se": "€71", "ag": "€86"}),
+])
+def test_corrections_of_one_company_wait_for_each_other(
+        either_pipeline, monkeypatch, known, first, second, left):
+    """While a user corrects "Porsche", another one corrects "Porsche AG"."""
+    if known:
+        _teach(either_pipeline, PRICE.format(known, "€80"), "actually it's €81")
+    look, others = evidence.what_is_known, []
 
-    def upsert(*what: Any, **how: Any) -> GroundedBelief:
-        stored = store(*what, **how) if moment == "after" else None
-        if other:
-            _teach(either_pipeline, other.pop(), "actually it's €85")
-        return stored or store(*what, **how)
+    def looks(*what: Any) -> Any:
+        found = look(*what)
+        if not others:
+            others.append(threading.Thread(target=lambda: _teach(
+                either_pipeline, PRICE.format(second, "€80"), "actually it's €86")))
+            others[0].start()
+            others[0].join(0.05)
+            assert others[0].is_alive()
+        return found
 
-    monkeypatch.setattr(one.beliefs, "upsert", upsert)
-    one.observe_user_message("actually it's €86", prior_response=PRICE.format("Porsche", "€81"))
+    monkeypatch.setattr(evidence, "what_is_known", looks)
+    either_pipeline().observe_user_message(
+        "actually it's €71", prior_response=PRICE.format(first, "€70"))
+    others[0].join(5)
 
-    left = either_pipeline().beliefs.find_all_of("porsche")
-    assert [belief.form for belief in left] == ["ag"]
-    _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
-    assert either_pipeline().check_egress(
-        PRICE.format("Porsche AG", left[0].value)).decision == GroundingDecision.ALLOW
-
-
-@pytest.mark.parametrize("companies", [("Porsche", "Porsche AG"), ("Porsche AG", "Porsche")])
-def test_the_newest_of_two_corrections_stays(either_pipeline, monkeypatch, companies):
-    """The older one learns only after both are stored that it is one company."""
-    first, second = companies
-    one = either_pipeline()
-    store, other = one.beliefs.upsert, [PRICE.format(second, "€81")]
-
-    def upsert(*what: Any, **how: Any) -> GroundedBelief:
-        stored = store(*what, **how)
-        if other:
-            _teach(either_pipeline, other.pop(), "actually it's €85")
-        return stored
-
-    monkeypatch.setattr(one.beliefs, "upsert", upsert)
-    one.observe_user_message("actually it's €86", prior_response=PRICE.format(first, "€81"))
-
-    assert [(belief.form, belief.value) for belief in
-            either_pipeline().beliefs.find_all_of("porsche")] == [("ag", "€85")]
+    kept = {belief.form: belief.value for belief in
+            either_pipeline().beliefs.find_all_of("porsche") if belief.form}
+    if known == "Porsche AG" and "ag" not in left:
+        left = {**left, "ag": "€81"}
+    assert kept == left
 
 
-def test_a_second_company_of_the_name_can_turn_up_while_saving(either_pipeline, monkeypatch):
+@pytest.mark.parametrize("first, second, of_ag, saved", [
+    ("Porsche", "Porsche SE", "€71", [True, True]),
+    ("Porsche SE", "Porsche", "€85", [True, False]),
+])
+def test_a_company_can_turn_unclear_while_others_correct_it(
+        either_pipeline, first, second, of_ag, saved):
     _teach(either_pipeline, PRICE.format("Porsche AG", "€80"), "actually it's €85")
-    one = either_pipeline()
-    store, other = one.beliefs.upsert, [PRICE.format("Porsche SE", "€60")]
+    said = [_teach(either_pipeline, PRICE.format(company, "€70"), "actually it's €71")[0]
+            for company in (first, second)]
 
-    def upsert(*what: Any, **how: Any) -> GroundedBelief:
-        if other:
-            _teach(either_pipeline, other.pop(), "actually it's €65")
-        return store(*what, **how)
-
-    monkeypatch.setattr(one.beliefs, "upsert", upsert)
-    one.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
-
-    assert {(belief.form, belief.value) for belief in either_pipeline().beliefs.find_all_of(
-        "porsche")} == {("ag", "€85"), ("se", "€65")}
+    assert ["NOT SAVED" not in finding for finding in said] == saved
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche AG", of_ag)).decision == GroundingDecision.ALLOW
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche SE", "€71")).decision == GroundingDecision.ALLOW
 
 
 @pytest.mark.parametrize("known, value, decision", [
@@ -525,50 +543,6 @@ def test_a_price_keeps_the_company_known_from_another_figure(either_pipeline):
         PRICE.format("Porsche SE", "€85")).decision == GroundingDecision.ESCALATE
 
 
-@pytest.mark.parametrize("known", [["AG"], ["", "AG"]])
-@pytest.mark.parametrize("before", ["find_all_of", "upsert", "move", "supersede_others"])
-@pytest.mark.parametrize("time", [1, 2, 3])
-def test_what_turns_unclear_while_it_is_saved_replaces_nothing(
-        either_pipeline, monkeypatch, known, before, time):
-    """Another session stores "Porsche SE" before one of the steps."""
-    for form in known:
-        _teach(either_pipeline, PRICE.format(f"Porsche {form}".strip(), "€80"),
-               "actually it's €85")
-    audit: list = []
-    one, calls = either_pipeline(audit), []
-    step = getattr(one.beliefs, before)
-
-    def interrupted(*what: Any, **how: Any) -> Any:
-        calls.append(what)
-        if len(calls) == time:
-            _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
-        return step(*what, **how)
-
-    monkeypatch.setattr(one.beliefs, before, interrupted)
-    one.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
-
-    refused = "NOT SAVED" in audit[0][0]
-    of_ag = [belief.value for belief in either_pipeline().beliefs.find_all_of("porsche")
-             if belief.form == "ag"]
-    assert of_ag == (["€85"] if refused else ["€71"])
-    assert len(calls) < time or either_pipeline().check_egress(
-        PRICE.format("Porsche SE", "€65")).decision == GroundingDecision.ALLOW
-
-
-def test_what_was_replaced_by_a_value_that_is_taken_back_counts_again(either_pipeline):
-    beliefs, key = either_pipeline().beliefs, "share_price@porsche::2022-04-14::ag"
-    for value in "€80", "€85", "€90":
-        newest = beliefs.upsert(key, value, [], confidence=0.9)
-        beliefs.supersede_others(key, newest.belief_id, reason="user_correction")
-
-    assert beliefs.take_back(newest.belief_id)
-    assert [belief.value for belief in beliefs.find_all_of("porsche")] == ["€85"]
-    assert not beliefs.take_back(newest.belief_id)
-    assert not beliefs.move(newest, key.replace("ag", "se"))
-    assert not beliefs.retract(newest.belief_id, "user_correction", replaced_by="x")
-    assert [belief.value for belief in beliefs.find_all_of("porsche")] == ["€85"]
-
-
 def test_only_what_is_known_of_the_company_itself_counts(either_pipeline):
     """In a search, "_" and "%" stand for any letters."""
     beliefs = either_pipeline().beliefs
@@ -627,7 +601,7 @@ def test_a_belief_stored_under_a_fuller_name_replaces_the_older_one(beliefs, pip
         " WHERE belief_status != 'ACTIVE'").fetchall()
     (new,), = beliefs.execute(
         "SELECT belief_id FROM beliefs WHERE belief_status = 'ACTIVE'").fetchall()
-    assert status == "RETRACTED" and replaced_by == new != old
+    assert status == "SUPERSEDED" and replaced_by == new != old
 
 
 def test_the_user_can_say_which_company_of_that_name_was_meant(either_pipeline):
@@ -655,30 +629,149 @@ def test_the_company_can_be_known_from_another_day(either_pipeline):
         either_pipeline, may.format("Porsche", "€70"), "actually it's €71")[0]
 
 
-def test_corrections_at_the_same_time_leave_each_other_alone(either_pipeline, monkeypatch):
-    """While one of "Porsche" is being stored, those of "Porsche AG" and
-    "Porsche SE" are."""
-    first = either_pipeline()
-    look_up, others = first.beliefs.find_all_of, [("Porsche AG", "€85"), ("Porsche SE", "€65")]
+@pytest.mark.parametrize("fails", ["INSERT", "SET belief_status", "COMMIT"])
+def test_a_correction_is_saved_as_a_whole_or_not_at_all(beliefs, pipeline, monkeypatch, fails):
+    _teach(pipeline, SAID, CORRECTION)
+    run = db.execute_required
 
-    def find_all_of(subject: str) -> list:
-        found = look_up(subject)
-        while others:
-            company, value = others.pop(0)
-            _teach(either_pipeline, PRICE.format(company, "€80"), f"actually it's {value}")
-        return found
+    def broken(query: str, *rest: Any) -> list:
+        if fails in query:
+            raise RuntimeError("no connection")
+        return run(query, *rest)
 
-    monkeypatch.setattr(first.beliefs, "find_all_of", find_all_of)
-    first.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
-    assert not others
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "execute_required", broken)
+        if fails == "COMMIT":
+            patch.setattr(db, "transaction", _broken_at_the_end(db.transaction))
+        assert "NOT SAVED" in _teach(pipeline, SAID, "actually it's €0.61")[0]
 
-    for company, right in ("Porsche AG", "€85"), ("Porsche SE", "€65"):
-        assert either_pipeline().check_egress(
-            PRICE.format(company, right)).decision == GroundingDecision.ALLOW
-        assert either_pipeline().check_egress(
-            PRICE.format(company, "€71")).decision == GroundingDecision.BLOCK
-    assert either_pipeline().check_egress(
-        PRICE.format("Porsche", "€71")).decision == GroundingDecision.ESCALATE
+    assert _values(beliefs) == ["€0.595"]
+
+
+def _broken_at_the_end(transaction: Callable) -> Callable:
+    @contextmanager
+    def broken() -> Iterator[None]:
+        with transaction():
+            yield
+            raise RuntimeError("no connection")
+    return broken
+
+
+def test_a_correction_first_waits_for_those_of_the_same_company(beliefs, pipeline):
+    """Also for those on another server: the database keeps the lock."""
+    for company in "Porsche AG", "Porsche SE", "Tallink":
+        beliefs.asked.clear()
+        _teach(pipeline, PRICE.format(company, "€80"), "actually it's €85")
+        in_one = beliefs.asked[beliefs.asked.index("BEGIN"):beliefs.asked.index("COMMIT")]
+        assert ["lock" in query for query in in_one[1:]][:3] == [True, True, False]
+        assert "INSERT" in in_one[-1]
+
+    porsche, porsche_too, tallink = beliefs.locks
+    assert porsche == porsche_too != tallink
+
+
+class _DatabaseError(Exception):
+    """An error that psycopg2 raises."""
+
+
+class _ConnectionLost(_DatabaseError):
+    """The same, about the connection."""
+
+
+class _Connection:
+    """Notes what a connection to PostgreSQL is asked to do."""
+    closed = 0
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.autocommit = True
+        self.status = 0
+
+    def cursor(self) -> _Connection:
+        return self
+
+    __enter__ = cursor
+
+    def __exit__(self, *_error: Any) -> None:
+        pass
+
+    def execute(self, query: str, _params: tuple = ()) -> None:
+        self.asked.append(query + (" alone" if self.autocommit else ""))
+        if query == "wrong":
+            self.status = 3
+            raise _DatabaseError("wrong")
+
+    def get_transaction_status(self) -> int:
+        return self.status
+
+    def commit(self) -> None:
+        self.asked.append("commit")
+
+    def rollback(self) -> None:
+        self.asked.append("rollback")
+
+
+@pytest.fixture
+def connections(monkeypatch) -> tuple[list[_Connection], list[_Connection]]:
+    """Those of the pool, and those that were given back to it."""
+    made: list = []
+    back: list = []
+
+    class Pool:
+        def getconn(self) -> _Connection:
+            made.append(_Connection())
+            return made[-1]
+
+        def putconn(self, connection: _Connection, **_how: Any) -> None:
+            back.append(connection)
+
+    monkeypatch.setattr(db, "get_pool", Pool)
+    monkeypatch.setattr(db, "psycopg2", SimpleNamespace(
+        Error=_DatabaseError, InternalError=_DatabaseError,
+        InterfaceError=_ConnectionLost, OperationalError=_ConnectionLost))
+    monkeypatch.setattr(db, "pg_pool", SimpleNamespace(PoolError=_ConnectionLost))
+    return made, back
+
+
+def test_a_transaction_keeps_its_queries_together(connections):
+    made, back = connections
+    with db.transaction():
+        db.execute_required("one")
+        with db.transaction():
+            db.execute_required("two")
+    db.execute_required("three")
+
+    assert [connection.asked for connection in made] == [
+        ["one", "two", "commit"], ["three alone"]]
+    assert back == made
+
+
+@pytest.mark.parametrize("swallowed", [True, False])
+def test_a_transaction_with_a_failed_query_changes_nothing(connections, swallowed):
+    made, back = connections
+    with pytest.raises(_DatabaseError):
+        with db.transaction():
+            db.execute_required("one")
+            (db.execute if swallowed else db.execute_required)("wrong")
+    db.execute_required("three")
+
+    assert [connection.asked for connection in made] == [
+        ["one", "wrong", "rollback"], ["three alone"]]
+    assert back == made
+
+
+@pytest.mark.parametrize("closed", [0, 2])
+def test_only_a_lost_connection_restarts_the_pool(connections, monkeypatch, closed):
+    """Waiting too long for another correction is an OperationalError as well."""
+    made, back = connections
+    restarts: list = []
+    monkeypatch.setattr(db, "_reset_pool", lambda: restarts.append(1))
+    with pytest.raises(_ConnectionLost):
+        with db.transaction():
+            made[0].closed = closed
+            raise _ConnectionLost("no answer")
+
+    assert back == made and bool(restarts) == bool(closed)
 
 
 @pytest.mark.parametrize("companies", [

@@ -30,9 +30,6 @@ from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
 
-# How often a correction looks whether another one was stored at the same time.
-_LOOKS = 4
-
 
 class _UnclearCompany(ValueError):
     """The value can be that of several companies."""
@@ -567,55 +564,22 @@ class CorrectionCapture:
 
     # ── Persistence (synchronous, idempotent) ───────────────────────
     def _save(self, claim: FactualClaim, evidence: list, report: dict) -> None:
-        """Store a value, and leave a single one for its company and day: the
-        newest, under all that is known of the name of the company.
+        """Store a value in place of the one that is known for its company and
+        day, under all that is known of the name of the company."""
+        from .evidence import day_of, topic_key_for, what_is_known
 
-        While "Porsche" is being stored as "Porsche AG", another session,
-        perhaps on another server, can store "Porsche SE". So nothing older is
-        replaced before a look after storing tells that it still is one company.
-        If it is not, what was stored is taken back."""
-        from .evidence import topic_key_for, what_is_known
-        unclear = _UnclearCompany("there are corrections for several companies of that name")
-        known = what_is_known(claim, self._beliefs)
-        if known is None:
-            raise unclear
-        stored = self._beliefs.upsert(
-            topic_key_for(replace(claim, form=known.form)),
-            claim.normalized_value, evidence, confidence=0.9)
-        report["belief_upserted"] = True
-        for _look in range(_LOOKS):
-            known = what_is_known(claim, self._beliefs)
+        def choose(of_that_name: list[GroundedBelief]) -> tuple[str, list[str]]:
+            known = what_is_known(claim, of_that_name)
             if known is None:
-                if self._take_back(stored, claim):
-                    report["belief_upserted"] = False
-                    raise unclear
-                return      # a newer one has replaced it, so it was clear then
-            of_the_day = [belief for belief in known.beliefs if belief.day == stored.day]
+                raise _UnclearCompany("there are corrections for several companies of that name")
             key = topic_key_for(replace(claim, form=known.form))
-            if not of_the_day:
-                return      # replaced, or the store cannot be read
-            newest, *older = of_the_day
-            if newest.topic_key != key:
-                self._beliefs.move(newest, key)
-                continue
-            # Asymmetric confirmation: supersede prior beliefs on same topic
-            report["beliefs_superseded"] += self._beliefs.supersede_others(
-                key, newest.belief_id, reason="user_correction")
-            report["beliefs_superseded"] += sum(
-                self._beliefs.retract(belief.belief_id, "user_correction",
-                                      replaced_by=newest.belief_id)
-                for belief in older if belief.topic_key != key)
-            return
+            return key, [belief.belief_id for belief in known.beliefs
+                         if belief.day == day_of(claim)]
 
-    def _take_back(self, stored: GroundedBelief, claim: FactualClaim) -> bool:
-        """Withdraw a value. What it had replaced counts again, but only the
-        newest under each name. False when it had been replaced itself."""
-        if not self._beliefs.take_back(stored.belief_id):
-            return False
-        for belief in self._beliefs.find_all_of(claim.subject):
-            self._beliefs.supersede_others(
-                belief.topic_key, belief.belief_id, reason="user_correction")
-        return True
+        # Asymmetric confirmation: supersede prior beliefs on same topic
+        report["beliefs_superseded"] = self._beliefs.replace(
+            claim.subject, choose, claim.normalized_value, evidence, confidence=0.9)
+        report["belief_upserted"] = True
 
     def persist(
         self,

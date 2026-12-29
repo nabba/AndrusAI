@@ -1624,8 +1624,8 @@ the next turn).
   user corrections.
 - `belief_adapter.py` — interface + InMemory + Phase-2-store
   wrappers, with `find_all_of` for all that is known of a company
-  ("4 years ago", "Porsche AG" and "Porsche SE") and `take_back` for a
-  correction that turns out to be unclear while it is being stored.
+  ("4 years ago", "Porsche AG" and "Porsche SE") and `replace` for a
+  correction: one transaction, and one at a time for each company name.
 - `evidence.py` — per-claim ALLOW / ESCALATE / BLOCK decision with
   1% numeric tolerance. A belief only confirms or contradicts a claim
   about the same figure, company and day; anything unclear is ESCALATE.

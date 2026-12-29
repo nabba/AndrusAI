@@ -8,6 +8,8 @@ pipeline be unit-tested without ChromaDB / pgvector.
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
@@ -50,6 +52,11 @@ class GroundedBelief:
         )
 
 
+# Gets the beliefs about a company, newest first. Returns the topic key of the
+# new one and the ids of those that it replaces.
+Choose = Callable[[list[GroundedBelief]], tuple[str, list[str]]]
+
+
 class BeliefAdapter(Protocol):
     def find(self, topic_key: str) -> Optional[GroundedBelief]: ...
     def find_all_of(self, subject: str) -> list[GroundedBelief]:
@@ -65,15 +72,14 @@ class BeliefAdapter(Protocol):
         *,
         confidence: float = 0.7,
     ) -> GroundedBelief: ...
-    def move(self, belief: GroundedBelief, topic_key: str) -> bool:
-        """Put a belief under another key. False when it no longer counts."""
-        ...
-    def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool: ...
-    def take_back(self, belief_id: str) -> bool:
-        """Withdraw a belief, and make those that it replaced count again.
-        False when it no longer counts itself, as another one has replaced it."""
-        ...
+    def retract(self, belief_id: str, reason: str) -> bool: ...
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int: ...
+    def replace(self, subject: str, choose: Choose, value: str,
+                evidence_sources: list, *, confidence: float = 0.7) -> int:
+        """Save a belief about a company in place of others, while nobody else
+        does. Returns how many it replaced. Raises, and changes nothing, when
+        it was not stored or ``choose`` raises."""
+        ...
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -86,7 +92,7 @@ class InMemoryBeliefAdapter:
     def __init__(self) -> None:
         self._by_id: dict[str, GroundedBelief] = {}
         self._by_key: dict[str, list[str]] = {}    # topic_key → [belief_id]
-        self._replaced_by: dict[str, str] = {}
+        self._replacing = threading.Lock()
 
     def find(self, topic_key: str) -> Optional[GroundedBelief]:
         for bid in self._by_key.get(topic_key, []):
@@ -99,12 +105,8 @@ class InMemoryBeliefAdapter:
         return sorted(
             (b for b in self._by_id.values() if b.status == "ACTIVE"
              and b.about.partition("@")[2] == subject),
-            key=self._age, reverse=True,
+            key=lambda b: b.formed_at or "", reverse=True,
         )
-
-    @staticmethod
-    def _age(belief: GroundedBelief) -> tuple[str, str]:
-        return belief.formed_at, belief.belief_id
 
     def upsert(
         self,
@@ -129,42 +131,32 @@ class InMemoryBeliefAdapter:
         self._by_key.setdefault(topic_key, []).append(bid)
         return b
 
-    def move(self, belief: GroundedBelief, topic_key: str) -> bool:
-        b = self._by_id.get(belief.belief_id)
-        if not b or b.status != "ACTIVE":
-            return False
-        self._by_key[b.topic_key].remove(b.belief_id)
-        self._by_key.setdefault(topic_key, []).append(b.belief_id)
-        b.topic_key = topic_key
-        return True
-
-    def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool:
+    def retract(self, belief_id: str, reason: str) -> bool:
         b = self._by_id.get(belief_id)
-        if not b or (replaced_by and b.status != "ACTIVE"):
+        if not b:
             return False
         b.status = "RETRACTED"
-        if replaced_by:
-            self._replaced_by[belief_id] = replaced_by
-        return True
-
-    def take_back(self, belief_id: str) -> bool:
-        b = self._by_id.get(belief_id)
-        if not b or b.status != "ACTIVE":
-            return False
-        b.status = "RETRACTED"
-        for replaced in [old for old, new in self._replaced_by.items() if new == belief_id]:
-            self._by_id[replaced].status = "ACTIVE"
-            del self._replaced_by[replaced]
         return True
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
-        """Mark all beliefs under this key but the newest as replaced."""
-        active = sorted((b for bid in self._by_key.get(topic_key, [])
-                         if (b := self._by_id[bid]).status == "ACTIVE"), key=self._age)
-        for older in active[:-1]:
-            older.status = "SUPERSEDED"
-            self._replaced_by[older.belief_id] = active[-1].belief_id
-        return len(active[:-1])
+        n = 0
+        for bid in list(self._by_key.get(topic_key, [])):
+            if bid == surviving_id:
+                continue
+            b = self._by_id.get(bid)
+            if b and b.status == "ACTIVE":
+                b.status = "SUPERSEDED"
+                n += 1
+        return n
+
+    def replace(self, subject: str, choose: Choose, value: str,
+                evidence_sources: list, *, confidence: float = 0.7) -> int:
+        with self._replacing:
+            topic_key, replaced = choose(self.find_all_of(subject))
+            self.upsert(topic_key, value, evidence_sources, confidence=confidence)
+            for belief_id in replaced:
+                self._by_id[belief_id].status = "SUPERSEDED"
+        return len(replaced)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -235,24 +227,14 @@ class Phase2BeliefAdapter:
             topic_key, value, evidence_sources, confidence,
         ))
 
-    def move(self, belief: GroundedBelief, topic_key: str) -> bool:
-        """Put a belief under another key. False when it no longer counts.
-        Raises when that did not work."""
-        return self._store.move_fact(belief.belief_id, topic_key, belief.value)
-
-    def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool:
+    def retract(self, belief_id: str, reason: str) -> bool:
         """Withdraw a belief."""
         if self._store is None:
             return False
         try:
-            return bool(self._store.retract_belief(belief_id, reason, replaced_by or None))
+            return bool(self._store.retract_belief(belief_id, reason))
         except Exception:
             return False
-
-    def take_back(self, belief_id: str) -> bool:
-        """Withdraw a belief, and make those that it replaced count again.
-        Raises when that did not work."""
-        return self._store.take_back_fact(belief_id)
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
         """Mark all beliefs under this key but the newest as replaced. That is
@@ -260,3 +242,13 @@ class Phase2BeliefAdapter:
         if self._store is None:
             return 0
         return self._store.supersede_facts(topic_key)
+
+    def replace(self, subject: str, choose: Choose, value: str,
+                evidence_sources: list, *, confidence: float = 0.7) -> int:
+        """Save a belief about a company in place of others, while nobody else
+        does. Raises, and changes nothing, when that did not work."""
+        if self._store is None:
+            raise RuntimeError("no belief store")
+        return self._store.replace_facts(
+            subject, lambda facts: choose([self._project(fact) for fact in facts]),
+            value, evidence_sources, confidence)

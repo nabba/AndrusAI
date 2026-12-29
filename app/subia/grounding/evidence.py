@@ -46,7 +46,7 @@ def topic_key_for(claim: FactualClaim) -> str:
     However the day is written, the same day gives the same key.
     """
     if claim.topic_hint:
-        day = _day_of(claim)
+        day = day_of(claim)
         parts = [_about(claim), *([day, claim.form] if day else [])]
         return "::".join(part for part in parts if part)
     import hashlib
@@ -54,7 +54,7 @@ def topic_key_for(claim: FactualClaim) -> str:
     return f"general_fact::{h}"
 
 
-def _day_of(claim: FactualClaim) -> str:
+def day_of(claim: FactualClaim) -> str:
     return claim.day or min(days_in(claim.attributed_date), default="")
 
 
@@ -74,24 +74,23 @@ class Known(NamedTuple):
     form: str                        # the full one of the company: "group_as"
 
 
-def what_is_known(claim: FactualClaim, belief_adapter: BeliefAdapter) -> Optional[Known]:
-    """The beliefs about this figure of this company. None if the claim can be
-    about several companies.
+def what_is_known(claim: FactualClaim, of_that_name: list[GroundedBelief]) -> Optional[Known]:
+    """The beliefs about this figure of this company, among those about every
+    company of that name. None if the claim can be about several of them.
 
     Most companies are called with and without "Group" or "AG". But once there
     are beliefs about "Porsche AG" and "Porsche SE", whichever figures they are
     about, "Porsche" can be either, and what is stored about it is left out for
     both. It can also be "Porsche SE" when another sentence speaks of that one.
     """
-    known = belief_adapter.find_all_of(claim.subject)
-    forms = {belief.form for belief in known}
+    forms = {belief.form for belief in of_that_name}
     others = [form for form in forms if not same_company(claim.form, form)]
     its_forms = [form for form in forms
                  if not any(same_company(form, other) for other in others)]
     if not is_one_company([claim.form_elsewhere, *its_forms]):
         return None
     return Known(
-        [belief for belief in known
+        [belief for belief in of_that_name
          if belief.about == _about(claim) and belief.form in its_forms],
         full_form([claim.form, claim.form_elsewhere, *its_forms]))
 
@@ -106,10 +105,10 @@ def _belief_for(
     """
     if not (claim.topic_hint and claim.subject):
         return None
-    known = what_is_known(claim, belief_adapter)
+    known = what_is_known(claim, belief_adapter.find_all_of(claim.subject))
     beliefs = known.beliefs if known else []
     if not claim.day.startswith(ABOUT):
-        return next((belief for belief in beliefs if belief.day == _day_of(claim)), None)
+        return next((belief for belief in beliefs if belief.day == day_of(claim)), None)
     # "4 years ago": the belief of the nearest day, if there is one near it.
     meant = date.fromisoformat(claim.day.removeprefix(ABOUT))
 
