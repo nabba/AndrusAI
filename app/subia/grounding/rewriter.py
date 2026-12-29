@@ -117,7 +117,8 @@ def _source_of(belief: GroundedBelief) -> str:
 def _named(claim: FactualClaim, day: str) -> str:
     """The figure in words: "Tallink's net profit for Q3 2024". `figure_in` reads
     it back."""
-    whose = " ".join(word if word != word.lower() else word.capitalize()
+    # As it is written, and with capitals if the user wrote none.
+    whose = " ".join(word if word != word.lower() or word in ("of", "the", "de") else word.capitalize()
                      for word in claim.called.split())
     price = "share price" if claim.topic_hint == "share_price" else ""
     words = f"{claim.measure.replace('_', ' ')} {price}".strip()

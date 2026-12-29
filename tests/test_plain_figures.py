@@ -100,13 +100,15 @@ def test_a_plain_answer_to_a_plain_question_is_decided(pipeline, question, answe
 
 
 @pytest.mark.parametrize("name", [
-    "Bank of China", "S&P Global", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer", "LHV Group"])
+    "Bank of China", "S&P Global", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer", "LHV Group",
+    "AT&T", "Tallink Grupp AS"])
 @pytest.mark.parametrize("question", [
     "What is the share price of {}?", "What's {}'s share price?", "how much is {} share price"])
 def test_a_question_can_name_any_company(pipeline, name, question):
     pipeline.observe_user_message(f"Actually, {name}'s share price is €0.45.")
 
-    for asked in question.format(name), question.format(name).lower():
+    in_small_letters = question.format(name).lower().replace(" as", " AS")     # "as" is a word, too
+    for asked in question.format(name), in_small_letters:
         for value, decision in ("€0.40", BLOCK), ("€0.45", ALLOW):
             assert pipeline.check_egress(f"It is {value}.", user_message=asked).decision == decision
 
@@ -150,6 +152,22 @@ def test_an_amount_of_another_size_or_sign_is_not_saved_after_a_refusal(pipeline
     assert list(_verified(pipeline).values()) == [known]
     assert not pipeline.observe_user_message(f"Actually, it was {clear}.", prior_response=refused.text).not_saved
     assert list(_verified(pipeline).values()) == [clear]
+
+
+@pytest.mark.parametrize("name", [
+    "Bank of New York Mellon Corp.", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer Plc"])
+def test_a_correction_after_a_refusal_works_for_any_name(pipeline, name):
+    said = f"The share price of {name} was €70 on {DAY}."
+    question = f"What was the share price of {name} on {DAY}?"
+    pipeline.observe_user_message("Actually, it was €71.", prior_response=said)
+
+    for number, asked in enumerate(("", question, question.lower()), start=72):
+        draft = "It was €70." if asked else said
+        refused = pipeline.check_egress(draft, user_message=asked)
+        assert refused.decision == BLOCK
+        learned = pipeline.observe_user_message(f"Actually, it was €{number}.", prior_response=refused.text)
+        assert not learned.not_saved
+        assert list(_verified(pipeline).values()) == [f"€{number}"]
 
 
 # ── Everything else is unclear, however it is worded ─────────────────
@@ -245,6 +263,22 @@ def test_a_second_sentence_can_say_that_it_is_another_figure(pipeline, note):
     assert pipeline.observe_user_message(
         "Actually, it was €13 million.", prior_response=f"{said} {note}").not_saved
     assert list(_verified(pipeline).values()) == ["€12 million"]
+
+
+@pytest.mark.parametrize("draft", [
+    "It is {}. I will keep an eye on it.", "The price is {}. It moves a lot these days.", "{}. That is not much.",
+    "Tallink is at the harbour.\n\nIt is {}."])
+@pytest.mark.parametrize("question", [
+    "What is the Tallink share price today?", "What is the Tallink share price?", "what's tallink's share price"])
+def test_a_wrong_answer_is_held_back_whatever_is_said_beside_it(pipeline, draft, question):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+
+    assert pipeline.check_egress(draft.format("€0.65"), user_message=question).decision == ASK
+    right = pipeline.check_egress(draft.format("€0.595"), user_message=question)
+    assert (right.text, right.skipped) == (draft.format("€0.595"), True)
+    # Another figure than the one that was asked for.
+    beside = f"{draft.format('€0.595')} The net profit was €5 million."
+    assert pipeline.check_egress(beside, user_message=question).skipped
 
 
 @pytest.mark.parametrize("draft, question", [

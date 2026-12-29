@@ -46,7 +46,7 @@ class FactualClaim:
     form: str = ""               # of the company, as written: "group"
     called: str = ""             # the company as written: "Tallink Grupp"
     is_sure: bool = True         # False when it may be another figure
-    is_asked: bool = False       # True when only the question names the figure
+    is_asked: bool = False       # True when only the question suggests the figure
 
     def is_high_stakes(self) -> bool:
         """High-stakes = numeric + (date OR source) → must be backed."""
@@ -190,8 +190,8 @@ _NO_NAME = (r"(?:The|An?|It|Its|This|That|These|Those|Our|Your|My|His|Her|Their|
 _WORD = rf"\b(?!(?:{_KIND}|{_WHAT}|[QH]\d)\b)[^\W\d_a-z][\w&.’']{{0,30}}(?:-[^\W\d_a-z][\w&.’']{{0,30}})*"
 _AND_MORE = r"\ (?:of\ (?:the\ )?|de\ |&\ )?"     # "Bank of America"
 _NAME = rf"(?!{_NO_NAME}\b){_WORD}(?:{_AND_MORE}{_WORD}){{0,4}}"
-# Anybody types a question in small letters.
-_WORD_ASKED = rf"\b(?!(?:{_KIND}|{_WHAT}|(?i:{_NO_NAME}))\b)[^\W\d_][\w&.’'-]{{0,30}}"
+# Anybody types a question in small letters. "AS" is a company form.
+_WORD_ASKED = rf"\b(?!(?:{_KIND}|{_WHAT}|(?!AS\b)(?i:{_NO_NAME}))(?![\w&]))[^\W\d_][\w&.’'-]{{0,30}}"
 _NAME_ASKED = rf"{_WORD_ASKED}(?:{_AND_MORE}{_WORD_ASKED}){{0,4}}"
 
 _DAY = r"(?:(?i:on|in|for|as\ of|at|during)\ )?(?:~|\(~\))"
@@ -457,8 +457,14 @@ def _glimpses(
                 day = said.figure.day or (asked.day if asked else "") or now
                 seen[sentence.outline.count("#", 0, match.end()) - 1] = replace(
                     said.figure, day=day, is_sure=False)
+        guess = asked and replace(asked, is_sure=False, is_asked=True)
+        # "It is €0.65. I will keep an eye on it.": the first one is an answer.
+        match = _STATEMENT.fullmatch(sentence.outline) if asked else None
+        said = figure_said(match, sentence.days) if match else None
+        if said and said.figure.can_be(asked):
+            guess = replace(asked, day=said.figure.day or asked.day or now, is_sure=False)
         found += [
-            (amount, seen.get(number) or asked and replace(asked, is_sure=False, is_asked=True))
+            (amount, seen.get(number) or guess)
             for number, amount in enumerate(sentence.amounts)]
     return found
 
