@@ -118,13 +118,17 @@ class Figure:
     is_sure: bool = True    # False for "€0.65 adjusted": it may be another figure
 
 
+# "Core" and "organic" with a capital are names: "Core Scientific".
+_LESS_COMMON = (r"projected|budgeted|preliminary|provisional|restated|pro[\s-]forma|recurring|annuali[sz]ed"
+                r"|like-for-like|statutory|standalone|non-gaap|implied|indicative|theoretical|trailing"
+                r"|(?-i:planned|core|organic)")
 # With what is joined to them: "split-adjusted", "non-operating".
 _QUALIFIER = (r"(?:[^\W\d_]+-)*"
               r"(?:net|gross|operating|adjusted|unadjusted|(?:pre|post|before|after)-tax|average|highest|lowest"
               r"|weighted|median|minimum|maximum|intraday|pre-market|after-hours|diluted"
               r"|underlying|comparable|normali[sz]ed|attributable"
               r"|record|opening|target|estimated|expected|forecast|consensus"
-              r"|quarterly|annual|yearly|monthly)")
+              rf"|quarterly|annual|yearly|monthly|{_LESS_COMMON})")
 _IS_QUALIFIER = re.compile(_QUALIFIER, re.IGNORECASE)
 _KIND_IN_BRACKETS = re.compile(rf"\(\s*({_QUALIFIER})\s*\)", re.IGNORECASE)
 # Between a qualifier and its figure these change nothing: "adjusted closing price".
@@ -343,6 +347,7 @@ def _qualifiers_before(before: str) -> tuple[list[str], bool]:
     whether that is all of them."""
     found: list[str] = []
     typed_small = 0     # a company can be, but not two words: "annual report shows"
+    before = re.sub(r"\bpro\s+forma\b", "pro-forma", before, flags=re.IGNORECASE)
     *earlier, clause = re.split(r"[.,;:!?()]\s|\n", before)
     for word in reversed(re.findall(r"[^\s/]+", clause)):
         word = re.sub(r"^\W+(?=\w)|(?<=\w)\W+$", "", word)      # "(adjusted)"
@@ -731,7 +736,12 @@ _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
 # These say what a figure is only next to it, with an article or on their own: "the
 # price is expected to rise" and "the lowest price of the year" are said of a plain one.
 _OTHER_KINDS = (r"(?:[^\W\d_]+-){0,3}(?:minimum|maximum|weighted|underlying|comparable|attributable|opening"
-                r"|target|estimated?|expected|forecast|consensus)")
+                rf"|target|estimated?|expected|forecast|consensus|guidance|outlook|{_LESS_COMMON})")
+# "Excluding one-offs", "before exceptional items", "from continuing operations".
+_ITEMS = (r"[\s-]+(?:[\w-]+\s+){0,2}?(?:one[\s-]?(?:off|time)|items?|exceptionals?|specials?|minorit(?:y|ies)"
+          r"|goodwill|depreciation|amorti[sz]ation|impairments?|write-?(?:off|down)s?|dividends?)")
+_LEFT_OUT = (rf"\b(?:excluding|excl|stripping\s+out|(?:before|after|without|net\s+of|ex){_ITEMS}"
+             r"|from\s+(?:dis)?continu(?:ing|ed)\s+(?:operations|business))")
 _CALLED_THAT = re.compile(
     rf"(?:^|[,;:([–—*]|\s-)\s*(?:(?:an?|the|its)\s+)?(?P<alone>{_OTHER_KINDS})"
     r"(?:\s+(?:closing|share|stock|price|figure|value|one))*\s*"
@@ -740,6 +750,7 @@ _CALLED_THAT = re.compile(
     rf"|\b(?:on|in)\s+(?:(?:an?|the|its)\s+)?(?P<basis>{_OTHER_KINDS})\s+(?:basis|terms)\b"
     r"|\bat\s+(?:the\s+)?(?P<at>open(?:ing)?)\b(?!\s+of\s+(?!trad))"
     r"|\(\s*(?P<peak>highest|lowest|high|low)\s*\)"
+    rf"|(?P<without>{_LEFT_OUT})"
     r"|\b(?:this|that|it|these|those|which|here|prices?|figures?|values?|one|amount)\s+"
     r"(?:is|was|are|were|shows?|gives?|means?|represents?|reflects?|refers?\s+to)\s+"
     r"(?:(?:only|just|merely|really|actually)\s+)?(?:an?|the|its|their)\s+"
@@ -767,7 +778,7 @@ _IS_THE_ONE_GIVEN = re.compile(
     r"|reflect(?:s|ed)?|take[ns]?|took|here|above|below|round(?:ed)?)\b", re.IGNORECASE)
 _CLAUSE_BEGINS = re.compile(     # not in "April 14, 2022"
     r"(,(?!\s*\d{4}\b)|[;()]|\s[–—-]\s|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
-    r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
+    rf"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b|{_ITEMS}))\b)", re.IGNORECASE)
 _ITS_VERB = re.compile(
     r"((?:[^\s,;]+\s+){0,8}?)(?:is|was|are|were|be|been|being|has|had|have|will|would|can|could"
     r"|may(?!\s+\d)|might|must|should|do|does|did|rose|fell|grew|went|came|stayed|remained|increased|decreased"
@@ -779,15 +790,17 @@ _WHAT_WAS_LAST_NAMED = re.compile(
     r"\b(?:it|this|these|those|they|one|ones)\b", re.IGNORECASE)
 _THE_FIGURE = re.compile(
     r"\b(?:i|we|you|he|she|everything|here|there|average"
-    r"|prices?|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
+    r"|(?<!target )prices?(?!\s+(?:targets?|forecasts?|estimates?|guidance|changes?|range)\b)"
+    r"|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
     # Never read in two ways, or a long row of such words takes forever.
     rf"|^(?>(?:(?:the|all|these|those|its|their|our|both|final|{_SAID_ALONE}|average)|\w+ed)\s+)*)"
     r"numbers(?!\s+of\b)"
     r"|clos(?:e|ing)|levels?|results?|series|shares?|stock|splits?|dividends?|basis"
     r"|adjustments?)\b", re.IGNORECASE)
 _BEGINS_WITH_NO_NOUN = re.compile(
-    r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|\w+ed|\d\S*"
-    rf"|medians?|intraday|pre-market|after-hours|\S*weighted|{_OTHER_KINDS}(?=\s*$))\b", re.IGNORECASE)
+    r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|[\w-]+ed|\d\S*"
+    r"|excluding|excl|stripping|without|ex|medians?|intraday|pre-market|after-hours|\S*weighted"
+    rf"|{_OTHER_KINDS}(?=\s*$))\b", re.IGNORECASE)
 _CHANGED_IT = re.compile(
     r"\badjusted\s+(?:it|this|that|these|those|them|(?:\w+\s+){0,2}(?:price|figure|value)s?)\b",
     re.IGNORECASE)
@@ -1047,6 +1060,8 @@ def is_perhaps_another(figure: Figure, text: str, amount: re.Match) -> bool:
     """Whether the words before or after an amount make it another figure than
     ``figure``, "Tallink share price, adjusted for splits, was €0.65", or another
     sentence says so of all: "The prices are adjusted for splits."."""
+    if is_per_share(text, amount.span()):
+        figure = for_one_share(figure)
     before = _SENTENCE_END.split(text[max(0, amount.start() - _AROUND):amount.start()])[-1]
     if amounts_in(before):      # what follows an earlier one can be about that
         before = before[max((named.end() for pattern, topic in _TOPIC_HINTS if topic == figure.topic
@@ -1092,11 +1107,27 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
 
 def _is_called_another(figure: Figure, text: str) -> bool:
     """Whether a text names a figure of another kind than the one this figure is
-    called by: "gross profit" for "net profit", but not "adjusted net profit"."""
-    said = {kind for topic, measure, _, _ in _mentions(text)
-            if is_kind_of(figure, topic, measure) for kind in _kinds(measure)}
+    called by: "gross profit" or "net profit per share" for "net profit", but not
+    "adjusted net profit"."""
+    measures = [measure for topic, measure, _, _ in _mentions(text)
+                if is_kind_of(figure, topic, measure)]
+    a_share = measures_a_share(figure.measure)
+    if measures and all(
+            _COUNTS_ANOTHER.search(measure) and not _COUNTS_ANOTHER.search(figure.measure)
+            or measures_a_share(measure) and not a_share
+            or a_share and not measures_a_share(measure) and _IN_TOTAL.search(text)
+            for measure in measures):
+        return True
+    said = {kind for measure in measures for kind in _kinds(measure)}
     return bool(said and _kinds(figure.measure)) and not any(
         _is_called(figure, kind) for kind in said)
+
+
+# "The price target", "the net profit margin": not a kind of that price or profit.
+_COUNTS_ANOTHER = re.compile(
+    r"(?:^|_)(?:target|forecast|estimate|guidance|outlook|expectation|change|increase|decrease"
+    r"|rise|fall|gain|drop|growth|range|margin)s?(?:_|$)")
+_IN_TOTAL = re.compile(r"\b(?:total|overall|whole)\b", re.IGNORECASE)
 
 
 def _is_called(figure: Figure, kind: str) -> bool:

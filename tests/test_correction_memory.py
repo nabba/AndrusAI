@@ -502,6 +502,54 @@ def test_a_kind_can_stand_after_the_amount(beliefs, pipeline, kind, form):
     assert "€0.60" in _values(beliefs)
 
 
+@pytest.mark.parametrize("other", [
+    "net profit per share", "net profit margin", "net profit target", "net profit forecast", "net profit growth"])
+@pytest.mark.parametrize("note", ["The {} is adjusted.", "The {} is an average.", "Tallink's {} is not adjusted."])
+def test_a_note_about_a_figure_that_shares_a_word_changes_nothing(beliefs, pipeline, other, note):
+    said = "Tallink net profit was €10 million in Q3 2024. "
+    _teach(pipeline, said, "actually it was €12 million")
+    assert pipeline().check_egress(said + note.format(other)).decision == GroundingDecision.BLOCK
+
+    _teach(pipeline, said + note.format(other), "actually it was €13 million")
+    assert _values(beliefs) == ["€13 million"]
+
+
+@pytest.mark.parametrize("note", [
+    "The net profit is adjusted.", "The net profit is an average.", "This is the net profit target.",
+    "That is only a net profit forecast.", "This is the net profit guidance."])
+def test_a_note_about_the_profit_itself_makes_it_unclear(beliefs, pipeline, note):
+    said = "Tallink net profit was €10 million in Q3 2024. "
+    _teach(pipeline, said, "actually it was €12 million")
+    assert pipeline().check_egress(said + note).decision == GroundingDecision.ESCALATE
+
+
+def test_a_note_about_the_total_is_not_about_the_figure_per_share(beliefs, pipeline):
+    said = "Tallink net profit was €0.20 per share in Q3 2024. "
+    _teach(pipeline, said, "actually it was €0.22 per share")
+    for note, decision in (("The total net profit is adjusted.", GroundingDecision.BLOCK),
+                           ("The net profit per share is adjusted.", GroundingDecision.ESCALATE),
+                           ("The net profit is adjusted.", GroundingDecision.ESCALATE)):
+        assert pipeline().check_egress(said + note).decision == decision, note
+
+
+def test_an_adjusted_price_target_says_nothing_of_the_price(beliefs, pipeline):
+    _teach(pipeline, SAID, "actually it's €0.60")
+    for other in "price target", "target price", "share price target":
+        assert pipeline().check_egress(
+            f"{SAID} The {other} was adjusted.").decision == GroundingDecision.BLOCK, other
+
+
+@pytest.mark.parametrize("kind", [
+    "excluding one-offs", "before exceptional items", "from continuing operations", "preliminary",
+    "pro forma", "projected", "non-GAAP", "like-for-like", "core"])
+@pytest.mark.parametrize("form", [
+    "Tallink net profit was €10 million in Q3 2024 ({}).", "Tallink net profit was €10 million, {}, in Q3 2024.",
+    "Tallink net profit ({}) was €10 million in Q3 2024."])
+def test_a_profit_that_leaves_something_out_is_another(beliefs, pipeline, kind, form):
+    _teach(pipeline, "Tallink net profit was €10 million in Q3 2024.", "actually it was €12 million")
+    assert pipeline().check_egress(form.format(kind)).decision == GroundingDecision.ESCALATE
+
+
 @pytest.mark.parametrize("rest", [
     "and is expected to rise", "as expected", "better than expected", "in line with consensus",
     "opening the way for growth", "and underlying demand was strong",
