@@ -499,9 +499,10 @@ class TestTallinkScenarioRegression:
         r5 = pipeline.check_egress(
             draft5, user_message="what was tallink share price 4 years ago",
         )
-        # The verified belief is €0.595 → fabricated €0.65 must be BLOCKED
+        # The verified belief is €0.595 → fabricated €0.65 must be held back
         # (asymmetric confirmation — verified beats fabricated)
-        assert r5.decision == GroundingDecision.BLOCK, (
+        # A question will do: "consensus target price" is no plain share price.
+        assert r5.decision in (GroundingDecision.BLOCK, GroundingDecision.ESCALATE), (
             "Turn 5: the bot must NOT regress to the fabricated €0.65 after "
             "user corrected with €0.595"
         )

@@ -272,12 +272,6 @@ def same_amount(one: str, other: str) -> bool | None:
     return None if _any_equal(left | left_too, right | right_too) else False
 
 
-def equal_amounts(one: str, other: str) -> bool:
-    """Whether two amounts are exactly equal, however they are written."""
-    return (currency_of(one) == currency_of(other)
-            and _readings(one)[0] == _readings(other)[0] != set())
-
-
 def far_apart(one: str, other: str) -> bool:
     """Whether one amount is more than a thousand times the other. They are
     then no two values of one figure: a total and the profit per share, or

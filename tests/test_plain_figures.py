@@ -1,0 +1,335 @@
+"""The check of figures decides on plain sentences only: one company, one figure,
+one amount, at most one day. Anything else is unclear: it is neither confirmed,
+nor called wrong, nor saved, and the user is told."""
+from __future__ import annotations
+
+import asyncio
+import random
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from app.subia.connections import grounding_chat_bridge as bridge
+from app.subia.grounding import pipeline as pipeline_module
+from app.subia.grounding.belief_adapter import InMemoryBeliefAdapter
+from app.subia.grounding.pipeline import GroundingPipeline, GroundingPipelineConfig
+from app.subia.grounding.rewriter import GroundingDecision
+from app.subia.grounding.source_registry import SourceRegistry
+
+ALLOW, BLOCK, ASK = GroundingDecision.ALLOW, GroundingDecision.BLOCK, GroundingDecision.ESCALATE
+DAY = "April 14, 2022"
+SAID = f"Tallink share price was €0.65 on {DAY}."
+
+
+@pytest.fixture
+def pipeline(tmp_path: Path) -> Iterator[GroundingPipeline]:
+    """A pipeline without a database, also behind the chat bridge."""
+    built = GroundingPipeline(
+        belief_adapter=InMemoryBeliefAdapter(),
+        source_registry=SourceRegistry(path=tmp_path / "sources.json"),
+        narrative_audit_fn=lambda *_what, **_more: None,
+        config=GroundingPipelineConfig(enabled=True),
+    )
+    bridge.reset_pipeline_for_tests(built)
+    yield built
+    bridge.reset_pipeline_for_tests(None)
+
+
+def _verified(pipeline: GroundingPipeline) -> dict[str, str]:
+    """Every figure that is held to be true, by its key."""
+    return {belief.topic_key: belief.value for belief in pipeline.beliefs._by_id.values()
+            if belief.status == "ACTIVE"}
+
+
+# ── Plain sentences are decided ──────────────────────────────────────
+
+PLAIN = [
+    "{whose} {what} was {amount} {when}.",
+    "{who} {what} was {amount} {when}",
+    "The {what} of {who} was {amount} {when}.",
+    "{when}, {whose} {what} was {amount}.",
+    "According to Nasdaq Baltic, {whose} {what} was {amount} {when}.",
+    "{whose} {what} {when} was {amount} (Source: Nasdaq Baltic).",
+    "- {who} {what}: {amount} ({day})",
+    "**{whose}** {what} was **{amount}** {when}.",
+    "Hi! {whose} {what} was {amount} {when}. Let me know if you need anything else.",
+]
+FIGURES = [
+    ("Tallink", "share price", "€0.65", "€0.595", f"on {DAY}", "share_price@tallink::2022-04-14"),
+    ("S&P Global", "average share price", "$30", "$31", f"on {DAY}",
+     "share_price.average@s_p_global::2022-04-14"),
+    ("Tallinna Sadam", "net profit", "€10 million", "€12 million", "in Q3 2024",
+     "company_financials.net_profit@tallinna_sadam::2024-q3"),
+    ("Porsche AG", "adjusted earnings per share", "€2.10", "€2.30", "in Q4 2023",
+     "company_financials.adjusted_earnings_per_share@porsche::2023-q4::ag"),
+    ("Acme & Sons Corp.", "operating profit", "€3 million", "€4 million", "in H1 2024",
+     "company_financials.operating_profit@acme_sons::2024-h1::corp"),
+]
+
+
+@pytest.mark.parametrize("who, what, wrong, right, when, key", FIGURES)
+@pytest.mark.parametrize("form", PLAIN)
+def test_a_plain_sentence_is_decided(pipeline, form, who, what, wrong, right, when, key):
+    def said(amount: str, who: str = who) -> str:
+        words = form.format(who=who, whose=f"{who}'s", what=what, amount=amount, when=when,
+                            day=when.split(" ", 1)[1])
+        return words[0].upper() + words[1:]
+
+    learned = pipeline.observe_user_message(f"Actually, it was {right}.", prior_response=said(wrong))
+    assert not learned.not_saved
+    assert _verified(pipeline) == {key: right}
+
+    refused = pipeline.check_egress(said(wrong))
+    assert refused.decision == BLOCK and right in refused.text and what in refused.text
+    assert pipeline.check_egress(said(right)).text == said(right)
+    other = pipeline.check_egress(said(right, "Nordea"))
+    assert other.decision == ASK and right not in other.text
+
+
+@pytest.mark.parametrize("question", [
+    "What was the share price of Tallink on April 14, 2022?", "what was tallink's share price on april 14, 2022",
+    "How much was the Tallink share price on 14.04.2022?"])
+@pytest.mark.parametrize("answer", ["It was {}.", "It was {} on April 14, 2022.", "Tallink closed at {}.", "{}"])
+def test_a_plain_answer_to_a_plain_question_is_decided(pipeline, question, answer):
+    pipeline.observe_user_message("Actually, it was €0.595.", prior_response=SAID)
+
+    for value, decision in ("€0.65", BLOCK), ("€0.595", ALLOW):
+        assert pipeline.check_egress(answer.format(value), user_message=question).decision == decision
+
+
+# ── Everything else is unclear, however it is worded ─────────────────
+
+def _verified_figures() -> list[tuple[str, str, str]]:
+    """Two companies of one name and one other, two figures, two times: the start
+    of a sentence, its end, and the right amount."""
+    shares = [(f"{who} share price was", f"on {day}")
+              for who in ("Porsche AG", "Porsche SE", "Tallink") for day in (DAY, "May 2, 2023")]
+    profits = [(f"{who} net profit was", f"in {time}")
+               for who in ("Porsche AG", "Porsche SE", "Tallink") for time in ("Q3 2024", "H1 2024")]
+    return ([(start, end, f"€{number}") for number, (start, end) in enumerate(shares, 60)]
+            + [(start, end, f"€{number} million") for number, (start, end) in enumerate(profits, 10)])
+
+
+# Each of these can make it another figure, or take it back. None is known to the check.
+OTHER_WORDS = [
+    "adjusted for the split", "(diluted)", "per ferry", "before tax", "excluding one-offs", "at Nordea",
+    "in Helsinki", "or €5", "or so I heard", "if I remember correctly", "roughly", "for the parent",
+    "according to one analyst's forecast", "and that is a loss", "– not certain –", "in thousands", "a year later",
+    "restated", "ex dividend", "like-for-like", "blorbed", "unlike Porsche SE", "as planned", "?", "/ share",
+]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_other_words_in_a_sentence_always_make_it_unclear(pipeline, seed):
+    """Not one of the words below has a rule of its own."""
+    chosen, figures = random.Random(seed), _verified_figures()
+    for start, end, value in figures:
+        pipeline.observe_user_message(f"Actually, the {start} {value} {end}.", prior_response="")
+    before = _verified(pipeline)
+    assert sorted(before.values()) == sorted(value for *_, value in figures)
+
+    for _ in range(250):
+        start, end, right = chosen.choice(figures)
+        value = chosen.choice([right, chosen.choice(figures)[2]])
+        plain = f"{start} {value} {end}"
+        assert pipeline.check_egress(plain).decision == (ALLOW if value == right else BLOCK), plain
+
+        words, other = plain.split(" "), chosen.choice(OTHER_WORDS)
+        # Not between "Porsche" and "AG", nor inside of the day.
+        at = chosen.choice([0, start.count(" "), start.count(" ") + 1, len(words) - end.count(" ") - 1, len(words)])
+        unclear = " ".join([*words[:at], other, *words[at:]])
+        result = pipeline.check_egress(unclear)
+        assert result.decision == ASK, unclear
+
+        correction = f"No, the {unclear}"
+        for message, answer in (correction, ""), ("Actually, it was €77.", unclear), (
+                f"Actually, it was €77 {other}.", plain):
+            learned = pipeline.observe_user_message(message, prior_response=answer)
+            assert learned is None or learned.not_saved, (message, answer)
+        assert _verified(pipeline) == before, unclear
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_a_correction_changes_only_the_figure_it_is_about(pipeline, seed):
+    chosen, held = random.Random(seed), {}
+    for number in range(120):
+        start, end, value = chosen.choice(_verified_figures())
+        value = value.replace("€", f"€{number % 9 + 1}")
+        said = f"{start} €{chosen.randint(20, 90)}{' million' if 'million' in value else ''} {end}."
+        message, answer = chosen.choice([
+            (f"Actually, it was {value}.", said), (f"No, the {start} {value} {end}.", said),
+            (f"No, the {start} {value} {end}.", "")])
+
+        assert not pipeline.observe_user_message(message, prior_response=answer).not_saved
+
+        held[start, end] = value
+        assert sorted(_verified(pipeline).values()) == sorted(held.values())
+        for (start, end), value in held.items():
+            assert pipeline.check_egress(f"{start} {value} {end}.").decision == ALLOW
+
+
+def test_a_company_keeps_its_form_beside_an_and(pipeline):
+    for form, value in ("Corp.", "€71"), ("Ltd.", "€72"):
+        pipeline.observe_user_message(
+            f"Actually, the share price of Acme & Sons {form} on {DAY} was {value}.")
+
+    assert sorted(_verified(pipeline).values()) == ["€71", "€72"]
+    for form, decision in ("Corp.", ALLOW), ("Ltd.", BLOCK):
+        assert pipeline.check_egress(
+            f"The share price of Acme & Sons {form} was €71 on {DAY}.").decision == decision
+
+
+@pytest.mark.parametrize("note", [
+    "This is the operating profit.", "That is the gross one.", "The figure is restated.",
+    "Operating profit is meant.", "It excludes the shops."])
+def test_a_second_sentence_can_say_that_it_is_another_figure(pipeline, note):
+    said = "Tallink net profit was €10 million in Q3 2024."
+    pipeline.observe_user_message("Actually, it was €12 million.", prior_response=said)
+
+    assert pipeline.check_egress(f"{said} {note}").decision == ASK
+    assert pipeline.observe_user_message(
+        "Actually, it was €13 million.", prior_response=f"{said} {note}").not_saved
+    assert list(_verified(pipeline).values()) == ["€12 million"]
+
+
+@pytest.mark.parametrize("draft, question", [
+    ("Tickets cost €45 and the ferry leaves at 9.", "What does a ticket to Helsinki cost?"),
+    ("Your invoice of €120 was paid yesterday.", "Did they pay?"),
+    ("The budget is €2 million. We should discuss it on Monday.", "What is the budget?"),
+    ("Tallink has 14 ferries. A cabin costs from €80.", "Tell me about Tallink's ferries."),
+    ("Nothing new.", "What was the Tallink share price on April 14, 2022?"),
+])
+def test_ordinary_text_with_amounts_is_left_alone(pipeline, draft, question):
+    pipeline.observe_user_message("Actually, it was €0.595.", prior_response=SAID)
+    result = pipeline.check_egress(draft, user_message=question)
+
+    assert (result.text, result.skipped) == (draft, True)
+
+
+# ── The user is told ─────────────────────────────────────────────────
+
+def _reply(message: str, prior: str, draft: str = "All right.") -> str:
+    """What the user gets for a message, by the two calls of the chat handler."""
+    bridge.observe_user_correction(message, prior_response=prior)
+    return bridge.ground_response(draft, user_message=message)
+
+
+def test_the_reply_says_that_a_correction_was_not_saved(pipeline):
+    unclear = SAID.replace("was", "was, adjusted for the split,")
+    first = _reply("actually it was €0.595", unclear)
+
+    assert first.startswith("Not saved: I haven't saved your correction (€0.595), because I can't tell")
+    assert first.endswith("\n\nAll right.") and _verified(pipeline) == {}
+    # What it asks for is what helps.
+    assert _reply(f"Actually, the share price of Tallink on {DAY} was €0.595.", first) == "All right."
+    assert list(_verified(pipeline).values()) == ["€0.595"]
+
+
+def test_what_the_notice_asks_for_is_always_understood(pipeline):
+    for who, what, wrong, right, when, _ in FIGURES:
+        name = f"{who} Tallinna Kaubamaja International" if who == "Tallink" else who
+        notice = _reply(f"actually it was {right}", f"{who} {what} was {wrong}, restated, {when}.")
+        assert f"your correction ({right})" in notice and f"was {right}.”" in notice
+        assert _reply(f"Actually, the {what} of {name} {when} was {right}.", notice) == "All right."
+    assert list(_verified(pipeline).values()) == [right for _, _, _, right, _, _ in FIGURES]
+
+
+def test_the_reply_says_that_there_are_several_companies_of_that_name(pipeline):
+    for form in "AG", "SE":
+        _reply("actually it was €85", SAID.replace("Tallink", f"Porsche {form}"))
+
+    reply = _reply("actually it was €70", SAID.replace("Tallink", "Porsche"))
+
+    assert "because I have verified figures for several companies of that name" in reply
+    assert list(_verified(pipeline).values()) == ["€85", "€85"]
+
+
+def test_the_reply_says_that_storing_a_correction_failed(pipeline, monkeypatch):
+    def fails(*_what: object, **_more: object) -> None:
+        raise OSError("no database")
+
+    monkeypatch.setattr(pipeline.beliefs, "replace", fails)
+    assert "because storing it failed" in _reply("actually it was €0.595", SAID)
+
+
+@pytest.mark.parametrize("message, prior", [
+    ("actually it was €0.595", SAID),                         # saved
+    ("No, it was €80.", "The hotel costs €70 a night."),      # no figure that is kept here
+    ("Thanks! What about Nordea?", SAID),
+    ("No, I don't think it was €0.65.", SAID),
+    ("No, are you sure, was it €0.65?", SAID),
+    ("No, are you sure, it was €0.65?", SAID),
+    ("Actually, I have no more than €500.", "Shall I book it?"),
+    ("", SAID),
+])
+def test_other_messages_get_no_notice(pipeline, message, prior):
+    assert _reply(message, prior) == "All right."
+
+
+def test_a_notice_is_given_once_and_only_to_its_own_message(pipeline):
+    unclear = SAID.replace("was", "was, adjusted for the split,")
+    bridge.observe_user_correction("actually it was €0.595", prior_response=unclear)
+    assert bridge.ground_response("Hello.", user_message="hi") == "Hello."
+    assert bridge.ground_response("Hello.", user_message="actually it was €0.595") == "Hello."
+
+    assert _reply("actually it was €0.595", unclear).startswith("Not saved")
+    assert bridge.ground_response("Hello.", user_message="actually it was €0.595") == "Hello."
+
+
+def test_two_messages_at_once_keep_their_notices_apart(pipeline):
+    """Each message is handled in a task of its own, as in the gateway. They have
+    the same words, and only one of them could not be saved."""
+    message, unclear = "actually it was €0.595", SAID.replace("was", "was, adjusted for the split,")
+
+    async def handle(prior: str, turns: int) -> str:
+        bridge.observe_user_correction(message, prior_response=prior)
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        return bridge.ground_response(f"Answer {turns}.", user_message=message)
+
+    async def handle_all() -> list[str]:
+        return await asyncio.gather(*(
+            asyncio.create_task(handle(unclear if number % 2 else SAID, 20 - number)) for number in range(20)))
+
+    for number, reply in enumerate(asyncio.run(handle_all())):
+        assert reply.startswith("Not saved") == bool(number % 2)
+        assert reply.endswith(f"Answer {20 - number}.")
+
+
+# ── When the check fails ─────────────────────────────────────────────
+
+NOT_CHECKED = "Not checked: I couldn't compare the figures in this answer with what I have verified.\n\n"
+
+
+def _fails(*_what: object, **_more: object) -> None:
+    raise RuntimeError("broken")
+
+
+@pytest.mark.parametrize("draft, has_figures", [
+    (SAID, True), ("Tickets cost 45 EUR.", True), ("Hello, how can I help?", False), ("I found 3 articles.", False),
+])
+def test_an_answer_says_that_its_figures_were_not_checked(pipeline, monkeypatch, draft, has_figures):
+    monkeypatch.setattr(pipeline_module, "extract_claims", _fails)
+    expected = NOT_CHECKED + draft if has_figures else draft
+    assert bridge.ground_response(draft, user_message="hi") == expected
+
+    monkeypatch.setattr(pipeline, "check_egress", _fails)
+    assert bridge.ground_response(draft, user_message="hi") == expected
+
+
+def test_without_the_beliefs_no_figure_is_passed_off_as_checked(pipeline, monkeypatch):
+    monkeypatch.setattr(pipeline.beliefs, "find_all_of", _fails)
+
+    dated = pipeline.check_egress(SAID)
+    assert dated.decision == ASK and "I can't read my verified figures" in dated.text
+    undated = "Tallink's share price is €0.65."
+    assert bridge.ground_response(undated, user_message="hi") == NOT_CHECKED + undated
+    assert bridge.ground_response("Tickets cost €45.", user_message="hi") == "Tickets cost €45."
+
+
+def test_when_switched_off_nothing_is_said(pipeline, monkeypatch):
+    pipeline.config.enabled = False
+    monkeypatch.setattr(pipeline_module, "extract_claims", _fails)
+
+    assert _reply("actually it was €0.595", SAID, draft=SAID) == SAID

@@ -12,22 +12,23 @@ Two operations the chat handler calls:
       and persists synchronously.
 
 Both operations are safe to call repeatedly, are exception-safe (return
-the unchanged draft / None on failure), and are no-ops when grounding
-is disabled.
+the draft / None on failure), and are no-ops when grounding is disabled.
+When the check fails, the draft says that its figures were not checked.
 """
 from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter, Phase2BeliefAdapter
-from .claims import date_phrase, extract_claims, is_dated
+from .claims import date_phrase, extract_claims, is_dated, without_marks
 from .correction import CorrectionCapture, DetectedCorrection
 from .evidence import EvidenceCheck, GroundingDecision, decide_for_claim
-from .notation import days_written
-from .rewriter import rewrite_response, RewriterResult
+from .notation import CODES, days_written
+from .rewriter import not_checked_notice, rewrite_response, RewriterResult
 from .source_registry import SourceRegistry, get_default_registry
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,12 @@ class GroundingResult:
 
 def _enabled_from_env() -> bool:
     return os.environ.get("SUBIA_GROUNDING_ENABLED", "").strip() in ("1", "true", "True", "yes")
+
+
+def unchecked(draft: str) -> str:
+    """An answer whose check failed. It says so if it has an amount of money."""
+    has_amount = re.search(r"\d", draft) and re.search(rf"[€$£¥]|\b(?:{CODES})\b", draft)
+    return not_checked_notice() + draft if has_amount else draft
 
 
 class GroundingPipeline:
@@ -86,6 +93,7 @@ class GroundingPipeline:
             return GroundingResult(text=draft, skipped=True,
                                     explanation="grounding disabled")
         try:
+            user_message = without_marks(user_message or "")
             claims = extract_claims(draft, user_message)
             # Enrich each claim with topic_hint inferred from BOTH the
             # user's question and the draft. Bots routinely paraphrase
@@ -107,6 +115,7 @@ class GroundingPipeline:
                         if is_dated(asked) or not c.attributed_date:
                             c.attributed_date = asked
             verdicts = []
+            is_unchecked = False
             for c in claims:
                 needs_backing = (
                     c.is_high_stakes() or not self.config.only_high_stakes)
@@ -116,12 +125,18 @@ class GroundingPipeline:
                 )
                 # A figure "in 2022", or one that is just given, needs no
                 # backing. It must not go against what the user has said it is.
-                if (needs_backing or verdict.may_contradict
-                        or verdict.decision == GroundingDecision.BLOCK):
+                contradicts = (
+                    verdict.may_contradict or verdict.decision == GroundingDecision.BLOCK)
+                if needs_backing or contradicts and not c.is_asked:
                     verdicts.append(verdict)
+                elif verdict.is_unchecked:
+                    is_unchecked = True
             if not verdicts:
-                return GroundingResult(text=draft, skipped=True,
-                                        explanation="no high-stakes claims")
+                return GroundingResult(
+                    text=not_checked_notice() + draft if is_unchecked else draft,
+                    skipped=True, transformed=is_unchecked,
+                    explanation="the beliefs could not be read" if is_unchecked
+                                else "no high-stakes claims")
             check = EvidenceCheck(verdicts=verdicts)
             rewritten: RewriterResult = rewrite_response(draft, check)
             transformed = rewritten.text != draft
@@ -143,8 +158,10 @@ class GroundingPipeline:
                 "grounding.check_egress failed; falling through: %s", exc,
                 exc_info=True,
             )
-            return GroundingResult(text=draft, skipped=True,
-                                    explanation=f"pipeline error: {exc!r}")
+            return GroundingResult(
+                text=unchecked(draft), skipped=True,
+                transformed=unchecked(draft) != draft,
+                explanation=f"pipeline error: {exc!r}")
 
     # ── Ingress: observe a user message for corrections ─────────────
     def observe_user_message(

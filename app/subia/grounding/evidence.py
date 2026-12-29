@@ -5,6 +5,7 @@ over (claim, belief, source registry) so the policy is auditable.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
@@ -14,6 +15,8 @@ from .belief_adapter import BeliefAdapter, GroundedBelief
 from .claims import FactualClaim, full_form, is_one_company, same_company
 from .notation import ABOUT, days_in, same_amount
 from .source_registry import SourceRegistry
+
+logger = logging.getLogger(__name__)
 
 
 # How far from "N years ago" a stored day may be.
@@ -35,6 +38,7 @@ class GroundingVerdict:
     suggested_source: str = ""           # URL from registry, if any
     contradicted_belief: Optional[GroundedBelief] = None
     may_contradict: bool = False         # the backing belief, if it is that figure
+    is_unchecked: bool = False           # True when the beliefs could not be read
 
 
 def topic_key_for(claim: FactualClaim) -> str:
@@ -81,18 +85,18 @@ def what_is_known(claim: FactualClaim, of_that_name: list[GroundedBelief]) -> Op
     Most companies are called with and without "Group" or "AG". But once there
     are beliefs about "Porsche AG" and "Porsche SE", whichever figures they are
     about, "Porsche" can be either, and what is stored about it is left out for
-    both. It can also be "Porsche SE" when another sentence speaks of that one.
+    both.
     """
     forms = {belief.form for belief in of_that_name}
     others = [form for form in forms if not same_company(claim.form, form)]
     its_forms = [form for form in forms
                  if not any(same_company(form, other) for other in others)]
-    if not is_one_company([claim.form_elsewhere, *its_forms]):
+    if not is_one_company(its_forms):
         return None
     return Known(
         [belief for belief in of_that_name
          if belief.about == _about(claim) and belief.form in its_forms],
-        full_form([claim.form, claim.form_elsewhere, *its_forms]))
+        full_form([claim.form, *its_forms]))
 
 
 def _belief_for(
@@ -130,11 +134,21 @@ def decide_for_claim(
     source_registry: SourceRegistry,
 ) -> GroundingVerdict:
     """Single-claim decision. Pure-ish (reads adapters, no writes)."""
-    belief = _belief_for(claim, belief_adapter)
+    try:
+        belief = _belief_for(claim, belief_adapter)
+    except Exception:
+        logger.warning("grounding: belief lookup failed", exc_info=True)
+        return GroundingVerdict(
+            claim=claim,
+            decision=GroundingDecision.ESCALATE,
+            reason="the beliefs could not be read",
+            suggested_source=_suggest_source(claim, source_registry),
+            is_unchecked=True,
+        )
 
     same = same_amount(claim.normalized_value, belief.value) if belief else None
-    # "€0.65 adjusted", "€0.65 on average": it may be the figure of the belief,
-    # or another one → ESCALATE
+    # Not a plain sentence: it may be the figure of the belief, or another one.
+    # Neither confirmed nor called wrong → ESCALATE.
     if belief and not claim.is_sure:
         return GroundingVerdict(
             claim=claim,

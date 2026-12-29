@@ -174,9 +174,8 @@ class InMemoryBeliefAdapter:
 class Phase2BeliefAdapter:
     """Delegates to `app.subia.belief.store.get_belief_store()`.
 
-    Beliefs are stored and found by their exact topic key. A failed lookup
-    counts as "no belief", so the pipeline asks instead of asserting. A failed
-    save raises: the caller must not report it as saved.
+    Beliefs are stored and found by their exact topic key. A failed lookup and
+    a failed save raise: "not found" and "saved" would both be wrong.
     """
 
     def __init__(self, store: Any = None) -> None:
@@ -202,14 +201,11 @@ class Phase2BeliefAdapter:
         )
 
     def _found(self, search: str, what: str) -> list[GroundedBelief]:
-        if self._store is None or not what:
+        if not what:
             return []
-        try:
-            found = getattr(self._store, search)(what)
-        except Exception:
-            logger.warning("grounding: belief lookup failed", exc_info=True)
-            return []
-        return [self._project(belief) for belief in found]
+        if self._store is None:
+            raise RuntimeError("no belief store")
+        return [self._project(belief) for belief in getattr(self._store, search)(what)]
 
     def find(self, topic_key: str) -> Optional[GroundedBelief]:
         """The newest active belief under exactly this key."""

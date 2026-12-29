@@ -85,8 +85,8 @@
       "size": 4980
     },
     "app/subia/connections/grounding_chat_bridge.py": {
-      "sha256": "c543c4e64c21ee4164bd43c7b0306384e32423600b7215a6b46094e173851e09",
-      "size": 3027
+      "sha256": "59b5b231ac0f830e8aad04624f34b7b26201a6c679fc02e2f9b167cbde5ae373",
+      "size": 4131
     },
     "app/subia/connections/introspection_chat_bridge.py": {
       "sha256": "2e17a7854f28b1120a605e9732aa11d7e16d0a6d59bd58a3399441e5dcebdefd",
@@ -133,32 +133,32 @@
       "size": 2939
     },
     "app/subia/grounding/belief_adapter.py": {
-      "sha256": "c77a486fecba6f44bffe4e76bad8447b3c34eca58a7fb900eccc47d0ce392a0c",
-      "size": 10461
+      "sha256": "9baca1f979e23c21a9624697626c340f33f7d9db6aafc7a0c9d2c4e2a309169b",
+      "size": 10294
     },
     "app/subia/grounding/claims.py": {
-      "sha256": "70170578054e66571d9d4c4db8f7fb4a8bbfd819de0c707243827783ae17bcb8",
-      "size": 68493
+      "sha256": "552d3e1224abcf909a409e0ff95f04f891916487fe684e3160e57bb2e1c0dc76",
+      "size": 24716
     },
     "app/subia/grounding/correction.py": {
-      "sha256": "afdbb5dc413db240bfb5214c1b392f4de51c5d7131001420a175a0963218a890",
-      "size": 34720
+      "sha256": "1c71d292495bbd95f293f0cfa4efc0b40dd89173a4fedbf764708be852275ba1",
+      "size": 22671
     },
     "app/subia/grounding/evidence.py": {
-      "sha256": "d94da03000af62e2d8a3f0fa392067e30855a82a730da0d680f69e741bcd9c1a",
-      "size": 8287
+      "sha256": "62f11a847237fab493c3d25a026a60179aa96416fa6e4c63d92443887c86f155",
+      "size": 8701
     },
     "app/subia/grounding/notation.py": {
-      "sha256": "7fed2b32b4b4576b6920c6044855cdfe5faee27aa689b78c9718a0c70e5d3be8",
-      "size": 12280
+      "sha256": "c5b991b310b34a382b22bfcbc30f0ef0d2ff9eab51f4f7f84ade7fc778587dcd",
+      "size": 12036
     },
     "app/subia/grounding/pipeline.py": {
-      "sha256": "d5fbf0be70630c80b6067b2a42c653af2c0b50996f9430fcd8d591e0aca4baaf",
-      "size": 7982
+      "sha256": "197ef9dde9ccfb6bc148a785eeb23511a4eb5b7175a38b9e5b05de7c3c7b1c3e",
+      "size": 8852
     },
     "app/subia/grounding/rewriter.py": {
-      "sha256": "a2a70418ee40e40f51e1f9a034b66e962254f1e8fe5fccd3e84594d6f95ef88f",
-      "size": 6125
+      "sha256": "dd182fafbdf3264e487712fb9143050093b7f1f8e1491dee84c1c77ff9d3217d",
+      "size": 8185
     },
     "app/subia/grounding/source_registry.py": {
       "sha256": "9ad8d5affd1e65036013f39e20fb3c507e647abe5c6562bb758851d08cd9a16e",
