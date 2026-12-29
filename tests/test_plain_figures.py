@@ -345,6 +345,7 @@ def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
 
 @pytest.mark.parametrize("draft", [
     "It is €0.65. Nordea share price is €0.595.", "It is €0.65, not €0.595.",
+    "Tallink, Inc. share price is €0.65. I paid €0.595 for a ticket.",
     "It is €0.65. The Tallink net profit was €0.595 in Q3 2024."])
 def test_the_known_amount_as_another_figure_does_not_excuse_a_wrong_one(pipeline, draft):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
@@ -369,7 +370,8 @@ def test_a_name_that_the_answer_gives_to_two_companies_is_unclear(pipeline, said
     "The Tallink share price rose from €0.58 to €0.595.", "The Tallink share price is €0.595, not €0.65.",
     "The Tallink share price isn't €0.65 but €0.595.", "The Tallink share price of €0.65 I gave was wrong.",
     "The Tallink share price is €0.595. It also pays a dividend of €0.06.",
-    "The Tallink share price is €0.595, after €0.65 last year."])
+    "The Tallink share price is €0.595, after €0.65 last year.",
+    "One share costs €0.595. A ticket costs €45."])
 @pytest.mark.parametrize("question", ["", "What is the Tallink share price today?"])
 def test_a_change_or_a_withdrawn_figure_is_no_claim(pipeline, draft, question):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")

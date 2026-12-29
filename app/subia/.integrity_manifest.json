@@ -153,8 +153,8 @@
       "size": 12036
     },
     "app/subia/grounding/pipeline.py": {
-      "sha256": "a5142a4798bf7975051a4898457b7d33e84f5b159b1861707c925e5924f207e6",
-      "size": 9405
+      "sha256": "dd2755c520b139705cf656b306ab94fb48ecd4bb917039f3c5807220e164f06f",
+      "size": 9598
     },
     "app/subia/grounding/rewriter.py": {
       "sha256": "85f0063c54d7e94695366f01b49fa0e9ffb62d13eade972db27a0bf5b15ee3e0",

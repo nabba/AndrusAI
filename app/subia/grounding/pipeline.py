@@ -120,8 +120,12 @@ class GroundingPipeline:
             decided = [
                 decide_for_claim(c, belief_adapter=self.beliefs, source_registry=self.registry)
                 for c in claims]
+            # Of the amounts that only the question ties to a figure, the first is
+            # the answer. If that is the known value, there can be others beside it.
+            answers = [v for v in decided if not v.claim.is_asked] + [
+                v for v in decided if v.claim.is_asked][:1]
             given = [
-                v.backing_belief for v in decided if v.backing_belief
+                v.backing_belief for v in answers if v.backing_belief
                 and same_amount(v.claim.normalized_value, v.backing_belief.value)]
             for c, verdict in zip(claims, decided):
                 needs_backing = (
@@ -130,10 +134,8 @@ class GroundingPipeline:
                 # backing. It must not go against what the user has said it is.
                 contradicts = (
                     verdict.may_contradict or verdict.decision == GroundingDecision.BLOCK)
-                if c.is_asked and verdict.backing_belief in given:
-                    # An answer that gives the known value can give others, too.
-                    contradicts = False
-                if needs_backing or contradicts:
+                if needs_backing or contradicts and not (
+                        c.is_asked and verdict.backing_belief in given):
                     verdicts.append(verdict)
                 elif verdict.is_unchecked:
                     is_unchecked = True
