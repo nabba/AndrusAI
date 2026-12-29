@@ -516,6 +516,21 @@ def _as_written(subject: str) -> str:
     return r"[\W_]+".join(map(re.escape, subject.split("_")))
 
 
+def _as_called_in(sentence: Sentence, guess: Figure) -> Figure:
+    """The figure asked for, of the company with the form that a sentence gives it:
+    "Porsche SE trades at #" is not of Porsche AG."""
+    # "As" can begin a sentence, and "as of today" follow a name.
+    of_it = r"(?:plc|(?!As\b)[A-Z][\w.]*)"
+    for name in re.finditer(
+            rf"(?:\b{of_it}\ )?\b(?i:{_as_written(guess.subject)})\b(?:,?\ (?:&\ )?{of_it})*", sentence.outline):
+        form = full_form(_FORMS.get(word, "") for word in _key(name[0]).split("_"))
+        if form:
+            is_same = same_company(form, guess.form)
+            return replace(guess, form=full_form([form, guess.form]) if is_same else form,
+                           called=guess.called if is_same else name[0])
+    return guess
+
+
 def _names_another(sentence: Sentence, known: set[str]) -> bool:
     """Whether a sentence has a name that is not known: "Nordea shares are at #".
     "Sadly, it is at #" names nobody."""
@@ -584,7 +599,7 @@ def _glimpses(
     its_own = asked and re.compile(rf"\b(?:shares?|stock|quote|buyers|{_as_written(asked.subject)})\b", re.IGNORECASE)
     is_it = True
     for sentence in sentences_of(text):
-        guess = asked and replace(asked, day=day_asked or now, is_sure=False)
+        guess = asked and _as_called_in(sentence, replace(asked, day=day_asked or now, is_sure=False))
         places = [place.start() for place in re.finditer("#", sentence.outline)]
         names = [*_IT.finditer(sentence.outline, 0, 40), *_FIGURE_INSIDE.finditer(sentence.outline),
                  *(its_own.finditer(sentence.outline) if its_own else ())]

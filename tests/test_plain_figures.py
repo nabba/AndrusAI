@@ -715,3 +715,16 @@ def test_was_gives_the_value_of_a_past_year(pipeline):
     for other in "It was €10 million in 2022.", "It was €10 million the year before.", "Revenue was €800 million.":
         decision = pipeline.check_egress(f"It was €13 million. {other}", user_message=question).decision
         assert decision == ALLOW, other
+
+
+@pytest.mark.parametrize("one, other", [
+    ("Porsche AG", "Porsche SE"), ("SoftBank Corp.", "SoftBank Group Corp."), ("Tallink Grupp AS", "Tallink Holding Oyj")])
+@pytest.mark.parametrize("draft", [
+    "{} trades at {}.", "{} is priced at {}, up 3%.", "Shares of {} are at {}.", "{} as of today trades at {}."])
+def test_a_company_of_another_form_is_held_against_its_own_price(pipeline, one, other, draft):
+    pipeline.observe_user_message(f"Actually, the {one} share price is €85.")
+    pipeline.observe_user_message(f"Actually, the {other} share price is €65.")
+    question = f"What is the {one} share price today?"
+    for company, right, wrong in (one, "€85", "€65"), (other, "€65", "€85"):
+        assert pipeline.check_egress(draft.format(company, right), user_message=question).skipped, company
+        assert pipeline.check_egress(draft.format(company, wrong), user_message=question).decision == ASK, company
