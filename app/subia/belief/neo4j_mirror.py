@@ -112,7 +112,7 @@ def mirror_belief(
     confidence: float | None = None,
     belief_status: str | None = None,
     formed_at: datetime | None = None,
-    seen: Collection[str] | None = None,
+    seen: Collection[tuple[str | None, str | None]] | None = None,
 ) -> bool:
     """Upsert a :Belief node with the supplied fields. Best-effort.
 
@@ -123,8 +123,8 @@ def mirror_belief(
     become active again, see ``STAYS``.
 
     ``seen`` is for who corrects what is here: when the node was last written,
-    as they saw it ("" for never). Then all is written, but only if nobody has
-    written the node since.
+    and the status it had, as they saw it. More than one if there are several
+    nodes. Then all is written, but only where nobody has written since.
 
     Returns True on success, False if Neo4j is unavailable or the write
     failed. Callers should not branch on the return value — it's for
@@ -150,8 +150,9 @@ def mirror_belief(
     unless_changed = status_clause = ""
     if seen is not None:
         unless_changed = ("SET b.belief_id = $belief_id\n    "
-                          "WITH b WHERE coalesce(toString(b.last_synced_at), '') IN $seen")
-        params["seen"] = list(seen)
+                          "WITH b WHERE (coalesce(toString(b.last_synced_at), '') + ' ' + "
+                          "coalesce(b.belief_status, '')) IN $seen")
+        params["seen"] = [f"{written_at or ''} {status or ''}" for written_at, status in seen]
     if belief_status is not None:
         status_clause = "SET b.belief_status = $belief_status"
         params["belief_status"] = belief_status

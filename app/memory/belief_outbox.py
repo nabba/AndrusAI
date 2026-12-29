@@ -112,10 +112,10 @@ def _is_neo4j_auth_error(exc: BaseException) -> bool:
     return any(frag in s for frag in _NEO4J_AUTH_ERROR_FRAGMENTS)
 
 
-def _fetch_existing_neo4j_belief_ids() -> dict[str, dict[str, str | None]] | None:
-    """Return the ``belief_id`` of every ``:Belief`` node in Neo4j, with its
-    status by when it was last written. ``{"": None}`` for a node that only
-    stands for an edge so far; more than one entry when two writers created
+def _fetch_existing_neo4j_belief_ids() -> dict[str, set[tuple[str | None, str | None]]] | None:
+    """Return the ``belief_id`` of every ``:Belief`` node in Neo4j, with when it
+    was last written and its status. Both are None for a node that only stands
+    for an edge so far. There is more than one entry when two writers created
     the node at the same moment.
 
     Returns None when Neo4j is unavailable (caller should skip the run).
@@ -156,11 +156,12 @@ def _fetch_existing_neo4j_belief_ids() -> dict[str, dict[str, str | None]] | Non
         with driver.session() as session:
             result = session.run(
                 "MATCH (b:Belief) RETURN b.belief_id AS id, b.belief_status AS status, "
-                "coalesce(toString(b.last_synced_at), '') AS written_at")
-            found: dict[str, dict[str, str | None]] = {}
+                "toString(b.last_synced_at) AS written_at")
+            found: dict[str, set[tuple[str | None, str | None]]] = {}
             for record in result:
                 if record["id"]:
-                    found.setdefault(record["id"], {})[record["written_at"]] = record["status"]
+                    found.setdefault(record["id"], set()).add(
+                        (record["written_at"], record["status"]))
             return found
     except Exception as exc:
         if _is_neo4j_auth_error(exc):
@@ -225,8 +226,8 @@ def reconcile_belief_outbox() -> dict[str, int]:
 
     for row in pg_rows:
         bid, status = row["belief_id"], row.get("belief_status")
-        there = in_neo4j.get(bid, {})
-        if set(there.values()) == {status}:
+        there = in_neo4j.get(bid, set())
+        if {its_status for _, its_status in there} == {status}:
             continue
         ok = neo4j_mirror.mirror_belief(
             bid,
@@ -234,7 +235,7 @@ def reconcile_belief_outbox() -> dict[str, int]:
             confidence=row.get("confidence"),
             belief_status=status,
             formed_at=row.get("formed_at"),
-            seen=there or [""],
+            seen=there or {(None, None)},
         )
         if ok:
             counts["synced"] += 1

@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from unittest.mock import MagicMock, patch
+from collections.abc import Callable
 from contextlib import contextmanager
 
 import pytest
@@ -134,11 +135,13 @@ class TestMirrorBelief:
 # ═════════════════════════════════════════════════════════════════════════
 
 class _Graph:
-    """The beliefs in Neo4j, for the few queries that are sent to it."""
+    """The beliefs in Neo4j, for the few queries that are sent to it. A second
+    node of ``b-1`` is ``b-1 again``."""
 
     def __init__(self) -> None:
         self.nodes: dict[str, dict] = {}
         self.written_at: dict[str, str] = {}
+        self.clock: Callable[[], str] = lambda: str(time.perf_counter_ns())
 
     def __enter__(self) -> "_Graph":
         return self
@@ -151,32 +154,40 @@ class _Graph:
 
     def run(self, cypher: str, params: dict | None = None) -> list[dict]:
         if cypher.startswith("MATCH"):
-            return [{"id": key, "status": node.get("belief_status"),
-                     "written_at": self.written_at.get(key, "")}
-                    for key, node in self.nodes.items()]
+            return [{"id": name.split()[0], "status": node.get("belief_status"),
+                     "written_at": self.written_at.get(name)}
+                    for name, node in self.nodes.items()]
         if "old_id" in params:
             for key in params.values():
                 self.nodes.setdefault(key, {})
             return []
-        key = params["belief_id"]
-        node = self.nodes.setdefault(key, {})
+        self.nodes.setdefault(params["belief_id"], {})
+        now = self.clock()
+        for name in self.nodes:
+            if name.split()[0] == params["belief_id"]:
+                self._write(name, cypher, params, now)
+        return []
+
+    def _write(self, name: str, cypher: str, params: dict, now: str) -> None:
+        node = self.nodes[name]
         if "seen" in params:
             locked, _, rest = cypher.partition(
-                "WITH b WHERE coalesce(toString(b.last_synced_at), '') IN $seen")
+                "WITH b WHERE (coalesce(toString(b.last_synced_at), '') + ' ' + "
+                "coalesce(b.belief_status, '')) IN $seen")
             assert "SET b.belief_id = $belief_id" in locked and "b.last_synced_at =" in rest
-            if self.written_at.get(key, "") not in params["seen"]:
-                return []
+            state = f"{self.written_at.get(name, '')} {node.get('belief_status', '')}"
+            if state not in params["seen"]:
+                return
             cypher = rest
-        self.written_at[key] = f"{len(self.written_at)}:{time.perf_counter_ns()}"
+        self.written_at[name] = now
         always, _, unless = cypher.partition("WITH b WHERE")
         if unless:
             assert "NOT coalesce(b.belief_status, '') IN $stays" in unless
             assert "b.last_synced_at = datetime()" in always       # locks the node first
             if node.get("belief_status", "") in params["stays"]:
                 cypher = always
-        for name in re.findall(r"(?:SET |, )b\.(\w+) = \$\1\b", cypher):
-            node[name] = params[name]
-        return []
+        for field in re.findall(r"(?:SET |, )b\.(\w+) = \$\1\b", cypher):
+            node[field] = params[field]
 
 
 @pytest.fixture
@@ -255,6 +266,33 @@ class TestAStatusThatComesLate:
         assert graph.nodes["b-1"]["belief_status"] == "ACTIVE"
         assert self._reconcile({"b-1": "ACTIVE"})["synced"] == 0
 
+    @pytest.mark.parametrize("again", ["ACTIVE", "SUPERSEDED", None])
+    @pytest.mark.parametrize("status", ["ACTIVE", "SUPERSEDED", "RETRACTED"])
+    @pytest.mark.parametrize("first", ["b-1", "b-1 again"])
+    def test_the_reconciler_corrects_each_node_of_a_belief(self, graph, status, again, first):
+        """Two writers made one each, and both were last written in the same moment."""
+        twins = {"b-1": {"belief_status": status}, "b-1 again": {"belief_status": again} if again else {}}
+        graph.nodes = dict(sorted(twins.items(), key=lambda twin: twin[0] != first))
+        graph.written_at = dict.fromkeys(twins, "now")
+        self._reconcile({"b-1": status})
+        assert {node["belief_status"] for node in graph.nodes.values()} == {status}
+        assert self._reconcile({"b-1": status})["synced"] == 0
+
+    def test_the_reconciler_leaves_a_change_in_the_moment_of_the_last_one(self, graph):
+        from app.memory import belief_outbox
+        from app.subia.belief import neo4j_mirror
+
+        def read_before_a_change() -> list[dict]:
+            neo4j_mirror.mirror_belief("b-1", belief_status="RETRACTED")
+            return [{"belief_id": "b-1", "belief_status": "ACTIVE"}]
+
+        graph.clock = lambda: "now"
+        neo4j_mirror.mirror_belief("b-1", belief_status="SUSPENDED")
+        with patch.object(belief_outbox, "_fetch_all_postgres_beliefs",
+                          side_effect=read_before_a_change):
+            assert belief_outbox.reconcile_belief_outbox()["failed"] == 0
+        assert graph.nodes["b-1"]["belief_status"] == "RETRACTED"
+
     @pytest.mark.parametrize("before,read,then", [
         (before, read, then) for before in (None, "ACTIVE", "SUSPENDED", "SUPERSEDED", "RETRACTED")
         for read, then in (("ACTIVE", "SUSPENDED"), ("SUSPENDED", "ACTIVE"), ("ACTIVE", "SUPERSEDED"),
@@ -272,7 +310,7 @@ class TestAStatusThatComesLate:
             neo4j_mirror.mirror_belief("b-1", belief_status=before)
         with patch.object(belief_outbox, "_fetch_all_postgres_beliefs",
                           side_effect=read_before_a_change):
-            belief_outbox.reconcile_belief_outbox()
+            assert belief_outbox.reconcile_belief_outbox()["failed"] == 0
         after = graph.nodes["b-1"]["belief_status"]
         assert after == then or after == before     # never what was read too early
         self._reconcile({"b-1": then})
