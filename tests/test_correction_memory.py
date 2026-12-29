@@ -286,6 +286,8 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     "{} Based on the adjusted share price.", "{} The source gives the split-adjusted price.",
     "{} This is the median share price.", "{} It is an estimate.", "{} (The opening price.)",
     "{} It is not adjusted for splits but adjusted for dividends.", "{} It is not only adjusted.",
+    "{} This adjusted price is lower than expected.", "{} (This is the adjusted share price.)",
+    "{} The unadjusted price is not available, so this is the adjusted one.",
 ])
 def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, note):
     for correction in "actually it's €0.60", "No, Tallink share price was €0.60 on April 14, 2022.":
@@ -356,7 +358,9 @@ def test_another_kind_of_price_is_not_the_price(beliefs, pipeline, kind):
     "{} This is not the median price.", "{} The price is expected to rise.",
     "{} This was the highest price of the year.", "{} The target price is not known.",
     "{} Nordea share prices are adjusted.", "{} The figures of Nordea are adjusted.",
-    "{} Passenger numbers were adjusted.",
+    "{} Passenger numbers were adjusted.", "{} The average price would be different.",
+    "{} The split-adjusted share price is not available.", "{} We don't have the adjusted price.",
+    "The adjusted share price is unknown. {}", "{} There is no median price.",
 ])
 def test_a_note_about_something_else_changes_nothing(beliefs, pipeline, note):
     assert "NOT SAVED" not in _teach(

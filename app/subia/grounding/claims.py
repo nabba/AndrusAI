@@ -675,13 +675,13 @@ _AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using
             r"|while|when|where|once|if|with|though|although|because|since|also|only|just|it|them"
             r"|(?:show|give|use|mean|represent|reflect|quote|cite|take)s?|refers?\s+to|here"
             r"|\w+ed)\s+)"
-            r"(?:(?:an?|the|its|their)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
+            r"(?:(?:an?|the|its|their|this|that|these|those)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
             r"average")
 _NOT_OF_A_NOUN = (
     r"\b(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
     r"|and|or|but|while|when|with|basis|terms|(?:(?!(?:and|or|but)\b)[\w’'-]+\s+){0,2}"
-    r"(?:(?:figure|price|value|one|quote)s?|data|numbers)|clos(?:e|ing)"
+    r"(?:(?:figure|price|value|one|quote|result)s?|data|numbers)|clos(?:e|ing)"
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
 _SAID_ALONE = (r"\b(?:[^\W\d_]+-){0,3}(?:(?:un)?adjusted|(?:pre|post|before|after)-tax"
@@ -702,9 +702,20 @@ _CALLED_THAT = re.compile(
     rf"(?:[\w’'-]+\s+){{0,2}}?(?P<named>{_OTHER_KINDS})\b", re.IGNORECASE)
 _A_KIND = re.compile(_SAID_ALONE + r"|average)\b", re.IGNORECASE)
 _NOT_THAT_KIND = re.compile(    # but "not only adjusted", "not fully adjusted"
-    r"(?:\b(?:not|never|neither|nor|no\s+longer)|n['’]t)\s+"
-    r"(?:(?:an?|the|its|on|in|been|being|yet|even|really|actually|currently)\s+){0,3}"
+    r"(?:\b(?:not|never|neither|nor|no\s+longer|no|without|cannot)|n['’]t)\s+"
+    r"(?:(?:have|has|find|found|know|given?|shown?|included?|used?|provided?|quoted?|report(?:ed)?"
+    r"|mean|represent|reflect|refer\s+to|be)\s+)?"
+    r"(?:(?:an?|the|its|on|in|been|being|yet|even|really|actually|currently|any)\s+){0,3}"
     + _A_KIND.pattern, re.IGNORECASE)
+# "The split-adjusted price is not available": the one that was given is another.
+_IS_NOT_GIVEN = re.compile(
+    r"(?:(?:\b(?:not|never|no\s+longer|cannot)|n['’]t)\s+"
+    r"(?:(?:be|been|yet|currently|publicly|easily|always|to\s+be)\s+){0,2}"
+    r"(?:available|known|given|shown|included|reported|stated|used|found|meant|here|calculated"
+    r"|published|provided|listed|quoted|disclosed|determined|exist|what|this|that|the\s+(?:one|same))"
+    r"|\b(?:unavailable|unknown|missing|unclear|pending|unpublished|undisclosed|differ(?:s|ed|ent)?"
+    r"|separate|elsewhere|another|(?:higher|lower)(?!\s+than\s+(?!this|that|it\b))))\b", re.IGNORECASE)
+_THE_ONE_GIVEN = re.compile(r"\b(?:this|that|these|those|which|it|such)\b", re.IGNORECASE)
 _CLAUSE_BEGINS = re.compile(     # not in "April 14, 2022"
     r"(,(?!\s*\d{4}\b)|[;()]|\s[–—-]\s|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
     r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
@@ -720,7 +731,8 @@ _WHAT_WAS_LAST_NAMED = re.compile(
 _THE_FIGURE = re.compile(
     r"\b(?:i|we|you|he|she|everything|here|there|average"
     r"|prices?|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
-    r"|^(?:(?:the|all|these|those|its|their|our|both|final|\w+ed)\s+)*numbers(?!\s+of\b)"
+    rf"|^(?:(?:the|all|these|those|its|their|our|both|final|\w+ed|{_SAID_ALONE}|average))\s+)*"
+    r"numbers(?!\s+of\b)"
     r"|clos(?:e|ing)|levels?|results?|series|shares?|stock|splits?|dividends?|basis"
     r"|adjustments?)\b", re.IGNORECASE)
 _BEGINS_WITH_NO_NOUN = re.compile(
@@ -815,6 +827,10 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
         if names_it is not None:
             last_named = names_it
         follows_amount = after_amount and not begins_with
+        absent = None if follows_amount else _IS_NOT_GIVEN.search(told)
+        if absent and _is_of_another_kind(figure, whose := told[:absent.start()]
+                                          ) and not _THE_ONE_GIVEN.search(whose):
+            names_it, last_named = False, True      # "so this is the unadjusted one"
         if follows_amount and names_it is False:
             told = _before_the_next_figure(told)
             of_it = is_kept = True
@@ -891,7 +907,8 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
     if _AVERAGE_SAID_LATER.search(_MOVED_ON_AVERAGE.sub("", text)):
         said.add("average")
     # "Which is the adjusted share price".
-    said |= {kind for topic, measure, _, _ in _mentions(text) if topic == figure.topic
+    said |= {kind for topic, measure, _, _ in _mentions(re.sub("[()]", ",", text))
+             if topic == figure.topic
              for kind in _kinds(measure) if _A_KIND.fullmatch(kind)}
     return not all(_is_called(figure, kind) for kind in said)
 
