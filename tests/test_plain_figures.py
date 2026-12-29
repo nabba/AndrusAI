@@ -63,6 +63,7 @@ FIGURES = [
      "company_financials.net_profit@tallinna_sadam::2024-q3"),
     ("Porsche AG", "adjusted earnings per share", "€2.10", "€2.30", "in Q4 2023",
      "company_financials.adjusted_earnings_per_share@porsche::2023-q4::ag"),
+    ("Merko Ehitus", "EPS", "€0.20", "€0.30", "in Q3 2024", "company_financials.eps@merko_ehitus::2024-q3"),
     ("Acme & Sons Corp.", "operating profit", "€3 million", "€4 million", "in H1 2024",
      "company_financials.operating_profit@acme_sons::2024-h1::corp"),
 ]
@@ -81,7 +82,7 @@ def test_a_plain_sentence_is_decided(pipeline, form, who, what, wrong, right, wh
     assert _verified(pipeline) == {key: right}
 
     refused = pipeline.check_egress(said(wrong))
-    assert refused.decision == BLOCK and right in refused.text and what in refused.text
+    assert refused.decision == BLOCK and right in refused.text and what.lower() in refused.text
     assert pipeline.check_egress(said(right)).text == said(right)
     other = pipeline.check_egress(said(right, "Nordea"))
     assert other.decision == ASK and right not in other.text
@@ -279,15 +280,22 @@ def test_the_reply_says_that_there_are_several_companies_of_that_name(pipeline):
     reply = _reply("actually it was €70", SAID.replace("Tallink", "Porsche"))
 
     assert "because I have verified figures for several companies of that name" in reply
-    assert list(_verified(pipeline).values()) == ["€85", "€85"]
+    assert _reply(f"Actually, the share price of Porsche SE on {DAY} was €70.", reply) == "All right."
+    assert list(_verified(pipeline).values()) == ["€85", "€70"]
 
 
 def test_the_reply_says_that_storing_a_correction_failed(pipeline, monkeypatch):
     def fails(*_what: object, **_more: object) -> None:
         raise OSError("no database")
 
-    monkeypatch.setattr(pipeline.beliefs, "replace", fails)
-    assert "because storing it failed" in _reply("actually it was €0.595", SAID)
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline.beliefs, "replace", fails)
+        reply = _reply("actually it was €0.595", SAID, draft=SAID.replace("Tallink", "The Tallink"))
+
+    assert "because storing it failed. Please tell me again later." in reply
+    # The answer after the notice says which figure it is.
+    assert _reply("actually it was €0.595", reply) == "All right."
+    assert list(_verified(pipeline).values()) == ["€0.595"]
 
 
 @pytest.mark.parametrize("message, prior", [
@@ -344,7 +352,8 @@ def _fails(*_what: object, **_more: object) -> None:
 
 
 @pytest.mark.parametrize("draft, has_figures", [
-    (SAID, True), ("Tickets cost 45 EUR.", True), ("Hello, how can I help?", False), ("I found 3 articles.", False),
+    (SAID, True), ("Tickets cost 45 EUR.", True), ("Tickets cost 45eur each.", True),
+    ("Hello, how can I help?", False), ("I found 3 articles.", False),
 ])
 def test_an_answer_says_that_its_figures_were_not_checked(pipeline, monkeypatch, draft, has_figures):
     monkeypatch.setattr(pipeline_module, "extract_claims", _fails)
@@ -363,6 +372,20 @@ def test_without_the_beliefs_no_figure_is_passed_off_as_checked(pipeline, monkey
     undated = "Tallink's share price is €0.65."
     assert bridge.ground_response(undated, user_message="hi") == NOT_CHECKED + undated
     assert bridge.ground_response("Tickets cost €45.", user_message="hi") == "Tickets cost €45."
+
+
+def test_one_figure_that_was_not_checked_is_enough_for_the_notice(pipeline, monkeypatch):
+    pipeline.observe_user_message("Actually, it was €0.595.", prior_response=SAID)
+    find = pipeline.beliefs.find_all_of
+    monkeypatch.setattr(
+        pipeline.beliefs, "find_all_of", lambda name: find(name) if name == "tallink" else _fails())
+    right, undated = SAID.replace("€0.65", "€0.595"), "Nordea revenue was €5 million in 2023."
+
+    assert bridge.ground_response(right, user_message="hi") == right
+    both = f"{right} Let me know if you need more details. " + "Thanks. " * 20 + undated
+    assert bridge.ground_response(both, user_message="hi") == NOT_CHECKED + both
+    # What is refused is not sent, so there is nothing to add.
+    assert not bridge.ground_response(both.replace("€0.595", "€0.65"), user_message="hi").startswith("Not checked")
 
 
 def test_when_switched_off_nothing_is_said(pipeline, monkeypatch):

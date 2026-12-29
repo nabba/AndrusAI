@@ -58,7 +58,8 @@ def _enabled_from_env() -> bool:
 
 def unchecked(draft: str) -> str:
     """An answer whose check failed. It says so if it has an amount of money."""
-    has_amount = re.search(r"\d", draft) and re.search(rf"[€$£¥]|\b(?:{CODES})\b", draft)
+    has_amount = re.search(r"\d", draft) and re.search(
+        rf"[€$£¥]|(?<![^\W\d_])(?:{CODES})\b", draft, re.IGNORECASE)
     return not_checked_notice() + draft if has_amount else draft
 
 
@@ -139,6 +140,8 @@ class GroundingPipeline:
                                 else "no high-stakes claims")
             check = EvidenceCheck(verdicts=verdicts)
             rewritten: RewriterResult = rewrite_response(draft, check)
+            if is_unchecked and rewritten.decision == GroundingDecision.ALLOW:
+                rewritten.text = not_checked_notice() + rewritten.text
             transformed = rewritten.text != draft
             if self.config.log_decisions:
                 logger.info(

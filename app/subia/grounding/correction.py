@@ -180,7 +180,7 @@ def _figure_corrected(message: str, prior_response: str) -> Optional[Figure]:
     answer said. None unless it is clear."""
     read = _read_correction(message)
     # They were asked to write all of it in one sentence, so that is what counts.
-    before = [] if asks_for_all(prior_response) else _figures_before(prior_response)
+    before = [] if asks_for_all(prior_response) else _figures_before(without_notices(prior_response))
     if read is None or before is None:
         return None
     (figure, is_now, per_share), value = read
@@ -192,7 +192,7 @@ def _figure_corrected(message: str, prior_response: str) -> Optional[Figure]:
         # "Tallink's share price is €0.595", after one of 2022. And two values of
         # one figure are of one size and sign: "€12" can be meant as "€12 million",
         # and "€12 million" as a loss after "-€10 million".
-        if (per_share and other.topic != "share_price" and not other.measure.endswith("per_share")
+        if (per_share and not other.is_per_share
                 or figure.subject and is_now and not figure.day and other.day != today().isoformat()
                 or given and (far_apart(value[0], given)
                               or is_negative(given) and not is_negative(value[0]))):
@@ -395,7 +395,8 @@ class CorrectionCapture:
             except _UnclearCompany as exc:
                 refused = str(exc)
                 tell = ("I have verified figures for several companies of that name. "
-                        "Please write it again with the full name, such as “Acme AG”.")
+                        "Please write it in one sentence with the full name, such as “Acme AG”, "
+                        "the exact figure and the day or period.")
             except Exception as exc:
                 logger.warning("correction.persist: belief upsert failed: %s", exc)
 

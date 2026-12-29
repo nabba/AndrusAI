@@ -273,6 +273,11 @@ class Figure:
         when = _A_PERIOD if self.topic in _ADDS_UP else _A_DAY
         return bool(self.topic and self.subject and when.fullmatch(self.day))
 
+    @property
+    def is_per_share(self) -> bool:
+        """Whether it is a figure of one share, and no total."""
+        return self.topic == "share_price" or self.measure.endswith(("per_share", "eps"))
+
     def can_be(self, other: Figure) -> bool:
         """Whether what is said here, apart from the day, fits another figure."""
         return (self.subject in ("", other.subject) and same_company(self.form, other.form)
@@ -363,14 +368,13 @@ def figure_said(match: re.Match, days: list[str]) -> Optional[Said]:
     per_share = bool(groups.get("per_share"))
     if groups.get("what"):
         what = " ".join(groups["what"].lower().split())
-        kinds = sorted({*groups["kind"].lower().split(), *groups["kind_after"].lower().split()}
-                       - _NO_OTHER_KIND)
-        topic, each = _topic_hint_for(what), bool(groups["each"] or per_share or what == "eps")
+        kinds = [kind for kind in dict.fromkeys(f"{groups['kind']} {groups['kind_after']}".lower().split())
+                 if kind not in _NO_OTHER_KIND]
+        topic = _topic_hint_for(what)
         if topic == "share_price":
             what = ""
-        elif each:
-            # No belief is stored as "eps" or in another order, see `topic_key_for`.
-            what = f"{'earnings' if what == 'eps' else what} per share"
+        elif (groups["each"] or per_share) and what != "eps":
+            what = f"{what} per share"
         figure = replace(figure, topic=topic, measure="_".join([*kinds, *what.split()]))
     is_now = groups.get("now") or "current" in (groups.get("kind") or "").lower()
     return Said(figure, bool(is_now), per_share)
@@ -423,8 +427,7 @@ def _with_question(
     """What a sentence says, completed from the question that it answers."""
     figure, is_now = said.figure, said.is_now
     if asked and alone and figure.can_be(asked.figure):
-        if (said.per_share and asked.figure.topic != "share_price"
-                and not asked.figure.measure.endswith("per_share")):
+        if said.per_share and not asked.figure.is_per_share:
             return None
         figure, is_now = figure.completed(asked.figure), is_now or asked.is_now
     elif not figure.day and question and days_in(question):
