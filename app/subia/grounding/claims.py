@@ -188,10 +188,11 @@ _NO_NAME = (r"(?:The|An?|It|Its|This|That|These|Those|Our|Your|My|His|Her|Their|
             r"|Now|Yes|What|Which|Who|How|Both|All|Each|Price|Figure|Value|Parent"
             r"|Subsidiary)")
 _WORD = rf"\b(?!(?:{_KIND}|{_WHAT}|[QH]\d)\b)[^\W\d_a-z][\w&.’']{{0,30}}(?:-[^\W\d_a-z][\w&.’']{{0,30}})*"
-_NAME = rf"(?!{_NO_NAME}\b){_WORD}(?:\ (?:of\ (?:the\ )?|de\ |&\ )?{_WORD}){{0,4}}"
+_AND_MORE = r"\ (?:of\ (?:the\ )?|de\ |&\ )?"     # "Bank of America"
+_NAME = rf"(?!{_NO_NAME}\b){_WORD}(?:{_AND_MORE}{_WORD}){{0,4}}"
 # Anybody types a question in small letters.
 _WORD_ASKED = rf"\b(?!(?:{_KIND}|{_WHAT}|(?i:{_NO_NAME}))\b)[^\W\d_][\w&.’'-]{{0,30}}"
-_NAME_ASKED = rf"{_WORD_ASKED}(?:\ {_WORD_ASKED}){{0,4}}"
+_NAME_ASKED = rf"{_WORD_ASKED}(?:{_AND_MORE}{_WORD_ASKED}){{0,4}}"
 
 _DAY = r"(?:(?i:on|in|for|as\ of|at|during)\ )?(?:~|\(~\))"
 _KNOWN_SOURCES = "|".join(
@@ -368,6 +369,7 @@ def figure_said(match: re.Match, days: list[str]) -> Optional[Said]:
         if topic == "share_price":
             what = ""
         elif each:
+            # No belief is stored as "eps" or in another order, see `topic_key_for`.
             what = f"{'earnings' if what == 'eps' else what} per share"
         figure = replace(figure, topic=topic, measure="_".join([*kinds, *what.split()]))
     is_now = groups.get("now") or "current" in (groups.get("kind") or "").lower()

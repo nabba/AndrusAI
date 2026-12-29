@@ -98,6 +98,18 @@ def test_a_plain_answer_to_a_plain_question_is_decided(pipeline, question, answe
         assert pipeline.check_egress(answer.format(value), user_message=question).decision == decision
 
 
+@pytest.mark.parametrize("name", [
+    "Bank of China", "S&P Global", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer", "LHV Group"])
+@pytest.mark.parametrize("question", [
+    "What is the share price of {}?", "What's {}'s share price?", "how much is {} share price"])
+def test_a_question_can_name_any_company(pipeline, name, question):
+    pipeline.observe_user_message(f"Actually, {name}'s share price is €0.45.")
+
+    for asked in question.format(name), question.format(name).lower():
+        for value, decision in ("€0.40", BLOCK), ("€0.45", ALLOW):
+            assert pipeline.check_egress(f"It is {value}.", user_message=asked).decision == decision
+
+
 def test_a_price_per_share_is_a_share_price(pipeline):
     pipeline.observe_user_message("Actually, it was €0.595.", prior_response=SAID)
     question = "What was the share price of Tallink on April 14, 2022?"

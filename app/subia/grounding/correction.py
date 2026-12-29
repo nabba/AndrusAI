@@ -108,7 +108,7 @@ def _resolve_source_to_url(name: str) -> Optional[str]:
 # the value. "I have no more than €500" and "it's not €0.65" say other things.
 _LINKING_WORDS = frozenset(
     "actually in fact no nope wrong really sorry i see think know believe it"
-    " that this the a s is was were be should on of for at as about around only exactly"
+    " that this the a s is was were be should on of de for at as about around only exactly"
     " just price value amount figure number cost correct actual right real share stock"
     " closing net gross operating adjusted average market cap valuation revenue earnings eps"
     " profit ebitda gdp per annual quarterly total".split()
