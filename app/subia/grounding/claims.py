@@ -10,13 +10,14 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from datetime import date
 from enum import Enum
 from functools import lru_cache
 from itertools import combinations, takewhile
 from typing import Any, Optional
 
 from .notation import (
-    CODES, SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, is_negative,
+    ABOUT, CODES, SCALE, VAGUE, amount_at, amounts_in, days_in, days_written, is_negative,
     split_days, today)
 
 
@@ -154,7 +155,10 @@ _NOT_A_NAME = re.compile(
 )
 # "Bank of China", "Bank of the West", "Banco de Chile".
 _JOINS_NAMES = frozenset("of the de del della der den des di do du la van von für".split())
-# Words a company may be called with or without. Alone they name nobody.
+# Words a company may be called with or without. Alone they name nobody. They
+# are left out of the name in the key of a belief. Before the change that added
+# these names to the keys, no belief had any, so none is saved under "acme_bv".
+# A word added later has to be taken out of the saved keys too.
 _COMPANY_WORDS = frozenset(
     "grupp group as asa ab oy oyj abp plc inc corp corporation ltd limited llc"
     " se sa nv bv ag kg kgaa gmbh lp llp spa holding holdings co company firm stock share".split()
@@ -677,15 +681,16 @@ _AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using
             r"|\w+ed)\s+)"
             r"(?:(?:an?|the|its|their|this|that|these|those)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
-            r"average")
+            r"averages?")
 _NOT_OF_A_NOUN = (
     r"\b(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
     r"|and|or|but|while|when|with|basis|terms|(?:(?!(?:and|or|but)\b)[\w’'-]+\s+){0,2}"
-    r"(?:(?:figure|price|value|one|quote|result)s?|data|numbers)|clos(?:e|ing)"
+    r"(?:(?:figure|price|value|one|quote|result|profit|revenue)s?|loss(?:es)?|earnings|ebitda"
+    r"|data|numbers)|clos(?:e|ing)"
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
 _SAID_ALONE = (r"\b(?:[^\W\d_]+-){0,3}(?:(?:un)?adjusted|(?:pre|post|before|after)-tax"
-               r"|(?:before|after)\s+(?:tax|interest)|net|gross|median|intraday"
+               r"|(?:before|after)\s+(?:tax|interest)|net|gross|medians?|intraday"
                r"|pre-market|after-hours|(?:un)?diluted|normali[sz]ed")
 _KIND_SAID_LATER = re.compile(_SAID_ALONE + ")" + _NOT_OF_A_NOUN, re.IGNORECASE)
 _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
@@ -700,7 +705,7 @@ _CALLED_THAT = re.compile(
     r"(?:is|was|are|were|shows?|gives?|means?|represents?|reflects?|refers?\s+to)\s+"
     r"(?:(?:only|just|merely|really|actually)\s+)?(?:an?|the|its|their)\s+"
     rf"(?:[\w’'-]+\s+){{0,2}}?(?P<named>{_OTHER_KINDS})\b", re.IGNORECASE)
-_A_KIND = re.compile(_SAID_ALONE + r"|average)\b", re.IGNORECASE)
+_A_KIND = re.compile(_SAID_ALONE + r"|averages?)\b", re.IGNORECASE)
 _NOT_THAT_KIND = re.compile(    # but "not only adjusted", "not fully adjusted"
     r"(?:\b(?:not|never|neither|nor|no\s+longer|no|without|cannot)|n['’]t)\s+"
     r"(?:(?:have|has|find|found|know|given?|shown?|included?|used?|provided?|quoted?|report(?:ed)?"
@@ -720,12 +725,12 @@ _CLAUSE_BEGINS = re.compile(     # not in "April 14, 2022"
     r"(,(?!\s*\d{4}\b)|[;()]|\s[–—-]\s|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
     r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
 _ITS_VERB = re.compile(
-    r"((?:[^\s,;]+\s+){0,8}?)(?:is|was|are|were|be|been|being|has|had|have|will|would|can|could|may"
-    r"|might|must|should|do|does|did|rose|fell|grew|went|came|stayed|remained|increased|decreased"
+    r"((?:[^\s,;]+\s+){0,8}?)(?:is|was|are|were|be|been|being|has|had|have|will|would|can|could"
+    r"|may(?!\s+\d)|might|must|should|do|does|did|rose|fell|grew|went|came|stayed|remained|increased|decreased"
     r"|declined|dropped|gained|jumped|climbed)\b", re.IGNORECASE)
 # Before what a clause speaks of.
 _FIRST_WORDS = re.compile(
-    r"(?:(?:also|only|just|all|both|then|thus|so|\d+)(?![\w%-])[\s:()–—-]*)*", re.IGNORECASE)
+    r"(?:(?:also|only|just|all|both|then|thus|so|(?!(?:19|20)\d\d\b)\d+)(?![\w%-])[\s:()–—-]*)*", re.IGNORECASE)
 _WHAT_WAS_LAST_NAMED = re.compile(
     r"\b(?:it|this|these|those|they|one|ones)\b", re.IGNORECASE)
 _THE_FIGURE = re.compile(
@@ -739,6 +744,35 @@ _BEGINS_WITH_NO_NOUN = re.compile(
     r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|\w+ed|\d\S*)\b", re.IGNORECASE)
 _CHANGED_IT = re.compile(
     r"\badjusted\s+(?:it|this|that|these|those|them|(?:\w+\s+){0,2}(?:price|figure|value)s?)\b",
+    re.IGNORECASE)
+
+
+# "The share price of Tallink for May 2, 2023", "the May 2, 2023 price", but not
+# "the price was adjusted on May 2, 2023" or "in 2023 prices were adjusted".
+_A_FIGURE = (r"(?:prices?|figures?|values?|numbers|data|ones?|that|those|quot(?:es?|ations?)|results?"
+             r"|shares?|stock|profits?|loss(?:es)?|income|earnings|revenues?|sales|turnover|ebitda"
+             r"|capitali[sz]ation|cap)")
+_A_FIGURE_OF = re.compile(
+    rf"\b{_A_FIGURE}(?:\s+(?:of|for)\s+[^,;()]{{1,40}}?)?\s+(?P<how>for|of|on|at|in)\s+(?:the\s+)?$",
+    re.IGNORECASE)
+_A_YEAR = re.compile(r"(?:19|20)\d\d")
+_BEFORE_ITS_DAY = re.compile(r"(?:^|\b(?:the|its|their|our|for)\s|['’]s\s)\s*$", re.IGNORECASE)
+_THEN_A_FIGURE = re.compile(
+    rf"(?:['’]s)?\s+(?:(?:the|its|their|our)\s+)?(?:[\w’'-]+\s+){{0,3}}?{_A_FIGURE}\b", re.IGNORECASE)
+_JUST_A_TIME = re.compile(
+    r"\s*(?:(?:for|of|on|at|in|from|until|to)\b\s*)?(?:(?:the|all|any|every)\b\s*)?"
+    r"(?:(?:earlier|later|before|after|onwards?|older|newer|previous|prior|following)\b\s*)?"
+    r"(?:(?:day|date|quarter|period|year|month)s?\b\s*)?", re.IGNORECASE)
+# "Prices before May 2, 2023", "the price for May 2, 2023 is adjusted too".
+_OF_MORE_DAYS_BEFORE = re.compile(
+    r"\b(?:before|after|since|until|till|through|from|to|between|by|than|starting|beginning|ending"
+    r"|as\s+of)\s+(?:the\s+)?$", re.IGNORECASE)
+_OF_MORE_DAYS_AFTER = re.compile(
+    r"\s*,?\s*(?:(?:and|or)\s+)?(?:(?:all|any|every)\s+)?(?:(?:onwards?|on(?!\s+average)|earlier|later"
+    r"|older|newer|before|after|since|until|till|through|to|back|forward|beyond|previous|prior|following)\b"
+    r"|[–—-]\s*(?=\d|[a-z]{3,9}\.?\s+\d))", re.IGNORECASE)
+_NOT_ONLY_THEN = re.compile(
+    r"\b(?:including|also|too|as\s+well|even|likewise|same|both|all|every|each|again|like)\b",
     re.IGNORECASE)
 
 
@@ -756,6 +790,61 @@ _NO_COMPANY = re.compile(
     r"|recent|market|above|below|following|nominal|raw|official|public|different|similar|these|those"
     r"|\w+ing)", re.IGNORECASE)
 _ADJUSTED_FOR = re.compile(r"\b(?:adjusted\s+for|net\s+of)\s+(?:the\s+)?[\w-]+", re.IGNORECASE)
+
+
+def _says_which_day(figure: Figure, clause: str, is_told: bool) -> Optional[bool]:
+    """Whether a clause speaks of a figure of the same day, or of another one:
+    "the share price for May 2, 2023". None when it does not say."""
+    days = days_written(clause) if _A_YEAR.search(clause) else []
+    if not days:
+        return None
+    if not all(_is_another_day(day, figure.day) for _, _, day in days):
+        return True         # or perhaps the same: "for last week"
+    start, written, _ = days[0]
+    before, after = clause[:start], clause[start + len(written):]
+    if _is_just_a_time(clause):
+        return False
+    of_it = _A_FIGURE_OF.search(before)
+    # "We adjusted the price on May 2, 2023" says when that was done.
+    is_of_it = (of_it and (is_told or of_it["how"].lower() in ("for", "of"))
+                or _BEFORE_ITS_DAY.search(before) and _THEN_A_FIGURE.match(after))
+    return False if is_of_it else None
+
+
+def _is_just_a_time(clause: str) -> bool:
+    """Whether a clause is no more than "for May 2, 2023" or "earlier"."""
+    return bool(_JUST_A_TIME.fullmatch(split_days(clause)[1]))
+
+
+def _with_days_in_one_piece(text: str) -> str:
+    """The text with "May 2, 2023" as "May 2  2023", so that no clause ends there."""
+    pieces, end = [], 0
+    for start, written, _ in days_written(text):
+        pieces += [text[end:start], written.replace(",", " ")]
+        end = start + len(written)
+    return "".join(pieces) + text[end:]
+
+
+def _is_another_day(day: str, other: str) -> bool:
+    """Whether two days, or longer times, have nothing in common for sure."""
+    if not (day and other) or day[0] in (VAGUE, ABOUT) or other[0] in (VAGUE, ABOUT):
+        return False
+    if day[:4] != other[:4]:
+        return True
+    kind, other_kind = day[5:6], other[5:6]
+    if kind in ("q", "h") or other_kind in ("q", "h"):
+        return kind == other_kind and day != other
+    shared = min(len(day), len(other))
+    return day[:shared] != other[:shared]
+
+
+def _is_of_more_days(text: str) -> bool:
+    """Whether a text speaks of a longer time than the days that it names:
+    "prices until May 2, 2023", or says something of them "too"."""
+    return bool(_NOT_ONLY_THEN.search(text)) or any(
+        _OF_MORE_DAYS_BEFORE.search(text[max(0, start - 40):start])
+        or _OF_MORE_DAYS_AFTER.match(text, start + len(written))
+        for start, written, _ in days_written(text))
 
 
 @lru_cache(maxsize=4096)
@@ -811,9 +900,15 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
     """What a text says of a figure, without the clauses about something else:
     "while volume was adjusted for the season", "and volume was high on average".
     It is what follows the amount in its sentence, or another sentence."""
+    tells_days = bool(_A_YEAR.search(text))
+    if tells_days:
+        text = _with_days_in_one_piece(text)
+        tells_days = not _is_of_more_days(text)
     first, *rest = _CLAUSE_BEGINS.split(text)
     kept, of_it = [], True
     last_named = True       # "it" is the figure until another one is named
+    in_a_list = None        # "the prices for May 2, 2023 and April 14, 2022"
+    for_that_day = False    # "for May 2, 2023, the price is adjusted"
     for begins_with, clause in [("", first), *zip(rest[::2], rest[1::2])]:
         told = clause.strip()
         told = told[_FIRST_WORDS.match(told).end():]
@@ -824,6 +919,15 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
         names_it = _names_the_figure(figure, figure.form, about)
         if names_it and begins_with and _is_of_another_kind(figure, about) and amounts_in(told):
             names_it = False        # "and the adjusted share price was €0.60"
+        of_its_day = _says_which_day(figure, about, bool(verb)) if tells_days else None
+        if names_it is None and _is_just_a_time(about):
+            if in_a_list is None and not verb:
+                for_that_day = of_its_day is False and told[:4].lower() == "for "
+                continue
+            names_it = of_its_day or in_a_list
+        elif of_its_day is False or for_that_day and of_its_day is None:
+            names_it = False
+        for_that_day = False
         if names_it is not None:
             last_named = names_it
         follows_amount = after_amount and not begins_with
@@ -846,6 +950,7 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
             is_kept = bool(_THE_FIGURE.search(about)
                            or last_named and _WHAT_WAS_LAST_NAMED.search(about))
             of_it = is_kept if verb or not after_amount else of_it
+        in_a_list = None if verb else is_kept
         if is_kept or names_it is not False and _CHANGED_IT.search(told):
             kept += [begins_with, told]
     return " ".join(kept).strip()
@@ -880,15 +985,18 @@ def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
     or another sentence says so of all: "The prices are adjusted for splits."."""
     end = _SENTENCE_END.search(text, amount.end())
     end = end.start() if end else len(text)
+    now = today()
     return _is_of_another_kind(figure, _said_of_the_figure(
         figure, text[amount.end():end], after_amount=True)) or any(
-            _is_said_of_another_kind(figure if names_one else replace(
-                figure, subject="", day="", form=""), figure.form if names_one else "", sentence)
-            for sentence, names_one in _said_of_a_kind(text))
+            _is_said_of_another_kind(
+                figure if names_one else replace(
+                    figure, subject="", day=figure.day if names_a_day else "", form=""),
+                figure.form if names_one else "", sentence, now)
+            for sentence, names_one, names_a_day in _said_of_a_kind(text))
 
 
 @lru_cache(maxsize=4096)
-def _is_said_of_another_kind(figure: Figure, _form: str, sentence: str) -> bool:
+def _is_said_of_another_kind(figure: Figure, _form: str, sentence: str, _today: date) -> bool:
     """Whether another sentence says that the figure is, say, an adjusted one.
     The form is there because two figures that differ only in it are equal."""
     return _is_of_another_kind(
@@ -916,6 +1024,7 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
 def _is_called(figure: Figure, kind: str) -> bool:
     """Whether a figure is of that kind by its name. "Adjusted" can repeat
     "split-adjusted"; "dividend-adjusted" can not."""
+    kind = re.sub(r"(average|median)s$", r"\1", kind)
     if f"_{'_'.join(kind.split())}_" in f"_{figure.measure}_":
         return True
     *before, last = kind.split("-")
@@ -924,10 +1033,11 @@ def _is_called(figure: Figure, kind: str) -> bool:
 
 
 @lru_cache(maxsize=16)
-def _said_of_a_kind(text: str) -> list[tuple[str, bool]]:
+def _said_of_a_kind(text: str) -> list[tuple[str, bool, bool]]:
     """The sentences that say what kind of a figure something is, and give no
-    amount. And whether they name a figure or a company."""
-    return [(sentence, bool(topics_in(sentence) or _whose_figures(sentence))) for sentence in _SENTENCE_END.split(text)
+    amount. And whether they name a figure or a company, and a day."""
+    return [(sentence, bool(topics_in(sentence) or _whose_figures(sentence)), bool(days_written(sentence)))
+            for sentence in _SENTENCE_END.split(text)
             if (_A_KIND.search(sentence) or _CALLED_THAT.search(sentence))
             and not amounts_in(sentence)]
 

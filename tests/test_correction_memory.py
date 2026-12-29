@@ -288,6 +288,10 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     "{} It is not adjusted for splits but adjusted for dividends.", "{} It is not only adjusted.",
     "{} This adjusted price is lower than expected.", "{} (This is the adjusted share price.)",
     "{} The unadjusted price is not available, so this is the adjusted one.",
+    "{} The share price for May 2, 2023 is also adjusted.", "{} Prices until May 2, 2023 are adjusted.",
+    "{} The price for May 2, 2023 and April 14, 2022 is adjusted.", "{} The prices are averages.",
+    "{} The price for May 2, 2023 and 2022 is adjusted.", "{} The share price was adjusted on May 2, 2023.",
+    "{} The figure for May 2, 2023 and earlier is adjusted.", "{} On May 2, 2023 the price was adjusted.",
 ])
 def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, note):
     for correction in "actually it's €0.60", "No, Tallink share price was €0.60 on April 14, 2022.":
@@ -361,6 +365,9 @@ def test_another_kind_of_price_is_not_the_price(beliefs, pipeline, kind):
     "{} Passenger numbers were adjusted.", "{} The average price would be different.",
     "{} The split-adjusted share price is not available.", "{} We don't have the adjusted price.",
     "The adjusted share price is unknown. {}", "{} There is no median price.",
+    "{} The share price for May 2, 2023 is adjusted.", "{} The 2023 prices are averages.",
+    "{} For May 2, 2023, the price is adjusted.", "{} The price on June 5, 2023 was adjusted.",
+    "The one for May 2, 2023 and June 5, 2025 is split-adjusted. {}",
 ])
 def test_a_note_about_something_else_changes_nothing(beliefs, pipeline, note):
     assert "NOT SAVED" not in _teach(
