@@ -250,7 +250,7 @@ _OF_A_SHARE = frozenset("share shares stock".split())
 _BESIDE_IT = frozenset(
     "it its that this price quote value figure number amount the a an one per of is are now right"
     " s today currently current latest market correct verified actual trade trades trading stands at"
-    " costs cost worth exactly still only just actually i found see get you pay my data says shows".split())
+    " costs cost worth remains stays equals exactly still only just actually i found see get you pay my data says shows".split())
 _FOR_ANOTHER = re.compile(r"\#\ (?:for|per|an?|of|to)\ (?!shares?\b)", re.IGNORECASE)
 # "It closed at #" can well be of the share price. "A ticket is #" is not.
 _ABOUT_IT = re.compile(
@@ -502,9 +502,13 @@ def _as_another_amount(guess: Figure, sentence: Sentence, place: int, is_first: 
         said = None
     words = set(_key(sentence.outline[:place]).split("_")) - {""}
     its_own = _OF_A_SHARE | set(guess.subject.split("_"))
-    is_for_another = bool(_FOR_ANOTHER.match(sentence.outline, place))
-    is_all_of_it = bool(words) and not is_for_another and words <= (
-        its_own | _BESIDE_IT | _COMPANY_WORDS | set(_key(" ".join(SOURCE_URLS)).split("_")))
+    known = its_own | _BESIDE_IT | _COMPANY_WORDS | set(_key(" ".join(SOURCE_URLS)).split("_"))
+    is_for_another = bool(_FOR_ANOTHER.match(sentence.outline, place)) or any(
+        # "Nordea shares are at #". "Sadly, it is at #" names nobody.
+        word[0].isupper() and _key(word) not in known and not re.fullmatch(_NO_NAME, word)
+        and not _ABOUT_IT.fullmatch(word) and not _topic_hint_for(word)
+        for word in re.findall(r"[^\W_]+(?!\w|,)", sentence.outline))
+    is_all_of_it = bool(words) and not is_for_another and words <= known
     is_present_value = (
         is_first and bool(said and said.is_now or is_all_of_it)
         # "Nordea rose, too. Its shares trade at #", after the first amount.
@@ -551,6 +555,12 @@ def _glimpses(
             figure = seen.get(place)
             if guess and not figure and place in values:
                 figure = _as_another_amount(guess, sentence, place, is_first=not found)
+                # "Yesterday it closed at #, up 3%", "it closed at # yesterday, up 3%".
+                beside = sentence.outline.count("~", 0, place) if sentence.outline.startswith(
+                    "~", place + 2) else 0 if sentence.outline.startswith("~") else len(sentence.days)
+                own_day = "".join(sentence.days[beside:beside + 1])
+                if own_day and own_day != VAGUE:
+                    figure = replace(figure, day=own_day)
             found.append((amount, figure))
     return found
 

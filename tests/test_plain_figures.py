@@ -603,7 +603,7 @@ SAID_OF_THE_SHARE = [
     "Yahoo Finance says {}.", "The price per share is {}.", "The latest quote is {}.",
     "Closing price: {}.", "The market price is {}.", "Right now you pay {} a share.",
     "Tallink (TAL1T) is trading at {}.", "The company's shares are at {}.", "It's at {}.",
-    "The verified price is {}.", "Today's price is {}.", "Currently at {}.", "{}. That is not much."]
+    "It remains {}.", "The verified price is {}.", "Today's price is {}.", "Currently at {}.", "{}. That is not much."]
 
 
 @pytest.mark.parametrize("said", SAID_OF_THE_SHARE)
@@ -621,5 +621,22 @@ def test_only_the_share_price_itself_excuses_another_amount(pipeline, said):
     for another in (
             "A ticket costs €0.595.", "Tallink ticket is €0.595.", "It costs €0.595 to park.",
             "Its stock photo costs €0.595.", "Nordea trades at €0.595.", "Nordea's share price is €0.595.",
-            "The ticket price is €0.595.", "€0.595 is what a ticket costs."):
+            "The ticket price is €0.595.", "€0.595 is what a ticket costs.", "Nordea shares are at €0.595.",
+            "Nordea stock closed at €0.595.", "Shares of Nordea are at €0.595."):
         assert check(said.format("€0.65"), another) == [ASK] * 2, another
+
+
+@pytest.mark.parametrize("draft", [
+    "It closed at {} yesterday, up 3%.", "Yesterday it closed at {}, up 3%.", "Yesterday's close was {}, up 3%.",
+    "Tallink shares closed at {} yesterday, up 3%.", "The last close, {} yesterday, was a high."])
+def test_a_guessed_figure_is_of_the_day_beside_its_amount(pipeline, draft):
+    question = "What is the Tallink share price today?"
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.65.")
+    assert pipeline.check_egress(draft.format("€0.60"), user_message=question).skipped
+
+    pipeline.observe_user_message("Actually, the share price of Tallink was €0.595 yesterday.")
+    assert pipeline.check_egress(draft.format("€0.65"), user_message=question).decision == ASK
+    assert pipeline.check_egress(draft.format("€0.595"), user_message=question).skipped
+    # "Since yesterday" is not the day of the amount.
+    assert pipeline.check_egress(
+        "It is €0.595, up 3% since yesterday.", user_message=question).decision == ASK
