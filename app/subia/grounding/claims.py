@@ -155,10 +155,8 @@ _NOT_A_NAME = re.compile(
 )
 # "Bank of China", "Bank of the West", "Banco de Chile".
 _JOINS_NAMES = frozenset("of the de del della der den des di do du la van von für".split())
-# Words a company may be called with or without. Alone they name nobody. They
-# are left out of the name in the key of a belief. Before the change that added
-# these names to the keys, no belief had any, so none is saved under "acme_bv".
-# A word added later has to be taken out of the saved keys too.
+# Words a company may be called with or without. Alone they name nobody. A word
+# can be added: `name_and_form` finds what was saved with it as part of the name.
 _COMPANY_WORDS = frozenset(
     "grupp group as asa ab oy oyj abp plc inc corp corporation ltd limited llc"
     " se sa nv bv ag kg kgaa gmbh lp llp spa holding holdings co company firm stock share".split()
@@ -218,6 +216,14 @@ def full_form(forms: Iterable[str]) -> str:
     if words & _PARTNERSHIPS:
         words &= _PARTNERSHIPS | _OF_SEVERAL_COMPANIES
     return "_".join(sorted(words, key=lambda word: (word not in _OF_SEVERAL_COMPANIES, word)))
+
+
+def name_and_form(saved: str) -> tuple[str, str]:
+    """The name in the key of a belief, read as one in a text is today: "acme"
+    and "bv" for "acme_bv"."""
+    words = saved.split("_")
+    name = "_".join(word for word in words if word not in _COMPANY_WORDS)
+    return (name, full_form(_FORMS.get(word, "") for word in words)) if name else (saved, "")
 
 
 def same_company(one: str, other: str) -> bool:
@@ -721,6 +727,11 @@ _IS_NOT_GIVEN = re.compile(
     r"|\b(?:unavailable|unknown|missing|unclear|pending|unpublished|undisclosed|differ(?:s|ed|ent)?"
     r"|separate|elsewhere|another|(?:higher|lower)(?!\s+than\s+(?!this|that|it\b))))\b", re.IGNORECASE)
 _THE_ONE_GIVEN = re.compile(r"\b(?:this|that|these|those|which|it|such)\b", re.IGNORECASE)
+# "The gross profit is shown", "we use the gross profit", "this gross profit".
+_IS_THE_ONE_GIVEN = re.compile(
+    _THE_ONE_GIVEN.pattern + r"|\b(?:use[sd]?|using|show(?:s|n|ed)?|give[ns]?|gave|quote[sd]?|mean(?:s|t)?"
+    r"|cite[sd]?|list(?:s|ed)?|state[sd]?|report(?:s|ed)?|refer(?:s|red)?|represent(?:s|ed)?"
+    r"|reflect(?:s|ed)?|take[ns]?|took|here|above|below|round(?:ed)?)\b", re.IGNORECASE)
 _CLAUSE_BEGINS = re.compile(     # not in "April 14, 2022"
     r"(,(?!\s*\d{4}\b)|[;()]|\s[–—-]\s|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
     r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
@@ -919,6 +930,9 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
         names_it = _names_the_figure(figure, figure.form, about)
         if names_it and begins_with and _is_of_another_kind(figure, about) and amounts_in(told):
             names_it = False        # "and the adjusted share price was €0.60"
+        if names_it and (begins_with or not after_amount) and (
+                _is_called_another(figure, about) and not _IS_THE_ONE_GIVEN.search(told)):
+            names_it = False        # "gross profit grew rapidly", of a net profit
         of_its_day = _says_which_day(figure, about, bool(verb)) if tells_days else None
         if names_it is None and _is_just_a_time(about):
             if in_a_list is None and not verb:
@@ -1019,6 +1033,15 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
              if topic == figure.topic
              for kind in _kinds(measure) if _A_KIND.fullmatch(kind)}
     return not all(_is_called(figure, kind) for kind in said)
+
+
+def _is_called_another(figure: Figure, text: str) -> bool:
+    """Whether a text names a figure of another kind than the one this figure is
+    called by: "gross profit" for "net profit", but not "adjusted net profit"."""
+    said = {kind for topic, measure, _, _ in _mentions(text)
+            if is_kind_of(figure, topic, measure) for kind in _kinds(measure)}
+    return bool(said and _kinds(figure.measure)) and not any(
+        _is_called(figure, kind) for kind in said)
 
 
 def _is_called(figure: Figure, kind: str) -> bool:

@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
 
+from .claims import full_form, name_and_form
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,7 +34,8 @@ class GroundedBelief:
     @property
     def about(self) -> str:
         """Which figure, and whose: "share_price@porsche"."""
-        return self.topic_key.partition("::")[0]
+        figure, at, whose = self.topic_key.partition("::")[0].partition("@")
+        return f"{figure}{at}{name_and_form(whose)[0]}"
 
     @property
     def day(self) -> str:
@@ -42,7 +45,12 @@ class GroundedBelief:
     @property
     def form(self) -> str:
         """Which company of that name, e.g. "ag". "" when that was not said."""
-        return [*self.topic_key.split("::"), "", ""][2]
+        about, _, form = [*self.topic_key.split("::"), "", ""][:3]
+        return full_form([form, name_and_form(about.partition("@")[2])[1]])
+
+    def is_of(self, subject: str) -> bool:
+        """Whether it is about a company of that name."""
+        return self.about.partition("@")[2] == subject
 
     def is_verified(self, *, min_confidence: float = 0.5) -> bool:
         return (
@@ -103,8 +111,7 @@ class InMemoryBeliefAdapter:
 
     def find_all_of(self, subject: str) -> list[GroundedBelief]:
         return sorted(
-            (b for b in self._by_id.values() if b.status == "ACTIVE"
-             and b.about.partition("@")[2] == subject),
+            (b for b in self._by_id.values() if b.status == "ACTIVE" and b.is_of(subject)),
             key=lambda b: b.formed_at or "", reverse=True,
         )
 
@@ -210,7 +217,7 @@ class Phase2BeliefAdapter:
     def find_all_of(self, subject: str) -> list[GroundedBelief]:
         """The active beliefs about every figure of a company, of any day,
         newest first."""
-        return self._found("find_facts_of", subject)
+        return [belief for belief in self._found("find_facts_of", subject) if belief.is_of(subject)]
 
     def upsert(
         self,
@@ -250,5 +257,6 @@ class Phase2BeliefAdapter:
         if self._store is None:
             raise RuntimeError("no belief store")
         return self._store.replace_facts(
-            subject, lambda facts: choose([self._project(fact) for fact in facts]),
+            subject, lambda facts: choose([
+                belief for belief in map(self._project, facts) if belief.is_of(subject)]),
             value, evidence_sources, confidence)

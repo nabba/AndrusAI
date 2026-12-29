@@ -290,11 +290,14 @@ class BeliefStore:
 
     def find_facts_of(self, whose: str) -> list[Belief]:
         """Return the active facts under every key that names ``whose``, newest
-        first: ``share_price@tallink`` and ``share_price@tallink::2022-04-14``."""
+        first: ``share_price@tallink`` and ``share_price@tallink::2022-04-14``.
+        Also those of longer names, ``share_price@tallink_bv``: only the caller
+        knows whether that is the same one."""
         name = re.sub(r"([!%_])", r"!\1", whose)
         found = self._active_facts("content LIKE %s ESCAPE '!'", f"%@{name}%")
-        return [fact for fact in found if whose == (
-            fact.content.partition(_FACT_SEPARATOR)[0].partition("::")[0].partition("@")[2])]
+        return [fact for fact in found if f"{whose}_" == (
+            fact.content.partition(_FACT_SEPARATOR)[0].partition("::")[0].partition("@")[2]
+            + "_")[:len(whose) + 1]]
 
     @staticmethod
     def _active_facts(condition: str, *values: str) -> list[Belief]:

@@ -680,6 +680,39 @@ def test_only_what_is_known_of_the_company_itself_counts(either_pipeline):
         assert [belief.about for belief in beliefs.find_all_of(whose)] == [f"share_price@{whose}"]
 
 
+@pytest.mark.parametrize("saved, said", [
+    ("acme_bv::2022-04-14", "Acme BV"), ("acme_bv::2022-04-14", "Acme"),
+    ("acme_kg::2022-04-14", "Acme GmbH & Co. KG"), ("acme_foods_llp::2022-04-14", "Acme Foods LLP"),
+    ("acme_bv::2022-04-14::group", "Acme Group BV"),
+])
+def test_a_price_saved_with_the_form_in_the_name_is_found(either_pipeline, saved, said):
+    beliefs = either_pipeline().beliefs
+    beliefs.upsert(f"share_price@{saved}", "85 EUR", [{"source": "user_correction"}], confidence=0.9)
+    wrong = PRICE.format(said, "€80")
+
+    assert either_pipeline().check_egress(wrong).decision == GroundingDecision.BLOCK
+    assert either_pipeline().check_egress(
+        PRICE.format("Acme SE", "€80")).decision == GroundingDecision.ESCALATE
+    _teach(either_pipeline, wrong, "actually it's €86")
+
+    assert [belief.value for belief in beliefs.find_all_of(
+        "acme_foods" if "foods" in saved else "acme")] == ["€86"]
+
+
+@pytest.mark.parametrize("note, clear", [
+    ("Gross profit grew rapidly.", True), ("The adjusted profit was higher.", True),
+    ("The adjusted net profit grew rapidly.", False), ("This is the gross profit.", False),
+    ("The gross profit is shown.", False), ("This gross profit is high.", False),
+])
+def test_a_net_profit_is_not_the_gross_one_of_another_sentence(either_pipeline, note, clear):
+    said = "Tallink net profit was €10 million in Q3 2024. "
+    assert ("NOT SAVED" in _teach(either_pipeline, said + note, "actually it was €12 million")[0]) != clear
+    _teach(either_pipeline, said, "actually it was €12 million")
+
+    assert either_pipeline().check_egress(said + note).decision == (
+        GroundingDecision.BLOCK if clear else GroundingDecision.ESCALATE)
+
+
 def test_a_company_form_in_small_letters_is_one_too(either_pipeline):
     _teach(either_pipeline, PRICE.format("Porsche AG", "€80"), "actually it's €85")
     _teach(either_pipeline, PRICE.format("Porsche se", "€60"), "actually it was €65")
