@@ -188,7 +188,8 @@ _NO_NAME = (r"(?:The|An?|It|Its|This|That|These|Those|Our|Your|My|His|Her|Their|
             r"|Now|Yes|What|Which|Who|How|Both|All|Each|Price|Figure|Value|Parent"
             r"|Subsidiary)")
 _WORD = rf"\b(?!(?:{_KIND}|{_WHAT}|[QH]\d)\b)[^\W\d_a-z][\w&.’']{{0,30}}(?:-[^\W\d_a-z][\w&.’']{{0,30}})*"
-_AND_MORE = r"\ (?:of\ (?:the\ )?|de\ |&\ )?"     # "Bank of America"
+# "Bank of America" and "Acme, Inc."
+_AND_MORE = r"(?:\ (?:of\ (?:the\ )?|de\ |&\ )?|,\ (?=(?i:Inc|LLC|Ltd|Corp|Co|LP|PLC)\b))"
 _NAME = rf"(?!{_NO_NAME}\b){_WORD}(?:{_AND_MORE}{_WORD}){{0,4}}"
 # Anybody types a question in small letters. "AS" is a company form.
 _WORD_ASKED = rf"\b(?!(?:{_KIND}|{_WHAT}|(?!AS\b)(?i:{_NO_NAME}))(?![\w&]))[^\W\d_][\w&.’'-]{{0,30}}"

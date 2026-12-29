@@ -138,7 +138,18 @@ def test_a_reply_names_the_company_that_the_question_means(pipeline):
     assert sorted(_verified(pipeline).values()) == ["€65", "€90"]
 
 
-@pytest.mark.parametrize("name", ["Apple Inc.", "Acme Co. Ltd.", "SoftBank Group Corp.", "Smith & Wesson Brands Inc."])
+@pytest.mark.parametrize("value, wrong, is_clear", [
+    ("€0.60", "€0.60", False), ("€0.6", "€0.60", False), ("€0.60", "0.60 EUR", False),
+    ("€0.60", "€0.65", True), ("€0.60", "€0.595", True), ("€0.65", "$0.65", True)])
+def test_a_correction_that_contradicts_itself_is_not_saved(pipeline, value, wrong, is_clear):
+    pipeline.observe_user_message("Actually, it was €0.71.", prior_response=SAID)
+    learned = pipeline.observe_user_message(f"Actually it was {value}, not {wrong}.", prior_response=SAID)
+
+    assert bool(learned.not_saved) != is_clear
+    assert list(_verified(pipeline).values()) == [value if is_clear else "€0.71"]
+
+
+@pytest.mark.parametrize("name", ["Apple Inc.", "Apple, Inc.", "Acme Co. Ltd.", "SoftBank Group Corp.", "Smith & Wesson Brands Inc."])
 @pytest.mark.parametrize("figure", ["{} EPS", "{} Q3 2024 EPS", "{} EBITDA", "EBITDA of {} (Q3 2024)", "{} Adjusted EPS"])
 def test_the_dot_of_a_company_form_does_not_end_the_sentence(pipeline, name, figure):
     when = "" if "2024" in figure else " in Q3 2024"
@@ -175,7 +186,7 @@ def test_an_amount_of_another_size_or_sign_is_not_saved_after_a_refusal(pipeline
 
 
 @pytest.mark.parametrize("name", [
-    "Bank of New York Mellon Corp.", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer Plc"])
+    "Acme, Inc.", "Bank of New York Mellon Corp.", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer Plc"])
 def test_a_correction_after_a_refusal_works_for_any_name(pipeline, name):
     said = f"The share price of {name} was €70 on {DAY}."
     question = f"What was the share price of {name} on {DAY}?"

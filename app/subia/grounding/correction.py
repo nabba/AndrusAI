@@ -26,7 +26,7 @@ from .claims import (
     sentences_of, without_marks, _DAY, _NAME, _NO_NAME, _topic_hint_for)
 from .notation import (
     CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written, far_apart,
-    is_negative, split_days, today, whole_amount)
+    is_negative, is_same_number, split_days, today, whole_amount)
 from .notation import AMOUNT as _ANY_NUMBER
 from .rewriter import asks_for_all, figure_in, without_notices
 from .source_registry import SourceRegistry
@@ -161,7 +161,10 @@ def _read_correction(message: str) -> Optional[tuple[Said, re.Match]]:
         said = figure_said(match, sentence.days) if match else None
         if found or said is None:
             return None
-        found = said, sentence.amounts[0]
+        value, *wrong = sentence.amounts
+        if any(is_same_number(value[0], amount[0]) for amount in wrong):
+            return None         # "it was €0.60, not €0.60"
+        found = said, value
     return found
 
 

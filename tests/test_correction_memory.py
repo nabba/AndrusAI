@@ -194,7 +194,7 @@ def test_a_dot_in_a_company_name_does_not_end_the_sentence(beliefs, pipeline, co
     report = pipeline().observe_user_message("actually it was €145", prior_response=said)
 
     assert "NOT SAVED" not in str(report)
-    is_plain = company not in ("Apple, Inc.", "Tesco p.l.c.", "Novo Nordisk A/S")
+    is_plain = company not in ("Tesco p.l.c.", "Novo Nordisk A/S")
     for draft in (said, f"{company}'s share price was €150 on April 14, 2022.",
                   f"On April 14, 2022 the share price of {company} was €150."):
         assert pipeline().check_egress(draft).decision == (

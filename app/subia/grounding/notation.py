@@ -272,6 +272,12 @@ def same_amount(one: str, other: str) -> bool | None:
     return None if _any_equal(left | left_too, right | right_too) else False
 
 
+def is_same_number(one: str, other: str) -> bool:
+    """Whether two amounts are, or can be read as, the very same: "€0.6" and "€0.60"."""
+    return len({currency_of(one), currency_of(other)} - {""}) < 2 and bool(
+        set().union(*_readings(one)) & set().union(*_readings(other)))
+
+
 def far_apart(one: str, other: str) -> bool:
     """Whether one amount is more than a thousand times the other. They are
     then no two values of one figure: a total and the profit per share, or
