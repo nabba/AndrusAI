@@ -383,9 +383,9 @@ def transaction() -> Iterator[None]:
     if not p:
         _diag_record_failure("pool_unavailable")
         raise DBUnavailable("control_plane pool is not available")
-    conn = _checkout(p)
-    done = False
+    conn, done = None, False
     try:
+        conn = _checkout(p)
         conn.autocommit = False
         token = _in_transaction.set(conn)
         try:
@@ -398,18 +398,19 @@ def transaction() -> Iterator[None]:
         done = True
     except (psycopg2.InterfaceError, psycopg2.OperationalError):
         # Waiting too long for a lock is one too: the connection is still good.
-        if conn.closed:
+        if conn is None or conn.closed:
             _diag_record_failure("connection_error")
             _reset_pool()
         raise
     finally:
-        try:
-            # Closing it takes back what was not committed. A rollback would
-            # wait for an answer, for minutes if the network is down.
-            p.putconn(conn, close=not done)
-            _diag_record_release()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                # Closing it takes back what was not committed. A rollback would
+                # wait for an answer, for minutes if the network is down.
+                p.putconn(conn, close=not done)
+                _diag_record_release()
+            except Exception:
+                pass
 
 
 def execute_one_required(query: str, params: tuple = ()) -> dict | None:

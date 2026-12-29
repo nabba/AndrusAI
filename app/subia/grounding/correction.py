@@ -381,7 +381,7 @@ def _figure_said(
     if not figure or figure.day.startswith(ABOUT):
         return None
     # After "€0.30 adjusted for the split", "it was €0.40" is adjusted as well.
-    if not says_which_kind(message) and any(
+    if not says_which_kind(message) and _can_be_of(figure, prior_response) and any(
             is_another_later(figure, prior_response, amount)
             for amount in _amounts_said_of(figure, prior_response)):
         return None
@@ -411,10 +411,12 @@ def _amounts_said_of(figure: Figure, answer: str) -> list[re.Match]:
 
 
 def _can_be_of(figure: Figure, text: str) -> bool:
-    """Whether what a text says of a figure can be of the company of this one."""
-    from .claims import forms_of, subjects_in
-    forms = forms_of(figure.subject, text)
-    return figure.subject in (subjects_in(text) or {figure.subject}) and (
+    """Whether what a text says of a figure can be of this one, or a kind of it,
+    and of its company."""
+    from .claims import forms_of, is_kind_of, subjects_in, topics_in
+    forms, topics = forms_of(figure.subject, text), topics_in(text)
+    return (not topics or any(is_kind_of(figure, *topic) for topic in topics)) and (
+        figure.subject in (subjects_in(text) or {figure.subject})) and (
         not forms or any(same_company(figure.form, form) for form in forms))
 
 

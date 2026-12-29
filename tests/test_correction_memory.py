@@ -272,6 +272,9 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     "{} The share price is adjusted for splits.", "{} Prices are adjusted for dividends.",
     "{} Volume was high. The price is an average.", "All prices are adjusted. {}",
     "{} It is adjusted for splits.", "{} Note: Tallink's share price is unadjusted.",
+    "{} This is the adjusted share price.", "{} That is the average Tallink price.",
+    "This is the adjusted one. {}", "{} This refers to the average price.",
+    "{} Based on the adjusted share price.", "{} The source gives the split-adjusted price.",
 ])
 def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, note):
     for correction in "actually it's €0.60", "No, Tallink share price was €0.60 on April 14, 2022.":
@@ -280,6 +283,16 @@ def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, no
 
     for said in SAID, CORRECT:
         assert pipeline().check_egress(note.format(said)).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("kind", ["split-adjusted", "volume-weighted", "median", "intraday"])
+def test_another_kind_of_price_is_not_the_price(beliefs, pipeline, kind):
+    for said in (f"The {kind} Tallink share price was €0.65 on April 14, 2022.",
+                 f"Tallink's {kind} share price was €0.65 on April 14, 2022."):
+        _teach(pipeline, said, "actually it's €0.60")
+        assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+        assert pipeline().check_egress(SAID).decision == GroundingDecision.ESCALATE
+        assert pipeline().check_egress(CORRECT).decision == GroundingDecision.ESCALATE
 
 
 @pytest.mark.parametrize("note", [
@@ -298,6 +311,9 @@ def test_a_note_about_something_else_changes_nothing(beliefs, pipeline, note):
     ("Acme Corp", "Acme Co", False), ("Acme Corp", "Acme Stock Co., Ltd.", False),
     ("Acme Corp", "Acme (Holdings) Ltd", False), ("Acme AG", "Acme & Co. KG", False),
     ("Acme Ltd", "Acme Co. Ltd.", True), ("Acme Company", "Acme Co.", True),
+    ("Acme Co. Ltd.", "Acme & Co. KG", False), ("Acme Co. Ltd.", "Acme Co. Inc.", False),
+    ("Acme GmbH", "Acme GmbH & Co. KG", False), ("Acme GmbH & Co. KG", "Acme KG", True),
+    ("Acme Co.", "Acme Co. Ltd.", True),
     ("Acme Corp", "Acme company", True),
     ("SoftBank Corp.", "SoftBank Group", False), ("SoftBank Group", "SoftBank Corp.", False),
     ("Porsche AG", "Porsche SE", False), ("Tallink Grupp AS", "Tallink", True),
@@ -514,6 +530,15 @@ def test_what_the_answer_says_of_another_company_does_not_count(beliefs, pipelin
             pipeline, said, "No, the Porsche AG share price was €85 on April 14, 2022.")[0]
         assert "NOT SAVED" in _teach(
             pipeline, said, "No, the Porsche SE share price was €65 on April 14, 2022.")[0]
+    for answer, correction in (
+        ("Porsche AG share price was €80 adjusted for splits on April 14, 2022.",
+         "No, the Porsche SE share price was €65 on April 14, 2022."),
+        ("Porsche AG net profit was €10 million in Q3 2024, adjusted for one-offs.",
+         "No, Porsche AG revenue was €65 million in Q3 2024."),
+    ):
+        assert "NOT SAVED" not in _teach(pipeline, answer, correction)[0]
+        same = correction.replace("SE", "AG").replace("revenue", "profit")
+        assert "NOT SAVED" in _teach(pipeline, answer, same)[0]
     profits = ("Tallink net profit was €10 million in Q3 2024."
                " Nordea net profit was €0.20 per share in Q3 2024.")
     assert "NOT SAVED" not in _teach(
@@ -792,6 +817,21 @@ def test_a_transaction_with_a_failed_query_changes_nothing(connections, swallowe
     assert [connection.asked for connection in made] == [
         ["one", "wrong"], ["three alone"]]
     assert back == made and [connection.closed for connection in made] == [1, 0]
+
+
+def test_a_connection_that_cannot_be_used_restarts_the_pool(connections, monkeypatch):
+    restarts: list = []
+    monkeypatch.setattr(db, "_reset_pool", lambda: restarts.append(1))
+    monkeypatch.setattr(_Connection, "autocommit", property(lambda _: True, _unusable), raising=False)
+    with pytest.raises(_ConnectionLost):
+        with db.transaction():
+            raise AssertionError("not reached")
+    assert restarts == [1]
+
+
+def _unusable(connection: _Connection, _value: bool) -> None:
+    if hasattr(connection, "status"):       # not while it is being made
+        raise _ConnectionLost("closed")
 
 
 @pytest.mark.parametrize("closed", [0, 2])

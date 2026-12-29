@@ -117,7 +117,11 @@ class Figure:
     is_sure: bool = True    # False for "€0.65 adjusted": it may be another figure
 
 
-_QUALIFIER = (r"(?:net|gross|operating|adjusted|unadjusted|pre-tax|average|highest|lowest"
+# With what is joined to them: "split-adjusted", "non-operating".
+_QUALIFIER = (r"(?:[^\W\d_]+-)*"
+              r"(?:net|gross|operating|adjusted|unadjusted|(?:pre|post|before|after)-tax|average|highest|lowest"
+              r"|weighted|median|minimum|maximum|intraday|pre-market|after-hours|diluted"
+              r"|underlying|comparable|normali[sz]ed|attributable"
               r"|record|opening|target|estimated|expected|forecast|consensus"
               r"|quarterly|annual|yearly|monthly)")
 _IS_QUALIFIER = re.compile(_QUALIFIER, re.IGNORECASE)
@@ -142,6 +146,7 @@ _NOT_A_NAME = re.compile(
         |current|currently|historical|historically|latest|last|closing|real|actual|correct|right|old|new
         |yesterday|today|day|week|month|quarter|half|year|period
         |however|meanwhile|also|then|so|yes|hi|hello|ok|sorry|correction|source
+        |based|using|here|note|all
         |january|february|march|april|may|june|july|august|september|october|november|december
         |[qh]?\d+
     )""",
@@ -163,6 +168,8 @@ _FORMS = {"grupp": "group", "holdings": "holding", "corporation": "corp",
               " ag kg kgaa gmbh spa").split()}
 # The rest are legal forms.
 _OF_SEVERAL_COMPANIES = frozenset({"group", "holding"})
+# In "Acme GmbH & Co. KG" the rest is what its partner is: "Acme GmbH" is another.
+_PARTNERSHIPS = frozenset({"kg", "kgaa", "lp", "llp"})
 
 
 # "Tallink as of April", "Tallink limited its losses". In small letters "as" is
@@ -204,18 +211,21 @@ def forms_of(subject: str, text: str) -> set[str]:
 def full_form(forms: Iterable[str]) -> str:
     """All that is known of the form of one company: "group_as"."""
     words = {word for form in forms for word in form.split("_") if word}
+    if words & _PARTNERSHIPS:
+        words &= _PARTNERSHIPS | _OF_SEVERAL_COMPANIES
     return "_".join(sorted(words, key=lambda word: (word not in _OF_SEVERAL_COMPANIES, word)))
 
 
 def same_company(one: str, other: str) -> bool:
-    """Whether two forms can be of one company. Without one it can be any, but
-    "SoftBank Group Corp." is not "SoftBank Corp."."""
+    """Whether two forms can be of one company. Without one it can be any, and
+    "Acme Co." can be "Acme Co. Ltd.", but "Acme Co. Inc." is not, and "SoftBank
+    Group Corp." is not "SoftBank Corp."."""
     if not (one and other):
         return True
     words, others = set(one.split("_")), set(other.split("_"))
     legal, other_legal = words - _OF_SEVERAL_COMPANIES, others - _OF_SEVERAL_COMPANIES
     return words - legal == others - other_legal and (
-        not (legal and other_legal) or not legal.isdisjoint(other_legal))
+        legal <= other_legal or other_legal <= legal)
 
 
 def is_one_company(forms: Iterable[str]) -> bool:
@@ -253,7 +263,7 @@ def _starts_a_sentence(text: str, name_before: str) -> bool:
     if not following:
         return False
     text = text.strip()
-    if (re.match(r"[QH][1-4]\b", text) or _IS_QUALIFIER.match(text)
+    if (re.match(r"[QH][1-4]\b", text) or _IS_QUALIFIER.fullmatch(following[1])
             or following[1].lower() in _COMPANY_WORDS
             or any(pattern.match(text) for pattern, _ in _TOPIC_HINTS)):
         return False        # "Apple Inc. Share Price", "Co. Ltd."
@@ -663,19 +673,24 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
 # "€0.30, with average volume", "after tax changes" or "above the average".
 _AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using|and|or|but"
             r"|while|when|where|once|if|with|though|although|because|since|also|only|just|it|them"
+            r"|(?:show|give|use|mean|represent|reflect|quote|cite|take)s?|refers?\s+to|here"
             r"|\w+ed)\s+)"
             r"(?:(?:an?|the|its|their)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
             r"average")
 _NOT_OF_A_NOUN = (
     r"\b(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
-    r"|and|or|but|while|when|with|basis|terms|figures?|prices?|values?|clos(?:e|ing)"
+    r"|and|or|but|while|when|with|basis|terms|(?:(?!(?:and|or|but)\b)[\w’'-]+\s+){0,2}"
+    r"(?:figure|price|value|one|quote)s?|clos(?:e|ing)"
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
 _KIND_SAID_LATER = re.compile(
     r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross)"
     + _NOT_OF_A_NOUN, re.IGNORECASE)
 _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
+_A_KIND = re.compile(
+    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross|average)\b",
+    re.IGNORECASE)
 _CLAUSE_BEGINS = re.compile(     # not in "April 14, 2022"
     r"(,(?!\s*\d{4}\b)|[;()]|\s[–—-]\s|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
     r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
@@ -705,13 +720,11 @@ _ADJUSTED_FOR = re.compile(r"\b(?:adjusted\s+for|net\s+of)\s+(?:the\s+)?[\w-]+",
 
 @lru_cache(maxsize=4096)
 def _names_the_figure(figure: Figure, form: str, text: str) -> Optional[bool]:
-    """Whether a text names this figure, "the share price", or another one,
-    "the share price of Nordea". None when it names no figure. The form is that
-    of the figure, which alone does not tell two of them apart."""
+    """Whether a text names this figure or a kind of it, "the adjusted share
+    price", or another one, "the share price of Nordea". None when it names no
+    figure. The form is there because figures that differ only in it are equal."""
     text = _ADJUSTED_FOR.sub(" ", text)     # "for inflation", "for earnings"
-    named = [topic == figure.topic
-             and _kinds(measure) <= _kinds(figure.measure)
-             and (topic == "share_price" or not _which(measure).isdisjoint(_which(figure.measure)))
+    named = [is_kind_of(figure, topic, measure)
              and _name(before, after, False) in ("", figure.subject)
              for topic, measure, before, after in _mentions(text)]
     if not named:
@@ -719,6 +732,12 @@ def _names_the_figure(figure: Figure, form: str, text: str) -> Optional[bool]:
     forms = forms_of(figure.subject, text)
     return any(named) and (
         not forms or any(same_company(form, other) for other in forms))
+
+
+def is_kind_of(figure: Figure, topic: str, measure: str) -> bool:
+    """Whether it is that figure or a kind of it, such as an adjusted price."""
+    return topic == figure.topic and (
+        topic == "share_price" or not _which(measure).isdisjoint(_which(figure.measure)))
 
 
 def _kinds(measure: str) -> set[str]:
@@ -745,6 +764,8 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
         verb = _ITS_VERB.match(told)
         about = verb[1] if verb else told
         names_it = _names_the_figure(figure, figure.form, about)
+        if names_it and begins_with and _is_of_another_kind(figure, about) and amounts_in(told):
+            names_it = False        # "and the adjusted share price was €0.60"
         if names_it is not None:
             last_named = names_it
         follows_amount = after_amount and not begins_with
@@ -761,7 +782,7 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
             is_kept = bool(_THE_FIGURE.search(about)
                            or last_named and _WHAT_WAS_LAST_NAMED.search(about))
             of_it = is_kept if verb or not after_amount else of_it
-        if is_kept or _CHANGED_IT.search(told):
+        if is_kept or names_it is not False and _CHANGED_IT.search(told):
             kept += [begins_with, told]
     return " ".join(kept).strip()
 
@@ -815,7 +836,7 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
         said.add("average")
     # "Which is the adjusted share price".
     said |= {kind for topic, measure, _, _ in _mentions(text) if topic == figure.topic
-             for kind in _kinds(measure) if _KIND_SAID_LATER.fullmatch(kind) or kind == "average"}
+             for kind in _kinds(measure) if _A_KIND.fullmatch(kind)}
     return any(f"_{kind}_" not in f"_{figure.measure}_" for kind in said)
 
 
@@ -824,8 +845,7 @@ def _said_of_a_kind(text: str) -> list[tuple[str, bool]]:
     """The sentences that say what kind of a figure something is, and give no
     amount. And whether they name a figure."""
     return [(sentence, bool(topics_in(sentence))) for sentence in _SENTENCE_END.split(text)
-            if (_KIND_SAID_LATER.search(sentence) or _AVERAGE_SAID_LATER.search(sentence))
-            and not amounts_in(sentence)]
+            if _A_KIND.search(sentence) and not amounts_in(sentence)]
 
 
 def _sentence_at(text: str, position: int) -> str:
