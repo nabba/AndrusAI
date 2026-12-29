@@ -229,12 +229,21 @@ _NAMED_FIGURE = re.compile(rf"{FIGURE}(?:,?\ {_DAY})?", re.VERBOSE)
 # For a sentence that is not plain: "Tallink (TAL1T) share price".
 _FIGURE_INSIDE = re.compile(
     rf"(?<!\w){_figure_shape(_NAME, r'(?:\([^()#~]{1,40}\)(?:[\'’]s)?\ )?')}(?!\w|\ target\b)", re.VERBOSE)
-# "It is #", "trades at about #", "a price of #": what it is said to be. Not in
+# "It is #", "trades at #", "a price of #": what it is said to be. Not in
 # "it is below #", "it rose #", "it is no longer #" and "the # I gave was wrong".
 _GIVEN_AS_IT = re.compile(
-    rf"""(?:^|[,;:=(–—-]\ ?|(?:\b(?:is|are|was|were|would\ be|at|of|to|costs?|reached|hit|{_WHAT})|['’]s|~)\ )
-    (?:(?:about|around|approximately|roughly|nearly|almost|exactly|only|just|still|~)\ ){{0,2}}$""",
-    re.IGNORECASE | re.VERBOSE)
+    rf"""(?:^|[,;:=(→–—-]\ ?|(?:\b(?:is|are|was|were|at|of|to|costs?|{_WHAT})|['’]s|~)\ )
+    (?:(?:exactly|only|just|still|~)\ ){{0,2}}$""", re.IGNORECASE | re.VERBOSE)
+# "It remains #", "the share price equals #": nearly all that can stand between.
+_SAID_OF_IT = re.compile(
+    r"""(?:\ (?!(?:below|above|under|over|beneath|than|least|most|between|by|from|up|down|about|around
+              |approximately|roughly|nearly|almost|not|never|no|cannot|\w+n['’]t|can|could|may|might|will
+              |shall|expected|likely|forecast|estimated|used|once|previously|earlier|formerly|if|when
+              |before|after|until|while|and|or|but|that|which|must(?!\ be)|nears|neared
+              |(?:ris|rose|f[ae]ll|gain|los|drop|climb|jump|sli|surg|add|shed|mov|chang|recover|exceed
+                 |top|beat|pass|cross|approach|need|depend|averag|var|differ)\w*)\b)
+       [\w.’'~]+){1,4}\ """, re.IGNORECASE | re.VERBOSE)
+_IT = re.compile(_NOT_NAMED)
 _DENIED = re.compile(
     r"(?:\b(?:not|never|no longer)|n['’]t)(?: ~)?"
     r"(?: (?:yet|trading|standing|quoted|priced|valued))?(?: \w+)? $", re.IGNORECASE)
@@ -490,10 +499,12 @@ def _glimpses(
         said = figure_said(plain, []) if plain else None
         is_answer = bool(said and said.is_now and said.figure.can_be(asked))
         places = [place.start() for place in re.finditer("#", sentence.outline)]
+        names = [*_IT.finditer(sentence.outline, 0, 40), *_FIGURE_INSIDE.finditer(sentence.outline)]
         values = [place for place in places if not _NOT_SAID.match(sentence.outline)
-                  and _GIVEN_AS_IT.search(sentence.outline, max(0, place - 40), place)
-                  and not _DENIED.search(sentence.outline, max(0, place - 40), place)
-                  and not _CALLED_WRONG.match(sentence.outline, place)]
+                  and not _CALLED_WRONG.match(sentence.outline, place)
+                  and (_GIVEN_AS_IT.search(sentence.outline, max(0, place - 40), place)
+                       and not _DENIED.search(sentence.outline, max(0, place - 40), place)
+                       or any(_SAID_OF_IT.fullmatch(sentence.outline, name.end(), place) for name in names))]
         seen: dict[int, Figure] = {}
         named, start = _figures_inside(sentence), 0
         for number, (match, figure) in enumerate(named):

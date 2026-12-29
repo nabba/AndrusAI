@@ -318,7 +318,9 @@ def test_a_wrong_answer_is_held_back_whatever_is_said_beside_it(pipeline, draft,
     "{} is the Tallink share price.", "{} – that's the Tallink share price today.",
     "Tallink's share price trades at {}.", "The latest Tallink share price I found is {}.",
     "The Tallink share price today would be {}.", "Tallink's stock price today, {}, is lower than expected.",
-    "The Tallink share price: roughly {}", "The Tallink share price trades at {}, up from €0.595."])
+    "The Tallink share price remains {}.", "The Tallink share price equals {}.",
+    "The Tallink share price turns out to be {}.", "The Tallink share price is near {}.",
+    "The Tallink share price rose to {} today.", "The Tallink share price trades at {}, up from €0.595."])
 def test_a_wrong_figure_in_other_words_ends_in_a_question(pipeline, draft, question):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
 
@@ -343,7 +345,7 @@ def test_a_comparison_with_another_year_does_not_hide_a_wrong_figure(pipeline, r
 
 
 @pytest.mark.parametrize("draft", [
-    "It is about {}.", "It's currently trading at {}.", "Tallink shares trade at {}.",
+    "It remains {}.", "It's currently trading at {}.", "Tallink shares trade at {}.",
     "I looked it up and it is {}.", "The price per share is {}."])
 def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
@@ -393,6 +395,7 @@ def test_a_name_that_the_answer_gives_to_two_companies_is_unclear(pipeline, said
     "The Tallink share price is below €0.65.", "The Tallink share price is at least €0.50.",
     "The Tallink share price is between €0.55 and €0.65.", "The Tallink share price cannot be €0.65.",
     "The Tallink share price rose €0.05.", "The Tallink share price dropped below €0.65.",
+    "The Tallink share price is about €0.65.", "The Tallink share price will be €0.65.",
     "The Tallink share price must stay above €0.50 for the bonus.", "Is the Tallink share price €0.65?",
     "If the Tallink share price is €0.65, you pay €65 for 100."])
 @pytest.mark.parametrize("question", ["", "What is the Tallink share price today?"])
