@@ -367,11 +367,59 @@ def test_two_servers_can_correct_one_company_at_once(
         PRICE.format("Porsche AG", left[0].value)).decision == GroundingDecision.ALLOW
 
 
+@pytest.mark.parametrize("companies", [("Porsche", "Porsche AG"), ("Porsche AG", "Porsche")])
+def test_the_newest_of_two_corrections_stays(either_pipeline, monkeypatch, companies):
+    """The older one learns only after both are stored that it is one company."""
+    first, second = companies
+    one = either_pipeline()
+    store, other = one.beliefs.upsert, [PRICE.format(second, "€81")]
+
+    def upsert(*what: Any, **how: Any) -> GroundedBelief:
+        stored = store(*what, **how)
+        if other:
+            _teach(either_pipeline, other.pop(), "actually it's €85")
+        return stored
+
+    monkeypatch.setattr(one.beliefs, "upsert", upsert)
+    one.observe_user_message("actually it's €86", prior_response=PRICE.format(first, "€81"))
+
+    assert [(belief.form, belief.value) for belief in
+            either_pipeline().beliefs.find_all_days("share_price@porsche")] == [("ag", "€85")]
+
+
+@pytest.mark.parametrize("known, other", [
+    ("Acme AB", "AS Acme"), ("AB Acme", "Acme AS"), ("AS Acme", "AB Acme"),
+    ("Acme Group AB", "AS Acme Group"),
+])
+def test_a_company_form_can_stand_before_the_name(either_pipeline, known, other):
+    _teach(either_pipeline, PRICE.format(known, "€80"), "actually it's €85")
+
+    for value in "€85", "€70":
+        assert either_pipeline().check_egress(
+            PRICE.format(other, value)).decision == GroundingDecision.ESCALATE
+    form, *name = known.split()
+    turned = " ".join([*name, form])
+    assert either_pipeline().check_egress(
+        PRICE.format(turned, "€70")).decision == GroundingDecision.BLOCK
+
+
+def test_as_before_a_name_is_mostly_a_word(either_pipeline):
+    _teach(either_pipeline, PRICE.format("Acme AB", "€80"), "actually it's €85")
+
+    for said in "As Acme", "Fell again, as Acme", "While limited Acme":
+        assert either_pipeline().check_egress(
+            PRICE.format(said, "€70")).decision == GroundingDecision.BLOCK
+
+
 def test_what_the_answer_says_of_another_company_does_not_count(beliefs, pipeline):
     other = "Nordea share price was €9 adjusted for the split on April 14, 2022."
     for said in f"{SAID} {other}", f"{other} {SAID}":
         assert "NOT SAVED" not in _teach(
             pipeline, said, "No, Tallink share price was €0.60 on April 14, 2022.")[0]
+    porsche = "{} {} adjusted for the split.".format(
+        PRICE.format("Porsche AG", "€80"), PRICE.format("Porsche SE", "€60").rstrip("."))
+    assert "NOT SAVED" not in _teach(
+        pipeline, porsche, "No, the Porsche AG share price was €85 on April 14, 2022.")[0]
     profits = ("Tallink net profit was €10 million in Q3 2024."
                " Nordea net profit was €0.20 per share in Q3 2024.")
     assert "NOT SAVED" not in _teach(

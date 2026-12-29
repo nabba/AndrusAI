@@ -180,8 +180,9 @@ class BeliefStore:
         return belief
 
     def save_fact(self, key: str, value: str, evidence: list[dict],
-                  confidence: float) -> Belief:
-        """Store one fact under an exact key. Raises when it was not stored."""
+                  confidence: float, formed_at: str = "") -> Belief:
+        """Store one fact under an exact key, formed now or at the time given.
+        Raises when it was not stored."""
         from app.control_plane.db import execute_required
 
         belief = Belief(
@@ -190,6 +191,8 @@ class BeliefStore:
             confidence=max(0.0, min(1.0, confidence)),
             evidence_sources=list(evidence),
         )
+        if formed_at:
+            belief.formed_at = datetime.fromisoformat(formed_at)
         try:
             from app.memory.chromadb_manager import embed
             belief.content_embedding = embed(belief.content[:500])
@@ -235,7 +238,7 @@ class BeliefStore:
             FROM beliefs
             WHERE belief_status = 'ACTIVE' AND domain = %s
               AND ({" OR ".join(["substr(content, 1, length(%s)) = %s"] * len(starts))})
-            ORDER BY formed_at DESC
+            ORDER BY formed_at DESC, belief_id DESC
             """,
             (FACT_DOMAIN, *(part for start in starts for part in (start, start))),
             fetch=True,

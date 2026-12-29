@@ -168,17 +168,27 @@ _ALSO_A_WORD = re.compile(
     r"|all|any|some|more|new)\b|incorporated\s+in\b|holdings?\s+(?:in|of)\b")
 
 
+# Before a name: "As Tallink share price was ...", "limited Tallink losses".
+_ONLY_A_WORD_BEFORE = re.compile(r"As|as|limited|holdings?|incorporated")
+
+
 def forms_of(subject: str, text: str) -> set[str]:
-    """What follows the name of a company in a text: "group_as" for "Tallink
-    Grupp AS". One entry for every way it is written there."""
+    """What stands next to the name of a company in a text: "group_as" for
+    "Tallink Grupp AS" and "AS Tallink Grupp". One entry for every way it is
+    written there."""
     name = r"[\s-]+".join(map(re.escape, subject.split("_")))
+    a_form = f"(?:{'|'.join(_FORMS)})"
     found = set()
-    for match in re.finditer(rf"\b{name}((?:\s+(?:{'|'.join(_FORMS)})\b)+)", text, re.IGNORECASE):
+    for match in re.finditer(
+            rf"\b(?P<first>(?:{a_form}\s+){{0,3}}){name}\b(?P<last>(?:\s+{a_form}\b)*)",
+            text, re.IGNORECASE):
         after = re.sub(r"\s*(?:(?:the|an?|its)\s+)?", "", text[match.end():], count=1)
         about_a_figure = any(pattern.match(after) for pattern, _ in _TOPIC_HINTS)
         words = takewhile(lambda word: about_a_figure or not _ALSO_A_WORD.match(
-            text, match.start(1) + word.start()), re.finditer(r"\S+", match[1]))
-        found.add(full_form(_FORMS[word[0].lower()] for word in words))
+            text, match.start("last") + word.start()), re.finditer(r"\S+", match["last"]))
+        found.add(full_form(_FORMS[word.lower()] for word in [
+            *(word for word in match["first"].split() if not _ONLY_A_WORD_BEFORE.fullmatch(word)),
+            *(word[0] for word in words)]))
     return found - {""}
 
 

@@ -58,7 +58,10 @@ class BeliefAdapter(Protocol):
         evidence_sources: list,
         *,
         confidence: float = 0.7,
-    ) -> GroundedBelief: ...
+        formed_at: str = "",
+    ) -> GroundedBelief:
+        """Save a belief, formed now or at the time given."""
+        ...
     def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool: ...
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int: ...
 
@@ -85,8 +88,12 @@ class InMemoryBeliefAdapter:
         return sorted(
             (b for b in self._by_id.values() if b.status == "ACTIVE"
              and b.topic_key.partition("::")[0] == about),
-            key=lambda b: b.formed_at or "", reverse=True,
+            key=self._age, reverse=True,
         )
+
+    @staticmethod
+    def _age(belief: GroundedBelief) -> tuple[str, str]:
+        return belief.formed_at, belief.belief_id
 
     def upsert(
         self,
@@ -95,6 +102,7 @@ class InMemoryBeliefAdapter:
         evidence_sources: list,
         *,
         confidence: float = 0.7,
+        formed_at: str = "",
     ) -> GroundedBelief:
         import uuid
         bid = str(uuid.uuid4())
@@ -105,7 +113,7 @@ class InMemoryBeliefAdapter:
             evidence_sources=list(evidence_sources),
             confidence=confidence,
             status="ACTIVE",
-            formed_at=datetime.now(timezone.utc).isoformat(),
+            formed_at=formed_at or datetime.now(timezone.utc).isoformat(),
         )
         self._by_id[bid] = b
         self._by_key.setdefault(topic_key, []).append(bid)
@@ -119,15 +127,12 @@ class InMemoryBeliefAdapter:
         return True
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
-        n = 0
-        for bid in list(self._by_key.get(topic_key, [])):
-            if bid == surviving_id:
-                continue
-            b = self._by_id.get(bid)
-            if b and b.status == "ACTIVE":
-                b.status = "SUPERSEDED"
-                n += 1
-        return n
+        """Mark all beliefs under this key but the newest as replaced."""
+        active = sorted((b for bid in self._by_key.get(topic_key, [])
+                         if (b := self._by_id[bid]).status == "ACTIVE"), key=self._age)
+        for older in active[:-1]:
+            older.status = "SUPERSEDED"
+        return len(active[:-1])
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -189,12 +194,13 @@ class Phase2BeliefAdapter:
         evidence_sources: list,
         *,
         confidence: float = 0.7,
+        formed_at: str = "",
     ) -> GroundedBelief:
         """Save a belief. Raises when it was not stored."""
         if self._store is None:
             raise RuntimeError("no belief store")
         return self._project(self._store.save_fact(
-            topic_key, value, evidence_sources, confidence,
+            topic_key, value, evidence_sources, confidence, formed_at,
         ))
 
     def retract(self, belief_id: str, reason: str, *, replaced_by: str = "") -> bool:

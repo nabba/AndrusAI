@@ -393,14 +393,15 @@ def _figure_said(
 
 def _amounts_said_of(figure: Figure, answer: str) -> list[re.Match]:
     """The amounts in an answer that are given for a figure. A single one is."""
-    from .claims import _sentence_at, subjects_in, topics_in
+    from .claims import _sentence_at, forms_of, subjects_in, topics_in
     amounts = amounts_in(answer)
     if len(amounts) == 1:
         return amounts
     sentences = [_sentence_at(answer, amount.start()) for amount in amounts]
     of_it = {sentence for sentence in set(sentences)
              if (figure.topic, figure.measure) in topics_in(sentence)
-             and figure.subject in (subjects_in(sentence) or {figure.subject})}
+             and figure.subject in (subjects_in(sentence) or {figure.subject})
+             and same_company(figure.form, full_form(forms_of(figure.subject, sentence)))}
     return [amount for amount, sentence in zip(amounts, sentences) if sentence in of_it]
 
 
@@ -548,12 +549,12 @@ class CorrectionCapture:
 
     # ── Persistence (synchronous, idempotent) ───────────────────────
     def _save(self, claim: FactualClaim, evidence: list, report: dict) -> None:
-        """Store a value under all that is known of the name of its company, and
-        withdraw what it replaces.
+        """Store a value, and leave a single one for its company and day: the
+        newest, under all that is known of the name of the company.
 
         While "Porsche" is being stored, another session, perhaps on another
-        server, can store "Porsche AG". Each looks again after it has stored, so
-        at least one of them sees both."""
+        server, can store "Porsche AG". Each looks after it has stored, so at
+        least one of them sees both."""
         from .evidence import beliefs_about, topic_key_for
         stored = None
         for _ in range(_LOOKS):
@@ -566,21 +567,26 @@ class CorrectionCapture:
             # "Porsche" is "Porsche AG", if that is the only one known.
             claim.form = full_form([claim.form, *(belief.form for belief in known)])
             key = topic_key_for(claim)
-            is_new = not stored or stored.topic_key != key
-            if is_new:
-                stored = self._beliefs.upsert(
+            if not stored:
+                stored = newest = self._beliefs.upsert(
                     key, claim.normalized_value, evidence, confidence=0.9)
                 report["belief_upserted"] = True
-                # Asymmetric confirmation: supersede prior beliefs on same topic
-                report["beliefs_superseded"] += self._beliefs.supersede_others(
-                    key, stored.belief_id, reason="user_correction")
-            # What was stored before more of its name was known.
+                continue
+            of_the_day = [belief for belief in known if belief.day == stored.day]
+            newest = next(iter(of_the_day), newest)
+            has_its_name = newest.topic_key == key
+            if not has_its_name:
+                newest = self._beliefs.upsert(
+                    key, newest.value, newest.evidence_sources,
+                    confidence=newest.confidence, formed_at=newest.formed_at)
+            # Asymmetric confirmation: supersede prior beliefs on same topic
+            report["beliefs_superseded"] += self._beliefs.supersede_others(
+                key, newest.belief_id, reason="user_correction")
             report["beliefs_superseded"] += sum(
                 self._beliefs.retract(older.belief_id, "user_correction",
-                                      replaced_by=stored.belief_id)
-                for older in known
-                if older.day == stored.day and older.topic_key != key)
-            if not is_new:
+                                      replaced_by=newest.belief_id)
+                for older in of_the_day if older.topic_key != key)
+            if has_its_name:
                 return
 
     def persist(
