@@ -228,12 +228,18 @@ _QUESTION = re.compile(
 _NAMED_FIGURE = re.compile(rf"{FIGURE}(?:,?\ {_DAY})?", re.VERBOSE)
 # For a sentence that is not plain: "Tallink (TAL1T) share price".
 _FIGURE_INSIDE = re.compile(
-    rf"(?<!\w){_figure_shape(_NAME, r'(?:\([^()#~]{1,40}\)(?:[\'’]s)?\ )?')}(?!\w)", re.VERBOSE)
-# "It fell by #", "it is not #", "the # I gave was wrong": not what it is.
-_NOT_ITS_VALUE = re.compile(
-    r"(?:\b(?:by|from|up|down|will be)|(?:\b(?:not|never|no longer)|n['’]t)(?: ~)?"
-    r"(?: (?:trading|standing|quoted|priced|valued))?(?: \w+)?) $", re.IGNORECASE)
-_CALLED_WRONG = re.compile(r"#(?: I \w+)? (?:is|was) (?:wrong|incorrect|not (?:correct|right))\b")
+    rf"(?<!\w){_figure_shape(_NAME, r'(?:\([^()#~]{1,40}\)(?:[\'’]s)?\ )?')}(?!\w|\ target\b)", re.VERBOSE)
+# "It is #", "trades at about #", "a price of #": what it is said to be. Not in
+# "it is below #", "it rose #", "it is no longer #" and "the # I gave was wrong".
+_GIVEN_AS_IT = re.compile(
+    rf"""(?:^|[,;:=(–—-]\ ?|(?:\b(?:is|are|was|were|would\ be|at|of|to|costs?|reached|hit|{_WHAT})|['’]s|~)\ )
+    (?:(?:about|around|approximately|roughly|nearly|almost|exactly|only|just|still|~)\ ){{0,2}}$""",
+    re.IGNORECASE | re.VERBOSE)
+_DENIED = re.compile(
+    r"(?:\b(?:not|never|no longer)|n['’]t)(?: ~)?"
+    r"(?: (?:yet|trading|standing|quoted|priced|valued))?(?: \w+)? $", re.IGNORECASE)
+_CALLED_WRONG = re.compile(r"#(?: I \w+)? (?:is|was)(?: wrong| incorrect| not|n['’]t)\b")
+_NOT_SAID = re.compile(r"if\b|.*\?$", re.IGNORECASE)
 # These say nothing about a figure.
 HARMLESS = re.compile(rf"""
     (?:(?i:hi|hello|hey|thanks|thank\ you|sure|yes|ok|okay|of\ course|got\ it|noted|sorry
@@ -484,8 +490,10 @@ def _glimpses(
         said = figure_said(plain, []) if plain else None
         is_answer = bool(said and said.is_now and said.figure.can_be(asked))
         places = [place.start() for place in re.finditer("#", sentence.outline)]
-        values = [place for place in places if not (
-            _NOT_ITS_VALUE.search(sentence.outline, max(0, place - 40), place) or _CALLED_WRONG.match(sentence.outline, place))]
+        values = [place for place in places if not _NOT_SAID.match(sentence.outline)
+                  and _GIVEN_AS_IT.search(sentence.outline, max(0, place - 40), place)
+                  and not _DENIED.search(sentence.outline, max(0, place - 40), place)
+                  and not _CALLED_WRONG.match(sentence.outline, place)]
         seen: dict[int, Figure] = {}
         named, start = _figures_inside(sentence), 0
         for number, (match, figure) in enumerate(named):

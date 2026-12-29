@@ -389,7 +389,12 @@ def test_a_name_that_the_answer_gives_to_two_companies_is_unclear(pipeline, said
     "It opened at €0.58 and now trades at €0.595.", "Nordea trades at €9.10. Tallink trades at €0.595.",
     "Unlike Tallink, Nordea trades at €9.10. The price of Tallink shares is €0.595.",
     "The Tallink share price is not trading at €0.65.", "The Tallink share price is NOT €0.65.",
-    "The Tallink share price isn't currently trading at €0.65."])
+    "The Tallink share price isn't currently trading at €0.65.", "€0.65 is not the Tallink share price.",
+    "The Tallink share price is below €0.65.", "The Tallink share price is at least €0.50.",
+    "The Tallink share price is between €0.55 and €0.65.", "The Tallink share price cannot be €0.65.",
+    "The Tallink share price rose €0.05.", "The Tallink share price dropped below €0.65.",
+    "The Tallink share price must stay above €0.50 for the bonus.", "Is the Tallink share price €0.65?",
+    "If the Tallink share price is €0.65, you pay €65 for 100."])
 @pytest.mark.parametrize("question", ["", "What is the Tallink share price today?"])
 def test_a_change_or_a_withdrawn_figure_is_no_claim(pipeline, draft, question):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
