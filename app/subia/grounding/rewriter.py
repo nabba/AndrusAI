@@ -15,11 +15,12 @@ is derived strictly from the EvidenceCheck.
 from __future__ import annotations
 
 import re
+from calendar import month_name
 from dataclasses import dataclass
 from typing import Optional
 
-from .claims import named
-from .evidence import EvidenceCheck, GroundingDecision, GroundingVerdict
+from .claims import FactualClaim, is_dated, named
+from .evidence import EvidenceCheck, GroundingDecision, GroundingVerdict, day_of
 
 
 @dataclass
@@ -90,8 +91,7 @@ def _render_block(check: EvidenceCheck) -> str:
         if s
     )[:200]
     # Say which date the value is for: the draft may be about another one.
-    date = cb.day.replace("_", " ")
-    date = re.sub(r"^(\d{4})-([qh]\d)$", lambda day: f"{day[2].upper()} {day[1]}", date)
+    date = _day_in_words(cb.day)
     figure = named(v.claim)
     return (
         f"I started to say {v.claim.normalized_value}, but I have a verified "
@@ -103,6 +103,24 @@ def _render_block(check: EvidenceCheck) -> str:
     )
 
 
+def _day_in_words(day: str) -> str:
+    """"Q3 2024" for "2024-q3", "March 2024" for "2024-03"."""
+    part = re.fullmatch(r"(\d{4})-(?:([qh]\d)|(0[1-9]|1[0-2]))", day)
+    if not part:
+        return day.replace("_", " ")
+    return f"{part[2].upper() if part[2] else month_name[int(part[3])]} {part[1]}"
+
+
+def _figure_in_words(claim: FactualClaim) -> str:
+    """The figure with its company and day, "Tallink net profit for Q3 2024", or
+    just "company financials". The user answers this text: "actually it was €12
+    million" is saved for the figure that is named here, so all of it has to be clear."""
+    figure = named(claim)
+    if figure and claim.is_sure and not claim.form_elsewhere and is_dated(claim.day):
+        return f"{figure} for {_day_in_words(claim.day)}"
+    return claim.topic_hint.replace("_", " ") or "this fact"
+
+
 def _render_escalate(check: EvidenceCheck) -> str:
     v = _first_escalated(check)
     if v is None:
@@ -111,13 +129,19 @@ def _render_escalate(check: EvidenceCheck) -> str:
             "for it. I'd rather fetch the data first than send something "
             "I'm not sure about — would you like me to look it up?"
         )
-    topic_phrase = (named(v.claim) or v.claim.topic_hint.replace("_", " ")
-                    or "this fact")
+    topic_phrase = _figure_in_words(v.claim)
     if v.may_contradict:
+        figure = f"{named(v.claim)} for {_day_in_words(day_of(v.claim))}"
+        # One that it is not called itself. So "it was €0.60" after this is not
+        # saved for a figure which it is perhaps not about.
+        measure = v.claim.measure
+        another = ("a median" if "average" in measure else
+                   "an average" if "adjusted" in measure or "median" in measure else
+                   "an adjusted or average")
         return (
             f"I started to say {v.claim.normalized_value}, which is not the verified "
-            f"figure I have for {topic_phrase}. It may be another one, such as an "
-            "adjusted or average figure. I'd rather check than guess: do you want me "
+            f"figure I have for {figure}. It may be another one, such as "
+            f"{another} figure. I'd rather check than guess: do you want me "
             "to look it up?"
         )
     if v.suggested_source:

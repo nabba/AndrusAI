@@ -195,11 +195,16 @@ def forms_of(subject: str, text: str) -> set[str]:
     """What stands next to the name of a company in a text: "group_as" for
     "Tallink Grupp AS" and "AS Tallink Grupp". One entry for every way it is
     written there."""
+    return set(_forms_in_order(subject, text)) - {""}
+
+
+def _forms_in_order(subject: str, text: str) -> list[str]:
+    """The form at every place where the company is named, "" where it has none."""
     name = r"[\s-]+".join(map(re.escape, subject.split("_")))
     a_form = rf"(?:{'|'.join(_FORMS)})\b(?!-)"
     # "Miele & Co. KG", "Acme (Holdings) Ltd", "Acme Stock Co."
     follows = rf"(?:\s+(?:&\s+|stock\s+(?=co))?{a_form}|\s+\({a_form}\))"
-    found = set()
+    found = []
     for match in re.finditer(
             rf"\b(?P<first>(?:{a_form}\s+){{0,3}}){name}\b(?P<last>{follows}*)",
             text, re.IGNORECASE):
@@ -208,10 +213,10 @@ def forms_of(subject: str, text: str) -> set[str]:
         words = takewhile(lambda word: about_a_figure or not _ALSO_A_WORD.match(
             text, match.start("last") + word.start()), re.finditer(r"\w+", match["last"]))
         # "The Tallink company" is no form of it, "Ford Motor Company" is one.
-        found.add(full_form(_FORMS.get(word.lower(), "") for word in [
+        found.append(full_form(_FORMS.get(word.lower(), "") for word in [
             *(word for word in match["first"].split() if not _ONLY_A_WORD_BEFORE.fullmatch(word)),
             *(word[0] for word in words)] if word != "company"))
-    return found - {""}
+    return found
 
 
 def full_form(forms: Iterable[str]) -> str:
@@ -633,23 +638,52 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
         return None
     if about[0] in _ADDS_UP and _for_how_long_is_unclear([*texts, question]):
         return None
-    forms = _first_forms(subject, texts[:-1])
+    asked = next((found for text in _SENTENCE_END.split(question)
+                  if topics_in(text) and (found := forms_of(subject, text))), set())
+    forms, is_next_to_it = _first_forms(subject, texts[:-1])
     elsewhere: set[str] = set()
     if not forms:
         # "Porsche was €65. Porsche SE is a holding." does not say whose price
         # it is, unless one was asked for.
-        forms = _first_forms(subject, [
-            asked for asked in _SENTENCE_END.split(question) if topics_in(asked)])
-        elsewhere = forms_of(subject, texts[-1]) | forms_of(subject, question)
-    if not is_one_company(forms | elsewhere):
+        forms = asked
+        elsewhere = set().union(*(forms_of(subject, text) for text in [*texts, question]))
+    # "It was €65, according to Porsche SE", when the price of Porsche AG was asked for.
+    if not is_one_company(forms | elsewhere | (set() if is_next_to_it else asked)):
         return None
     # Said without a day, it is about the day it is said.
     return Figure(*about, subject, day or today().isoformat(), full_form(forms),
                   "" if forms else full_form(elsewhere))
 
 
-def _first_forms(subject: str, texts: Iterable[str]) -> set[str]:
-    return next((found for text in texts if (found := forms_of(subject, text))), set())
+def _first_forms(subject: str, texts: Iterable[str]) -> tuple[set[str], bool]:
+    """The forms of the company in the first of the texts that has one, and whether
+    they stand next to the figure. When only the name does, "the share price of
+    Porsche was €65, according to Porsche SE", the others in that text say nothing."""
+    for text in texts:
+        next_to_it = _forms_next_to_the_figure(subject, text)
+        if found := set(next_to_it) - {""} or (set() if next_to_it else forms_of(subject, text)):
+            return found, bool(next_to_it)
+    return set(), False
+
+
+_FORM_IN_BRACKETS = re.compile(rf"\(\s*({'|'.join(_FORMS)})\s*\)", re.IGNORECASE)
+_NAME_ENDS = re.compile(r"[.,;:!?\n\d]|\b(?:is|was|are|were|has|had|at|on|in|per|via|by|from|according)\b")
+
+
+def _forms_next_to_the_figure(subject: str, text: str) -> list[str]:
+    """The form of the company wherever a figure of it is named, and both in "the
+    share price of Porsche AG and Porsche SE"."""
+    found = []
+    for _, _, before, after in _mentions(_FORM_IN_BRACKETS.sub(r" \1 ", text)):
+        if _name(before, after, False) != subject:
+            continue
+        follows = _NAME_FOLLOWS.match(after)
+        if follows and (forms := _forms_in_order(
+                subject, _NAME_ENDS.split(after[follows.end():])[0])):
+            found += forms if forms[0] else [""]
+        elif forms := _forms_in_order(subject, re.split(r"[.,;:!?\n]", before)[-1]):
+            found += forms if forms[-1] else [""]
+    return found
 
 
 # "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70",

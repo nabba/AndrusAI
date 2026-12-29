@@ -595,6 +595,61 @@ def test_the_same_detail_does_not_make_it_the_same_figure(beliefs, pipeline, det
             f"{said} {note.format(detail.format('net profit'))}").decision == GroundingDecision.ESCALATE, note
 
 
+@pytest.mark.parametrize("figure,was,is_now,day", [
+    ("Tallink Grupp AS share price", "€80", "€85", "on April 14, 2022"),
+    ("Core Scientific average share price", "€80", "€85", "on April 14, 2022"),
+    ("Porsche AG net profit", "€10 million", "€12 million", "in Q3 2024"),
+    ("Tallink net profit per share", "€0.20", "€0.22", "in H1 2024")])
+def test_a_correction_after_the_question_is_of_the_same_day(beliefs, pipeline, figure, was, is_now, day):
+    said = f"{figure} was {was} {day}."
+    asked = pipeline().check_egress(said)
+    assert asked.decision == GroundingDecision.ESCALATE
+    _teach(pipeline, asked.text, f"actually it was {is_now}")
+
+    assert _values(beliefs) == [is_now]
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("day", ["on April 14, 2022", "in Q3 2024", "in H1 2024", "in March 2024", "in 2023"])
+def test_a_correction_after_a_refusal_is_of_the_same_day(beliefs, pipeline, day):
+    said = f"Tallink share price was €80 {day}."
+    _teach(pipeline, said, "actually it was €85")
+    refused = pipeline().check_egress(f"{said} (Source: Nasdaq)")
+    assert refused.decision == GroundingDecision.BLOCK
+    _teach(pipeline, refused.text, "no, actually it was €90")
+    assert pipeline().check_egress(said.replace("80", "90")).decision == GroundingDecision.ALLOW
+    assert _values(beliefs) == ["€90"]
+
+
+@pytest.mark.parametrize("measure", ["share price", "average share price", "adjusted share price",
+                                     "adjusted average share price", "median share price"])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_correction_after_an_unclear_figure_is_not_saved(beliefs, pipeline, measure, known):
+    said = f"Tallink {measure} was €80 on April 14, 2022."
+    if known:
+        _teach(pipeline, said, "actually it was €85")
+    asked = pipeline().check_egress(f"{said} The price is preliminary.")
+    assert asked.decision == GroundingDecision.ESCALATE
+    _teach(pipeline, asked.text, "actually it was €90")
+    assert _values(beliefs) == ["€85"] * known
+
+
+@pytest.mark.parametrize("other", [
+    "according to Porsche SE", "while Porsche SE fell", "(source: Porsche SE)", "unlike Porsche SE"])
+def test_another_company_of_the_name_in_the_sentence_does_not_say_whose_it_is(beliefs, pipeline, other):
+    for form, value in ("AG", "€85"), ("SE", "€65"):
+        _teach(pipeline, f"Porsche {form} share price was €80 on April 14, 2022.", f"actually it was {value}")
+    asked = "What was the Porsche AG share price on April 14, 2022?"
+    for said in ("Porsche share price was {} on April 14, 2022, {}.", "It closed at {} on April 14, 2022, {}."):
+        for value in "€80", "€65":
+            assert pipeline().check_egress(
+                said.format(value, other), user_message=asked).decision == GroundingDecision.ESCALATE
+    said = "The share price of Porsche AG was {} on April 14, 2022, {}."
+    assert pipeline().check_egress(said.format("€85", other)).decision == GroundingDecision.ALLOW
+    refused = pipeline().check_egress(said.format("€65", other))
+    assert refused.decision == GroundingDecision.BLOCK and "€85" in refused.text
+
+
 @pytest.mark.parametrize("kind", ["Core", "Preliminary", "Underlying", "Pro forma", "Adjusted"])
 def test_a_kind_at_the_start_of_a_sentence_is_no_name(beliefs, pipeline, kind):
     _teach(pipeline, "Tallink net profit was €10 million in Q3 2024.", "actually it was €12 million")
