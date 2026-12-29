@@ -213,6 +213,9 @@ def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
     "; the figure is adjusted for the split", " that is adjusted", " and we have adjusted it",
     ", after volume rose and the price was adjusted", ", with volume up 5%, adjusted for the split",
     " in Helsinki and Tallinn, adjusted for the split", " was adjusted for the split",
+    "; the share price is adjusted for splits", " (the share price is an average)",
+    ", and Tallink's share price is unadjusted", " – the stock price is net of dividends",
+    ", while volume rose, and the price is adjusted for inflation",
 ])
 def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
     said = f"Tallink share price was €0.30{later} on April 14, 2022."
@@ -265,7 +268,37 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
         assert "0.595" in pipeline().check_egress(said).text
 
 
+@pytest.mark.parametrize("note", [
+    "{} The share price is adjusted for splits.", "{} Prices are adjusted for dividends.",
+    "{} Volume was high. The price is an average.", "All prices are adjusted. {}",
+    "{} It is adjusted for splits.", "{} Note: Tallink's share price is unadjusted.",
+])
+def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, note):
+    for correction in "actually it's €0.60", "No, Tallink share price was €0.60 on April 14, 2022.":
+        assert "NOT SAVED" in _teach(pipeline, note.format(SAID), correction)[0]
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+
+    for said in SAID, CORRECT:
+        assert pipeline().check_egress(note.format(said)).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("note", [
+    "{} Volume was adjusted for the season.", "{} The share price of Nordea is adjusted.",
+    "{} Net debt fell on average.", "Volume (adjusted) was high. {}",
+    "{} Nordea's revenue rose (it was adjusted for one-offs).",
+])
+def test_a_note_about_something_else_changes_nothing(beliefs, pipeline, note):
+    assert "NOT SAVED" not in _teach(
+        pipeline, note.format(SAID), "No, Tallink share price was €0.595 on April 14, 2022.")[0]
+    assert _values(beliefs) == ["€0.595"]
+
+
 @pytest.mark.parametrize("one, other, same", [
+    ("Acme Corp", "Acme Co. Ltd.", False), ("Acme Corp", "Acme Company Limited", False),
+    ("Acme Corp", "Acme Co", False), ("Acme Corp", "Acme Stock Co., Ltd.", False),
+    ("Acme Corp", "Acme (Holdings) Ltd", False), ("Acme AG", "Acme & Co. KG", False),
+    ("Acme Ltd", "Acme Co. Ltd.", True), ("Acme Company", "Acme Co.", True),
+    ("Acme Corp", "Acme company", True),
     ("SoftBank Corp.", "SoftBank Group", False), ("SoftBank Group", "SoftBank Corp.", False),
     ("Porsche AG", "Porsche SE", False), ("Tallink Grupp AS", "Tallink", True),
     ("Tallink", "Tallink Grupp", True), ("Tallink Grupp", "Tallink Group AS", True),
@@ -708,7 +741,7 @@ class _Connection:
         self.asked.append("commit")
 
     def rollback(self) -> None:
-        self.asked.append("rollback")
+        raise AssertionError("waits for an answer that may never come")
 
 
 @pytest.fixture
@@ -722,7 +755,8 @@ def connections(monkeypatch) -> tuple[list[_Connection], list[_Connection]]:
             made.append(_Connection())
             return made[-1]
 
-        def putconn(self, connection: _Connection, **_how: Any) -> None:
+        def putconn(self, connection: _Connection, close: bool = False) -> None:
+            connection.closed = connection.closed or int(close)
             back.append(connection)
 
     monkeypatch.setattr(db, "get_pool", Pool)
@@ -756,8 +790,8 @@ def test_a_transaction_with_a_failed_query_changes_nothing(connections, swallowe
     db.execute_required("three")
 
     assert [connection.asked for connection in made] == [
-        ["one", "wrong", "rollback"], ["three alone"]]
-    assert back == made
+        ["one", "wrong"], ["three alone"]]
+    assert back == made and [connection.closed for connection in made] == [1, 0]
 
 
 @pytest.mark.parametrize("closed", [0, 2])

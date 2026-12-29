@@ -40,7 +40,7 @@ import os
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Optional
 
@@ -384,21 +384,18 @@ def transaction() -> Iterator[None]:
         _diag_record_failure("pool_unavailable")
         raise DBUnavailable("control_plane pool is not available")
     conn = _checkout(p)
+    done = False
     try:
         conn.autocommit = False
         token = _in_transaction.set(conn)
         try:
             yield
-        except BaseException:
-            with suppress(psycopg2.Error):
-                conn.rollback()
-            raise
         finally:
             _in_transaction.reset(token)
         if conn.get_transaction_status() == _FAILED:
-            conn.rollback()
             raise psycopg2.InternalError("a query of the transaction failed")
         conn.commit()
+        done = True
     except (psycopg2.InterfaceError, psycopg2.OperationalError):
         # Waiting too long for a lock is one too: the connection is still good.
         if conn.closed:
@@ -407,7 +404,9 @@ def transaction() -> Iterator[None]:
         raise
     finally:
         try:
-            p.putconn(conn)
+            # Closing it takes back what was not committed. A rollback would
+            # wait for an answer, for minutes if the network is down.
+            p.putconn(conn, close=not done)
             _diag_record_release()
         except Exception:
             pass
