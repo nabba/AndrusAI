@@ -381,7 +381,7 @@ def _figure_said(
     if not figure or figure.day.startswith(ABOUT):
         return None
     # After "€0.30 adjusted for the split", "it was €0.40" is adjusted as well.
-    if not says_which_kind(message) and _can_be_of(figure, prior_response) and any(
+    if not says_which_kind(message, prior_response) and _can_be_of(figure, prior_response) and any(
             is_another_later(figure, prior_response, amount)
             for amount in _amounts_said_of(figure, prior_response)):
         return None

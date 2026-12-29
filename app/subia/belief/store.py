@@ -207,6 +207,8 @@ class BeliefStore:
         lock = int.from_bytes(
             hashlib.sha256(f"{FACT_DOMAIN}:{whose}".encode()).digest()[:8],
             "big", signed=True)
+        # NOW() would be when the transaction began, before the wait. What reads
+        # the beliefs that changed since its last run could miss this one.
         with transaction():
             execute_required("SELECT set_config('lock_timeout', %s, true)", (_LONGEST_WAIT,))
             execute_required("SELECT pg_advisory_xact_lock(%s)", (lock,))
@@ -215,7 +217,8 @@ class BeliefStore:
             replaced = [old_id for old_id in old_ids if execute_required(
                 """
                 UPDATE beliefs
-                SET belief_status = 'SUPERSEDED', superseded_by = %s, last_updated = NOW()
+                SET belief_status = 'SUPERSEDED', superseded_by = %s,
+                    last_updated = clock_timestamp()
                 WHERE belief_id = %s AND belief_status = 'ACTIVE'
                 RETURNING belief_id
                 """,

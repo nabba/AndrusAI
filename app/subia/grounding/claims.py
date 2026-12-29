@@ -684,14 +684,14 @@ _NOT_OF_A_NOUN = (
     r"(?:figure|price|value|one|quote)s?|clos(?:e|ing)"
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
-_KIND_SAID_LATER = re.compile(
-    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross|median|intraday"
-    r"|pre-market|after-hours|(?:un)?diluted|normali[sz]ed)"
-    + _NOT_OF_A_NOUN, re.IGNORECASE)
+_SAID_ALONE = (r"\b(?:[^\W\d_]+-){0,3}(?:(?:un)?adjusted|(?:pre|post|before|after)-tax"
+               r"|(?:before|after)\s+(?:tax|interest)|net|gross|median|intraday"
+               r"|pre-market|after-hours|(?:un)?diluted|normali[sz]ed")
+_KIND_SAID_LATER = re.compile(_SAID_ALONE + ")" + _NOT_OF_A_NOUN, re.IGNORECASE)
 _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
 # These say what a figure is only next to it or with an article: "the price is
 # expected to rise" and "the lowest price of the year" are said of a plain one.
-_OTHER_KINDS = (r"(?:[^\W\d_]+-)*(?:minimum|maximum|weighted|underlying|comparable|attributable|opening"
+_OTHER_KINDS = (r"(?:[^\W\d_]+-){0,3}(?:minimum|maximum|weighted|underlying|comparable|attributable|opening"
                 r"|target|estimated?|expected|forecast|consensus)")
 _CALLED_THAT = re.compile(
     rf"[,;(–—-]\s*(?:an?|the|its)\s+(?P<alone>{_OTHER_KINDS})"
@@ -700,13 +700,11 @@ _CALLED_THAT = re.compile(
     r"(?:is|was|are|were|shows?|gives?|means?|represents?|reflects?|refers?\s+to)\s+"
     r"(?:(?:only|just|merely|really|actually)\s+)?(?:an?|the|its|their)\s+"
     rf"(?:[\w’'-]+\s+){{0,2}}?(?P<named>{_OTHER_KINDS})\b", re.IGNORECASE)
-_A_KIND = re.compile(
-    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross|average|median"
-    r"|intraday|pre-market|after-hours|(?:un)?diluted|normali[sz]ed)\b", re.IGNORECASE)
+_A_KIND = re.compile(_SAID_ALONE + r"|average)\b", re.IGNORECASE)
 _NOT_THAT_KIND = re.compile(    # but "not only adjusted", "not fully adjusted"
     r"(?:\b(?:not|never|neither|nor|no\s+longer)|n['’]t)\s+"
     r"(?:(?:an?|the|its|on|in|been|being|yet|even|really|actually|currently)\s+){0,3}"
-    r"(?:[^\W\d_]+-)*" + _A_KIND.pattern, re.IGNORECASE)
+    + _A_KIND.pattern, re.IGNORECASE)
 _CLAUSE_BEGINS = re.compile(     # not in "April 14, 2022"
     r"(,(?!\s*\d{4}\b)|[;()]|\s[–—-]\s|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
     r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
@@ -722,6 +720,7 @@ _WHAT_WAS_LAST_NAMED = re.compile(
 _THE_FIGURE = re.compile(
     r"\b(?:i|we|you|he|she|everything|here|there|average"
     r"|prices?|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
+    r"|^(?:(?:the|all|these|those|its|their|our|both|final|\w+ed)\s+)*numbers(?!\s+of\b)"
     r"|clos(?:e|ing)|levels?|results?|series|shares?|stock|splits?|dividends?|basis"
     r"|adjustments?)\b", re.IGNORECASE)
 _BEGINS_WITH_NO_NOUN = re.compile(
@@ -731,6 +730,15 @@ _CHANGED_IT = re.compile(
     re.IGNORECASE)
 
 
+# "Nordea's figures", "Nordea share prices": whose they are, without a topic word.
+_FIGURES = re.compile(
+    r"\b(?:(?:share|stock)\s+)?(?:prices|price|figures?|numbers|values?|results?|data|quotes?|shares)\b",
+    re.IGNORECASE)
+# At the start of a sentence these are no company: "Quoted prices are adjusted".
+_NO_COMPANY = re.compile(
+    r"(?:\w+(?:ed|ly)|both|such|most|many|some|any|several|other|earlier|previous|prior|past|older"
+    r"|recent|market|above|below|following|nominal|raw|official|public|different|similar|these|those"
+    r"|\w+ing)", re.IGNORECASE)
 _ADJUSTED_FOR = re.compile(r"\b(?:adjusted\s+for|net\s+of)\s+(?:the\s+)?[\w-]+", re.IGNORECASE)
 
 
@@ -741,13 +749,30 @@ def _names_the_figure(figure: Figure, form: str, text: str) -> Optional[bool]:
     figure. The form is there because figures that differ only in it are equal."""
     text = _ADJUSTED_FOR.sub(" ", text)     # "for inflation", "for earnings"
     named = [is_kind_of(figure, topic, measure)
-             and _name(before, after, False) in ("", figure.subject)
-             for topic, measure, before, after in _mentions(text)]
+             and _whose(before, after) in ("", figure.subject)
+             for topic, measure, before, after in _mentions(text)
+             ] or [whose == figure.subject for whose in _whose_figures(text)]
     if not named:
         return None
     forms = forms_of(figure.subject, text)
     return any(named) and (
         not forms or any(same_company(form, other) for other in forms))
+
+
+def _whose_figures(text: str) -> set[str]:
+    """The companies of "Nordea's figures" and "the prices of Nordea"."""
+    return {_whose(_just_before(text, figures.start()), _just_after(text, figures.end()))
+            for figures in _FIGURES.finditer(text)} - {""}
+
+
+def _whose(before: str, after: str) -> str:
+    """The company named next to a figure. "Quoted" and the like, with which a
+    sentence begins, is none."""
+    clause = re.split(r"[.,;:!?()\n]", before)[-1]
+    first = _WORD.search(clause)
+    if first and _NO_COMPANY.fullmatch(first[0]):
+        before = clause[first.end():]
+    return _name(before, after, False)
 
 
 def is_kind_of(figure: Figure, topic: str, measure: str) -> bool:
@@ -792,6 +817,8 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
             of_it = is_kept = False
         elif after_amount and begins_with.strip() in ",;()–—-" and (follows_amount or not verb):
             of_it = is_kept = True      # ", adjusted for the split"
+        elif names_it:
+            of_it = is_kept = True
         elif not about or not verb and _BEGINS_WITH_NO_NOUN.match(told):
             is_kept = of_it and last_named      # "and was adjusted": the same as before
         else:
@@ -818,10 +845,13 @@ _MOVED_ON_AVERAGE = re.compile(
     r"|chang(?:ed|es|ing))(?:\s+(?:by\s+)?[€$£¥]?\d\S*)?\s+on\s+average\b", re.IGNORECASE)
 
 
-def says_which_kind(text: str) -> bool:
-    """Whether a text names a kind of a figure, "net profit", not just "profit"."""
-    return any(_IS_QUALIFIER.fullmatch(word)
-               for _, measure in topics_in(text) for word in measure.split("_"))
+def says_which_kind(message: str, answer: str) -> bool:
+    """Whether a message names a kind of a figure, "net profit", where the answer
+    has just "profit". What the answer already calls it makes nothing clearer."""
+    in_message, in_answer = (
+        {kind for _, measure in topics_in(text) for kind in _kinds(measure)}
+        for text in (message, answer))
+    return not in_message <= in_answer
 
 
 def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
@@ -858,14 +888,23 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
     # "Which is the adjusted share price".
     said |= {kind for topic, measure, _, _ in _mentions(text) if topic == figure.topic
              for kind in _kinds(measure) if _A_KIND.fullmatch(kind)}
-    return any(f"_{kind}_" not in f"_{figure.measure}_" for kind in said)
+    return any(f"_{kind}_" not in f"_{figure.measure}_"
+               and not any(_is_same_kind(kind, known) for known in _kinds(figure.measure))
+               for kind in said)
+
+
+def _is_same_kind(one: str, other: str) -> bool:
+    """Whether "adjusted" can repeat "split-adjusted"; "dividend-adjusted" can not."""
+    *first, one = one.split("-")
+    *second, other = other.split("-")
+    return one == other and (not first or not second or first == second)
 
 
 @lru_cache(maxsize=16)
 def _said_of_a_kind(text: str) -> list[tuple[str, bool]]:
     """The sentences that say what kind of a figure something is, and give no
-    amount. And whether they name a figure."""
-    return [(sentence, bool(topics_in(sentence))) for sentence in _SENTENCE_END.split(text)
+    amount. And whether they name a figure or a company."""
+    return [(sentence, bool(topics_in(sentence) or _whose_figures(sentence))) for sentence in _SENTENCE_END.split(text)
             if (_A_KIND.search(sentence) or _CALLED_THAT.search(sentence))
             and not amounts_in(sentence)]
 

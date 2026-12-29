@@ -50,6 +50,8 @@ def beliefs(monkeypatch) -> _Table:
     con.row_factory = sqlite3.Row
     con.create_function("set_config", 3, lambda *_what: "")
     con.create_function("pg_advisory_xact_lock", 1, con.locks.append)
+    con.create_function("clock_timestamp", 0, lambda: "now")
+    con.create_function("NOW", 0, lambda: "at the beginning" if con.in_transaction else "now")
     one_at_a_time = threading.RLock()
     con.execute(
         "CREATE TABLE beliefs (belief_id TEXT PRIMARY KEY, content TEXT, "
@@ -58,8 +60,7 @@ def beliefs(monkeypatch) -> _Table:
         "last_updated TEXT, belief_status TEXT, superseded_by TEXT)")
 
     def run(query: str, params: tuple = (), fetch: bool = False) -> list[dict]:
-        for postgres, sqlite in (("%s::vector", "?"), ("%s", "?"),
-                                 ("NOW()", "datetime('now')")):
+        for postgres, sqlite in (("%s::vector", "?"), ("%s", "?")):
             query = query.replace(postgres, sqlite)
         con.asked.append(query)
         values = [p if isinstance(p, (str, float, type(None))) else str(p)
@@ -250,10 +251,14 @@ def test_a_correction_of_an_adjusted_price_is_not_the_price(beliefs, pipeline, a
 
 
 def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipeline):
-    adjusted = "Tallink adjusted share price was {} (adjusted for the split) on April 14, 2022."
-    _teach(pipeline, adjusted.format("€0.65"), "actually it's €0.595")
-    assert pipeline().check_egress(adjusted.format("€0.65")).decision == GroundingDecision.BLOCK
-    assert pipeline().check_egress(adjusted.format("€0.595")).decision == GroundingDecision.ALLOW
+    for one, repeated in (("adjusted", "adjusted for the split"), ("split-adjusted", "adjusted"),
+                          ("split-adjusted", "split-adjusted"), ("adjusted", "split-adjusted")):
+        said = f"Tallink {one} share price was {{}} ({repeated}) on April 14, 2022."
+        _teach(pipeline, said.format("€0.65"), "actually it's €0.595")
+        assert pipeline().check_egress(said.format("€0.65")).decision == GroundingDecision.BLOCK
+        assert pipeline().check_egress(said.format("€0.595")).decision == GroundingDecision.ALLOW
+    other = "Tallink split-adjusted share price was €0.65 (dividend-adjusted) on April 14, 2022."
+    assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE
 
     pipeline().observe_user_message(CORRECTION, prior_response=SAID)
     both = SAID + " Tallink net profit was €10 million in Q3 2024."
@@ -287,6 +292,20 @@ def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, no
         assert pipeline().check_egress(note.format(said)).decision == GroundingDecision.ESCALATE
 
 
+@pytest.mark.parametrize("note", [
+    "The net profit is adjusted for one-offs.", "Tallink's profit was normalised.",
+    "All numbers are adjusted.", "Quoted net profit is adjusted.",
+])
+def test_a_note_can_be_about_a_profit(beliefs, pipeline, note):
+    said = "Tallink net profit was {} in Q3 2024."
+    _teach(pipeline, said.format("€11 million"), "actually it was €12 million")
+    for correction in "actually it was €13 million", "No, the net profit was €13 million":
+        assert "NOT SAVED" in _teach(pipeline, f"{said.format('€10 million')} {note}", correction)[0]
+    assert _values(beliefs) == ["€12 million"]
+    assert pipeline().check_egress(
+        f"{said.format('€10 million')} {note}").decision == GroundingDecision.ESCALATE
+
+
 @pytest.mark.parametrize("kind", ["split-adjusted", "volume-weighted", "median", "intraday"])
 def test_another_kind_of_price_is_not_the_price(beliefs, pipeline, kind):
     for said in (f"The {kind} Tallink share price was €0.65 on April 14, 2022.",
@@ -304,6 +323,8 @@ def test_another_kind_of_price_is_not_the_price(beliefs, pipeline, kind):
     "{} The price is not adjusted for splits.", "{} It isn't an average.",
     "{} This is not the median price.", "{} The price is expected to rise.",
     "{} This was the highest price of the year.", "{} The target price is not known.",
+    "{} Nordea share prices are adjusted.", "{} The figures of Nordea are adjusted.",
+    "{} Passenger numbers were adjusted.",
 ])
 def test_a_note_about_something_else_changes_nothing(beliefs, pipeline, note):
     assert "NOT SAVED" not in _teach(
@@ -817,6 +838,15 @@ def test_a_transaction_with_a_failed_query_changes_nothing(connections, swallowe
     assert [connection.asked for connection in made] == [
         ["one", "wrong"], ["three alone"]]
     assert back == made and [connection.closed for connection in made] == [1, 0]
+
+
+def test_what_a_correction_replaces_is_dated_after_the_wait(beliefs, pipeline):
+    """What reads the beliefs that changed since its last run must not miss it."""
+    _teach(pipeline, SAID, "actually it's €0.60")
+    _teach(pipeline, SAID, "actually it's €0.61")
+
+    assert [row["last_updated"] for row in beliefs.execute(
+        "SELECT last_updated FROM beliefs WHERE belief_status = 'SUPERSEDED'")] == ["now"]
 
 
 def test_an_error_that_postgresql_does_not_know_of_counts_too(connections, monkeypatch):
