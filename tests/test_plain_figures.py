@@ -356,6 +356,8 @@ def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
 
 @pytest.mark.parametrize("draft", [
     "It is €0.65. Nordea share price is €0.595.", "It is €0.65, not €0.595.",
+    "It is €0.65. I paid €0.595 for a ticket.", "A ticket costs €0.595. Tallink ticker trades at €0.65.",
+    "A ticket costs €0.595. Tallink Grupp shares are trading at €0.65.",
     "The Tallink (TAL1T) share price is €0.65.", "Tallink (TAL1T)'s share price is €0.65.", "Tallink (TAL1T) share price is €0.65. It was €0.595.",
     "Tallink, Inc. share price is €0.65. I paid €0.595 for a ticket.",
     "It is €0.65. The Tallink net profit was €0.595 in Q3 2024."])
@@ -383,7 +385,11 @@ def test_a_name_that_the_answer_gives_to_two_companies_is_unclear(pipeline, said
     "The Tallink share price isn't €0.65 but €0.595.", "The Tallink share price of €0.65 I gave was wrong.",
     "The Tallink share price is €0.595. It also pays a dividend of €0.06.",
     "The Tallink share price is €0.595, after €0.65 last year.",
-    "One share costs €0.595. A ticket costs €45."])
+    "One share costs €0.595. A ticket costs €45.", "A ticket costs €45. One share costs €0.595.",
+    "It opened at €0.58 and now trades at €0.595.", "Nordea trades at €9.10. Tallink trades at €0.595.",
+    "Unlike Tallink, Nordea trades at €9.10. The price of Tallink shares is €0.595.",
+    "The Tallink share price is not trading at €0.65.", "The Tallink share price is NOT €0.65.",
+    "The Tallink share price isn't currently trading at €0.65."])
 @pytest.mark.parametrize("question", ["", "What is the Tallink share price today?"])
 def test_a_change_or_a_withdrawn_figure_is_no_claim(pipeline, draft, question):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")

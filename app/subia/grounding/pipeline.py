@@ -120,12 +120,9 @@ class GroundingPipeline:
             decided = [
                 decide_for_claim(c, belief_adapter=self.beliefs, source_registry=self.registry)
                 for c in claims]
-            # Of the amounts that only the question ties to a figure, the first is
-            # the answer. If that is the known value, there can be others beside it.
-            answers = [v for v in decided if not v.claim.is_asked] + [
-                v for v in decided if v.claim.is_asked][:1]
+            # An answer that gives the known value can give other amounts, too.
             given = [
-                v.backing_belief for v in answers if v.backing_belief
+                v.backing_belief for v in decided if v.backing_belief
                 and same_amount(v.claim.normalized_value, v.backing_belief.value)]
             for c, verdict in zip(claims, decided):
                 needs_backing = (

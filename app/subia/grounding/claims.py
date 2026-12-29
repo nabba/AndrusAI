@@ -46,7 +46,7 @@ class FactualClaim:
     form: str = ""               # of the company, as written: "group"
     called: str = ""             # the company as written: "Tallink Grupp"
     is_sure: bool = True         # False when it may be another figure
-    is_asked: bool = False       # True when only the question suggests the figure
+    is_asked: bool = False       # True when it can well be another amount in an answer
 
     def is_high_stakes(self) -> bool:
         """High-stakes = numeric + (date OR source) → must be backed."""
@@ -231,7 +231,8 @@ _FIGURE_INSIDE = re.compile(
     rf"(?<!\w){_figure_shape(_NAME, r'(?:\([^()#~]{1,40}\)(?:[\'’]s)?\ )?')}(?!\w)", re.VERBOSE)
 # "It fell by #", "it is not #", "the # I gave was wrong": not what it is.
 _NOT_ITS_VALUE = re.compile(
-    r"(?:\b(?:by|from|up|down|will be)|(?:\b(?:not|never|no longer)|n['’]t)(?: \w+)?) $")
+    r"(?:\b(?:by|from|up|down|will be)|(?:\b(?:not|never|no longer)|n['’]t)(?: ~)?"
+    r"(?: (?:trading|standing|quoted|priced|valued))?(?: \w+)?) $", re.IGNORECASE)
 _CALLED_WRONG = re.compile(r"#(?: I \w+)? (?:is|was) (?:wrong|incorrect|not (?:correct|right))\b")
 # These say nothing about a figure.
 HARMLESS = re.compile(rf"""
@@ -473,8 +474,15 @@ def _glimpses(
     found: list[tuple[re.Match, Optional[Figure]]] = []
     now = "" if days_in(text) or days_in(question) else today().isoformat()
     day_asked = asked.day if asked else ""
-    guess = asked and replace(asked, day=day_asked or now, is_sure=False, is_asked=True)
+    guess = asked and replace(asked, day=day_asked or now, is_sure=False)
+    # "Tallink trades at €0.65" is of the share, whatever else an answer gives.
+    trades_at = asked and re.compile(
+        rf"\b(?i:{re.escape(asked.subject).replace('_', '.')})(?:['’]s)?(?: (?:[a-z]+|(?i:{'|'.join(_FORMS)}))\.?){{0,3}}"
+        r" trad(?:es?|ing) at $")
     for sentence in sentences_of(text):
+        plain = asked and not found and _STATEMENT.fullmatch(sentence.outline)
+        said = figure_said(plain, []) if plain else None
+        is_answer = bool(said and said.is_now and said.figure.can_be(asked))
         places = [place.start() for place in re.finditer("#", sentence.outline)]
         values = [place for place in places if not (
             _NOT_ITS_VALUE.search(sentence.outline, max(0, place - 40), place) or _CALLED_WRONG.match(sentence.outline, place))]
@@ -492,8 +500,10 @@ def _glimpses(
                 days = sentence.days[before:after][:1] or sentence.days[:before][-1:]
                 seen[beside[0]] = replace(figure, day="".join(days) or day_asked or now, is_sure=False)
             start = match.end()
-        found += [(amount, seen.get(place) or (guess if place in values else None))
-                  for amount, place in zip(sentence.amounts, places)]
+        for amount, place in zip(sentence.amounts, places):
+            other = guess and place in values and replace(guess, is_asked=not (
+                is_answer or trades_at.search(sentence.outline, max(0, place - 90), place)))
+            found.append((amount, seen.get(place) or other or None))
     return found
 
 
