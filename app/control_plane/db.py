@@ -289,6 +289,14 @@ def _reset_pool() -> None:
                 pass
             _pool = None
 
+def _reset_pool_if_lost(conn: Any) -> None:
+    """Reset the pool, unless the connection is still good: waiting too long for
+    a lock is an ``OperationalError``, too, and others are using the pool."""
+    if conn is None or conn.closed:
+        _diag_record_failure("connection_error")
+        _reset_pool()
+
+
 # ── Private execution helpers ────────────────────────────────────────
 
 
@@ -377,8 +385,7 @@ def execute_required(
         conn = _checkout(p)
         return _run_query(conn, query, params, fetch)
     except (psycopg2.InterfaceError, psycopg2.OperationalError):
-        _diag_record_failure("connection_error")
-        _reset_pool()
+        _reset_pool_if_lost(conn)
         raise
     finally:
         if conn:
@@ -418,10 +425,7 @@ def transaction() -> Iterator[None]:
         conn.commit()
         done = True
     except (psycopg2.InterfaceError, psycopg2.OperationalError):
-        # Waiting too long for a lock is one too: the connection is still good.
-        if conn is None or conn.closed:
-            _diag_record_failure("connection_error")
-            _reset_pool()
+        _reset_pool_if_lost(conn)
         raise
     finally:
         if conn is not None:

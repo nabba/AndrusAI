@@ -301,6 +301,59 @@ def test_a_wrong_answer_is_held_back_whatever_is_said_beside_it(pipeline, draft,
     assert pipeline.check_egress(beside, user_message=question).skipped
 
 
+@pytest.mark.parametrize("question", [
+    "", "What is the Tallink share price?", "How is the Tallink share price doing?"])
+@pytest.mark.parametrize("draft", [
+    "{} is the Tallink share price.", "{} – that's the Tallink share price today.",
+    "Tallink's share price trades at {}.", "The latest Tallink share price I found is {}.",
+    "The Tallink share price today would be {}.", "Tallink's stock price today, {}, is lower than expected.",
+    "The Tallink share price: roughly {}", "The Tallink share price trades at {}, up from €0.595."])
+def test_a_wrong_figure_in_other_words_ends_in_a_question(pipeline, draft, question):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+
+    asks = pipeline.check_egress(draft.format("€0.65"), user_message=question)
+    assert asks.decision == ASK and "€0.595" in asks.text
+    # There is nothing to ask about what is right, or about the figure of another.
+    right = draft.format("€0.595")
+    assert pipeline.check_egress(right, user_message=question).text == right
+    assert pipeline.check_egress(draft.format("€9").replace("Tallink", "Nordea")).skipped
+
+
+@pytest.mark.parametrize("rest", [
+    ", up 3% from the year before", ", compared with €9 a year earlier", " because of weak demand"])
+def test_a_comparison_with_another_year_does_not_hide_a_wrong_figure(pipeline, rest):
+    pipeline.observe_user_message("Actually, the revenue of Tallink in 2023 was €771 million.")
+
+    asks = pipeline.check_egress(f"Tallink's revenue was €787 million in 2023{rest}.")
+    assert asks.decision == ASK and "€771 million" in asks.text
+    assert pipeline.check_egress(f"Tallink's revenue was €771 million in 2023{rest}.").skipped
+    assert pipeline.check_egress(f"Tallink's revenue was €787 million in 2022{rest}.").skipped
+
+
+@pytest.mark.parametrize("draft", [
+    "It is about {}.", "It's currently trading at {}.", "Tallink shares trade at {}.",
+    "I looked it up and it is {}.", "The price per share is {}."])
+def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+    question = "What is the Tallink share price today?"
+
+    assert pipeline.check_egress(draft.format("€0.65"), user_message=question).decision == ASK
+    assert pipeline.check_egress(draft.format("€0.595"), user_message=question).skipped
+    assert pipeline.check_egress(draft.format("€0.65"), user_message="How are you?").skipped
+
+
+@pytest.mark.parametrize("draft", [
+    "The Tallink share price fell by €0.02 today.", "The Tallink share price is up €0.02.",
+    "The Tallink share price rose from €0.58 to €0.595.", "The Tallink share price is €0.595, not €0.65.",
+    "The Tallink share price isn't €0.65 but €0.595.", "The Tallink share price of €0.65 I gave was wrong.",
+    "The Tallink share price is €0.595. It also pays a dividend of €0.06."])
+@pytest.mark.parametrize("question", ["", "What is the Tallink share price today?"])
+def test_a_change_or_a_withdrawn_figure_is_no_claim(pipeline, draft, question):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+
+    assert pipeline.check_egress(draft, user_message=question).text == draft
+
+
 @pytest.mark.parametrize("draft, question", [
     ("Tickets cost €45 and the ferry leaves at 9.", "What does a ticket to Helsinki cost?"),
     ("Your invoice of €120 was paid yesterday.", "Did they pay?"),

@@ -1490,6 +1490,24 @@ def test_only_a_lost_connection_restarts_the_pool(connections, monkeypatch, clos
     assert back == made and bool(restarts) == bool(closed)
 
 
+@pytest.mark.parametrize("closed", [0, 2])
+def test_a_single_query_restarts_the_pool_only_for_a_lost_connection(connections, monkeypatch, closed):
+    """Others are perhaps using the pool: it would take back their correction."""
+    made, _ = connections
+    restarts: list = []
+    monkeypatch.setattr(db, "_reset_pool", lambda: restarts.append(1))
+
+    def waits_too_long(conn: object, *_: object) -> list:
+        conn.closed = closed
+        raise _ConnectionLost("no answer")
+
+    monkeypatch.setattr(db, "_run_query", waits_too_long)
+    with pytest.raises(_ConnectionLost):
+        db.execute_required("SELECT 1")
+
+    assert len(made) == 1 and bool(restarts) == bool(closed)
+
+
 @pytest.mark.parametrize("companies", [
     "Porsche AG and Porsche SE", "Porsche SE and Porsche AG", "Porsche AG Porsche SE",
 ])

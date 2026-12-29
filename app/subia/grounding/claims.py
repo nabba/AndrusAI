@@ -225,8 +225,12 @@ _QUESTION = re.compile(
     rf"(?i:what|how\ much)(?:(?P<now>['’]s|\ (?i:is|are))|\ (?i:was|were))\ "
     rf"{_figure_shape(_NAME_ASKED)}(?:,?\ {_DAY})?\ ?\??", re.VERBOSE)
 _NAMED_FIGURE = re.compile(rf"{FIGURE}(?:,?\ {_DAY})?", re.VERBOSE)
-# Not plain, but it does name a figure and an amount.
-_GLIMPSE = re.compile(rf"{FIGURE}(?:,?\ {_DAY},?)?{IS}\ {AMOUNT}", re.VERBOSE)
+# For a sentence that is not plain.
+_FIGURE_INSIDE = re.compile(rf"(?<!\w){FIGURE}(?!\w)", re.VERBOSE)
+# "It fell by #", "it is not #", "the # I gave was wrong": not what it is.
+_NOT_ITS_VALUE = re.compile(
+    r"(?:\b(?:by|from|up|down|will be)|(?:\b(?:not|never|no longer)|n['’]t)(?: \w+)?) $")
+_CALLED_WRONG = re.compile(r"#(?: I \w+)? (?:is|was) (?:wrong|incorrect|not (?:correct|right))\b")
 # These say nothing about a figure.
 HARMLESS = re.compile(rf"""
     (?:(?i:hi|hello|hey|thanks|thank\ you|sure|yes|ok|okay|of\ course|got\ it|noted|sorry
@@ -247,7 +251,7 @@ _FIGURE_NEXT = rf"(?=\s+(?:[~(]|(?:{_KIND}|{_WHAT}|[QH]\d|\d{{4}})\b))"
 _SENTENCE_END = re.compile(
     r"(?<=[.!?])(?<!\bCo\.)(?<!\b[A-Z]\.)"
     rf"(?!(?:(?<=\b(?:Inc|Ltd|Plc|LLC)\.)|(?<=\bCorp\.)){_FIGURE_NEXT})"
-    r"\s+(?=[^a-z])|\s*\n\s*")
+    r"\s+(?=[^a-z])|(?<!\s)\s*\n\s*")
 DOT_IN_A_SENTENCE = re.compile(
     r"(?:\.(?=\s+[a-z])|(?<=\bCo)\.(?=\s)|(?<=\b[A-Z])\.(?=\s)"
     rf"|(?:(?<=\b(?:Inc|Ltd|Plc|LLC))|(?<=\bCorp))\.{_FIGURE_NEXT})")
@@ -424,7 +428,9 @@ def figures_of(
             for one, other in combinations(figures, 2))
         return [(amount, replace(figure, is_sure=is_sure))
                 for amount, figure in zip(amounts_in(text), figures)]
-    return _glimpses(text, asked_for.figure if asked_for else None, question or "")
+    asked_about = [asked_for.figure] if asked_for else [
+        figure for sentence in sentences_of(question or "") for _, figure in _figures_inside(sentence)]
+    return _glimpses(text, asked_about[0] if len(asked_about) == 1 else None, question or "")
 
 
 def _with_question(
@@ -449,29 +455,38 @@ def _with_question(
     return figure
 
 
+def _figures_inside(sentence: Sentence) -> list[tuple[re.Match, Figure]]:
+    """The figures that a sentence names, however it goes on: "€5 million in 2023,
+    up from the year before" is of 2023."""
+    found = [(match, figure_said(match, sentence.days[:1]))
+             for match in _FIGURE_INSIDE.finditer(sentence.outline)]
+    return [(match, said.figure) for match, said in found if said and said.figure.subject]
+
+
 def _glimpses(
     text: str, asked: Optional[Figure], question: str,
 ) -> list[tuple[re.Match, Optional[Figure]]]:
-    """What the amounts of a text that is not plain are perhaps the values of."""
+    """What the amounts of a text that is not plain are perhaps the values of: of
+    the figure that the sentence names beside it, or of the one that was asked for."""
     found: list[tuple[re.Match, Optional[Figure]]] = []
     now = "" if days_in(text) or days_in(question) else today().isoformat()
+    day_asked = asked.day if asked else ""
+    guess = asked and replace(asked, day=day_asked or now, is_sure=False, is_asked=True)
     for sentence in sentences_of(text):
+        places = [place.start() for place in re.finditer("#", sentence.outline)]
+        values = [place for place in places if not (
+            _NOT_ITS_VALUE.search(sentence.outline, max(0, place - 40), place) or _CALLED_WRONG.match(sentence.outline, place))]
         seen: dict[int, Figure] = {}
-        for match in _GLIMPSE.finditer(sentence.outline):
-            said = figure_said(match, sentence.days)
-            if said and said.figure.subject:
-                day = said.figure.day or (asked.day if asked else "") or now
-                seen[sentence.outline.count("#", 0, match.end()) - 1] = replace(
-                    said.figure, day=day, is_sure=False)
-        guess = asked and replace(asked, is_sure=False, is_asked=True)
-        # "It is €0.65. I will keep an eye on it.": the first one is an answer.
-        match = _STATEMENT.fullmatch(sentence.outline) if asked else None
-        said = figure_said(match, sentence.days) if match else None
-        if said and said.figure.can_be(asked):
-            guess = replace(asked, day=said.figure.day or asked.day or now, is_sure=False)
-        found += [
-            (amount, seen.get(number) or guess)
-            for number, amount in enumerate(sentence.amounts)]
+        named, start = _figures_inside(sentence), 0
+        for number, (match, figure) in enumerate(named):
+            stop = named[number + 1][0].start() if number + 1 < len(named) else len(sentence.outline)
+            beside = ([place for place in values if match.end() <= place < stop]
+                      or [place for place in values if start <= place < match.start()][::-1])
+            if beside:
+                seen[beside[0]] = replace(figure, day=figure.day or day_asked or now, is_sure=False)
+            start = match.end()
+        found += [(amount, seen.get(place) or (guess if place in values else None))
+                  for amount, place in zip(sentence.amounts, places)]
     return found
 
 

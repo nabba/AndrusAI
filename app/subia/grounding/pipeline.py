@@ -27,7 +27,7 @@ from .belief_adapter import BeliefAdapter, Phase2BeliefAdapter
 from .claims import date_phrase, extract_claims, is_dated, without_marks
 from .correction import CorrectionCapture, DetectedCorrection
 from .evidence import EvidenceCheck, GroundingDecision, decide_for_claim
-from .notation import CODES, days_written
+from .notation import CODES, days_written, same_amount
 from .rewriter import not_checked_notice, rewrite_response, RewriterResult
 from .source_registry import SourceRegistry, get_default_registry
 
@@ -128,7 +128,11 @@ class GroundingPipeline:
                 # backing. It must not go against what the user has said it is.
                 contradicts = (
                     verdict.may_contradict or verdict.decision == GroundingDecision.BLOCK)
-                if needs_backing or contradicts and not c.is_asked:
+                if contradicts and c.is_asked:
+                    # An answer that gives the known value can give others, too.
+                    contradicts = not any(
+                        same_amount(other.normalized_value, verdict.backing_belief.value) for other in claims)
+                if needs_backing or contradicts:
                     verdicts.append(verdict)
                 elif verdict.is_unchecked:
                     is_unchecked = True
