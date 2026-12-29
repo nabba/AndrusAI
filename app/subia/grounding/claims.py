@@ -39,6 +39,7 @@ class FactualClaim:
     subject: str = ""            # whose figure, e.g. "tallink"; "" if unclear
     day: str = ""                # of which day, e.g. "2022-04-14"
     form: str = ""               # of the company, as written: "group"
+    form_elsewhere: str = ""     # what is said of that name in another sentence
 
     def is_high_stakes(self) -> bool:
         """High-stakes = numeric + (date OR source) → must be backed."""
@@ -110,6 +111,7 @@ class Figure:
     subject: str      # whose: "tallinna_sadam"
     day: str          # "2022-04-14"; see notation.split_days
     form: str = field(default="", compare=False)    # see `same_company`
+    form_elsewhere: str = field(default="", compare=False)
 
 
 _QUALIFIER = (r"(?:net|gross|operating|adjusted|unadjusted|pre-tax|average|highest|lowest"
@@ -566,13 +568,23 @@ def figure_meant(texts: list[str], question: str = "") -> Optional[Figure]:
         return None
     if about[0] in _ADDS_UP and _for_how_long_is_unclear([*texts, question]):
         return None
-    # "Porsche was €65. Porsche SE is a holding." does not say whose price it is.
-    forms = (next((found for text in texts[:-1] if (found := forms_of(subject, text))), None)
-             or forms_of(subject, texts[-1]) | forms_of(subject, question))
-    if not is_one_company(forms):
+    forms = _first_forms(subject, texts[:-1])
+    elsewhere: set[str] = set()
+    if not forms:
+        # "Porsche was €65. Porsche SE is a holding." does not say whose price
+        # it is, unless one was asked for.
+        forms = _first_forms(subject, [
+            asked for asked in _SENTENCE_END.split(question) if topics_in(asked)])
+        elsewhere = forms_of(subject, texts[-1]) | forms_of(subject, question)
+    if not is_one_company(forms | elsewhere):
         return None
     # Said without a day, it is about the day it is said.
-    return Figure(*about, subject, day or today().isoformat(), full_form(forms))
+    return Figure(*about, subject, day or today().isoformat(), full_form(forms),
+                  "" if forms else full_form(elsewhere))
+
+
+def _first_forms(subject: str, texts: Iterable[str]) -> set[str]:
+    return next((found for text in texts if (found := forms_of(subject, text))), set())
 
 
 # "Fell by €0.03", "about €0.60", "€0.03 lower", "between €0.50 and €0.70",
@@ -682,7 +694,8 @@ def says_which_kind(text: str) -> bool:
 
 def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
     """Whether the words after an amount make it another figure than ``figure``."""
-    after = _sentence_at(text, amount.start()).partition(amount[0])[2]
+    end = _SENTENCE_END.search(text, amount.end())
+    after = text[amount.end():end.start() if end else None]
     others = [found.start() for pattern, _ in _TOPIC_HINTS if (found := pattern.search(after))]
     words = after[:min(others, default=None)].split()
     while others and words and _IS_QUALIFIER.fullmatch(words[-1]):
@@ -782,6 +795,7 @@ def extract_claims(draft: str, question: str = "") -> list:
             subject=figure.subject if figure else "",
             day=figure.day if figure else "",
             form=figure.form if figure else "",
+            form_elsewhere=figure.form_elsewhere if figure else "",
         ))
 
     return out

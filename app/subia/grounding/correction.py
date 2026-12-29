@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter
@@ -354,7 +354,9 @@ def _figure_corrected(
     """Which figure the user corrects. None unless it is clear."""
     texts = {_without_requests(message, value, also_to_change=change) for change in (True, False)}
     figure, *others = (_figure_said(text, value, prior_response) for text in texts)
-    same = all(figure == other and (not figure or figure.form == other.form) for other in others)
+    same = all(
+        figure == other and (not figure or (figure.form, figure.form_elsewhere)
+                             == (other.form, other.form_elsewhere)) for other in others)
     return figure if same else None
 
 
@@ -393,16 +395,30 @@ def _figure_said(
 
 def _amounts_said_of(figure: Figure, answer: str) -> list[re.Match]:
     """The amounts in an answer that are given for a figure. A single one is."""
-    from .claims import _sentence_at, forms_of, subjects_in, topics_in
+    from .claims import _SENTENCE_END, _sentence_at, topics_in
     amounts = amounts_in(answer)
     if len(amounts) == 1:
         return amounts
-    sentences = [_sentence_at(answer, amount.start()) for amount in amounts]
-    of_it = {sentence for sentence in set(sentences)
-             if (figure.topic, figure.measure) in topics_in(sentence)
-             and figure.subject in (subjects_in(sentence) or {figure.subject})
-             and same_company(figure.form, full_form(forms_of(figure.subject, sentence)))}
-    return [amount for amount, sentence in zip(amounts, sentences) if sentence in of_it]
+    given, end = [], 0
+    for amount in amounts:
+        sentence = _sentence_at(answer, amount.start())
+        # In "Porsche AG share price was ~; Porsche SE share price was ~", what
+        # stands before the second amount tells whose it is.
+        since = answer[end:amount.start()]
+        since = since[max((stop.end() for stop in _SENTENCE_END.finditer(since)), default=0):]
+        if (figure.topic, figure.measure) in topics_in(sentence) and _can_be_of(
+                figure, since if topics_in(since) else sentence):
+            given.append(amount)
+        end = amount.end()
+    return given
+
+
+def _can_be_of(figure: Figure, text: str) -> bool:
+    """Whether what a text says of a figure can be of the company of this one."""
+    from .claims import forms_of, subjects_in
+    forms = forms_of(figure.subject, text)
+    return figure.subject in (subjects_in(text) or {figure.subject}) and (
+        not forms or any(same_company(figure.form, form) for form in forms))
 
 
 _SCALED = re.compile(rf"\d\s*(?:{SCALE}|[kmb])\b", re.IGNORECASE)
@@ -451,6 +467,7 @@ class DetectedCorrection:
     subject: str = ""                    # e.g. "tallink"; "" if unclear
     day: str = ""                        # e.g. "2022-04-14"
     form: str = ""                       # e.g. "group", for "Tallink Grupp"
+    form_elsewhere: str = ""             # see FactualClaim
     attributed_date: str = ""
     matched_pattern: str = ""
     suggested_source_phrase: str = ""    # e.g. "Tallinn Stock Exchange"
@@ -507,6 +524,7 @@ class CorrectionCapture:
                     subject=figure.subject if figure else "",
                     day=figure.day if figure else "",
                     form=figure.form if figure else "",
+                    form_elsewhere=figure.form_elsewhere if figure else "",
                     attributed_date=date,
                     matched_pattern=pattern.pattern[:60],
                     suggested_source_phrase=source,
@@ -553,26 +571,30 @@ class CorrectionCapture:
         newest, under all that is known of the name of the company.
 
         While "Porsche" is being stored, another session, perhaps on another
-        server, can store "Porsche AG". Each looks after it has stored, so at
-        least one of them sees both."""
+        server, can store "Porsche AG" or "Porsche SE". Each looks after it has
+        stored, so at least one of them sees both. Until then the value stands
+        under the name that was said, where it replaces no other company's."""
         from .evidence import beliefs_about, topic_key_for
-        stored = None
-        for _ in range(_LOOKS):
+        unclear = _UnclearCompany("there are corrections for several companies of that name")
+        if beliefs_about(claim, self._beliefs) is None:
+            raise unclear
+        forms = [claim.form, claim.form_elsewhere]
+        newest = self._beliefs.upsert(
+            topic_key_for(replace(claim, form=full_form(forms))),
+            claim.normalized_value, evidence, confidence=0.9)
+        report["belief_upserted"] = True
+        for look in range(_LOOKS):
             known = beliefs_about(claim, self._beliefs)
+            if known is None and look:
+                return      # it was clear when the value got its name
             if known is None:
-                if stored:
-                    self._beliefs.retract(stored.belief_id, "unclear_company")
-                    report["belief_upserted"] = False
-                raise _UnclearCompany("there are corrections for several companies of that name")
+                self._beliefs.retract(newest.belief_id, "unclear_company")
+                report["belief_upserted"] = False
+                raise unclear
             # "Porsche" is "Porsche AG", if that is the only one known.
-            claim.form = full_form([claim.form, *(belief.form for belief in known)])
-            key = topic_key_for(claim)
-            if not stored:
-                stored = newest = self._beliefs.upsert(
-                    key, claim.normalized_value, evidence, confidence=0.9)
-                report["belief_upserted"] = True
-                continue
-            of_the_day = [belief for belief in known if belief.day == stored.day]
+            key = topic_key_for(replace(
+                claim, form=full_form([*forms, *(belief.form for belief in known)])))
+            of_the_day = [belief for belief in known if belief.day == newest.day]
             newest = next(iter(of_the_day), newest)
             has_its_name = newest.topic_key == key
             if not has_its_name:
@@ -635,6 +657,7 @@ class CorrectionCapture:
                 subject=correction.subject,
                 day=correction.day,
                 form=correction.form,
+                form_elsewhere=correction.form_elsewhere,
             )
             try:
                 self._save(fake_claim, [{

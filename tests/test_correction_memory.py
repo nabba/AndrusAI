@@ -387,6 +387,44 @@ def test_the_newest_of_two_corrections_stays(either_pipeline, monkeypatch, compa
             either_pipeline().beliefs.find_all_days("share_price@porsche")] == [("ag", "€85")]
 
 
+def test_a_second_company_of_the_name_can_turn_up_while_saving(either_pipeline, monkeypatch):
+    _teach(either_pipeline, PRICE.format("Porsche AG", "€80"), "actually it's €85")
+    one = either_pipeline()
+    store, other = one.beliefs.upsert, [PRICE.format("Porsche SE", "€60")]
+
+    def upsert(*what: Any, **how: Any) -> GroundedBelief:
+        if other:
+            _teach(either_pipeline, other.pop(), "actually it's €65")
+        return store(*what, **how)
+
+    monkeypatch.setattr(one.beliefs, "upsert", upsert)
+    one.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
+
+    assert {(belief.form, belief.value) for belief in either_pipeline().beliefs.find_all_days(
+        "share_price@porsche")} == {("ag", "€85"), ("se", "€65")}
+
+
+@pytest.mark.parametrize("known, value, decision", [
+    ({"AG": "€85", "SE": "€65"}, "€85", GroundingDecision.ESCALATE),
+    ({"AG": "€85", "SE": "€65"}, "€65", GroundingDecision.ESCALATE),
+    ({"AG": "€85"}, "€85", GroundingDecision.ESCALATE),
+    ({"AG": "€85"}, "€70", GroundingDecision.ESCALATE),
+    ({"SE": "€65"}, "€65", GroundingDecision.ALLOW),
+    ({"SE": "€65"}, "€70", GroundingDecision.BLOCK),
+])
+def test_what_else_is_said_of_a_company_does_not_tell_whose_price_it_is(
+    either_pipeline, known, value, decision,
+):
+    for form, right in known.items():
+        _teach(either_pipeline, PRICE.format(f"Porsche {form}", "€80"), f"actually it's {right}")
+    price, other = PRICE.format("Porsche", value), "Porsche SE is a holding company."
+
+    for draft, question in ((f"{price} {other}", ""), (f"{other} {price}", ""),
+                            (price, "Is Porsche SE a holding? What was the price?")):
+        assert either_pipeline().check_egress(
+            draft, user_message=question).decision == decision
+
+
 @pytest.mark.parametrize("known, other", [
     ("Acme AB", "AS Acme"), ("AB Acme", "Acme AS"), ("AS Acme", "AB Acme"),
     ("Acme Group AB", "AS Acme Group"),
@@ -418,8 +456,11 @@ def test_what_the_answer_says_of_another_company_does_not_count(beliefs, pipelin
             pipeline, said, "No, Tallink share price was €0.60 on April 14, 2022.")[0]
     porsche = "{} {} adjusted for the split.".format(
         PRICE.format("Porsche AG", "€80"), PRICE.format("Porsche SE", "€60").rstrip("."))
-    assert "NOT SAVED" not in _teach(
-        pipeline, porsche, "No, the Porsche AG share price was €85 on April 14, 2022.")[0]
+    for said in porsche, porsche.replace(". Porsche", "; Porsche"):
+        assert "NOT SAVED" not in _teach(
+            pipeline, said, "No, the Porsche AG share price was €85 on April 14, 2022.")[0]
+        assert "NOT SAVED" in _teach(
+            pipeline, said, "No, the Porsche SE share price was €65 on April 14, 2022.")[0]
     profits = ("Tallink net profit was €10 million in Q3 2024."
                " Nordea net profit was €0.20 per share in Q3 2024.")
     assert "NOT SAVED" not in _teach(

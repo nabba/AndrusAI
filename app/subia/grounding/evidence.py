@@ -75,12 +75,15 @@ def beliefs_about(
     Most companies are called with and without "Group" or "AG". But once there
     are beliefs about "Porsche AG" and "Porsche SE", "Porsche" can be either:
     None for a claim about it, and what is stored about it is left out for both.
+    Also when another sentence speaks of "Porsche SE", and what is known is not
+    about that one.
     """
     known = belief_adapter.find_all_days(_about(claim))
     others = [belief.form for belief in known if not same_company(claim.form, belief.form)]
     found = [belief for belief in known if same_company(claim.form, belief.form)
              and not any(same_company(belief.form, other) for other in others)]
-    return found if is_one_company(belief.form for belief in found) else None
+    forms = [claim.form_elsewhere, *(belief.form for belief in found)]
+    return found if is_one_company(forms) else None
 
 
 def _belief_for(
