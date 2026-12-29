@@ -12,6 +12,7 @@ from __future__ import annotations
 import itertools
 import re
 import sys
+import time
 from unittest.mock import MagicMock, patch
 from contextlib import contextmanager
 
@@ -137,6 +138,7 @@ class _Graph:
 
     def __init__(self) -> None:
         self.nodes: dict[str, dict] = {}
+        self.written_at: dict[str, str] = {}
 
     def __enter__(self) -> "_Graph":
         return self
@@ -149,13 +151,23 @@ class _Graph:
 
     def run(self, cypher: str, params: dict | None = None) -> list[dict]:
         if cypher.startswith("MATCH"):
-            return [{"id": key, "status": node.get("belief_status")}
+            return [{"id": key, "status": node.get("belief_status"),
+                     "written_at": self.written_at.get(key, "")}
                     for key, node in self.nodes.items()]
         if "old_id" in params:
             for key in params.values():
                 self.nodes.setdefault(key, {})
             return []
-        node = self.nodes.setdefault(params["belief_id"], {})
+        key = params["belief_id"]
+        node = self.nodes.setdefault(key, {})
+        if "seen" in params:
+            locked, _, rest = cypher.partition(
+                "WITH b WHERE coalesce(toString(b.last_synced_at), '') IN $seen")
+            assert "SET b.belief_id = $belief_id" in locked and "b.last_synced_at =" in rest
+            if self.written_at.get(key, "") not in params["seen"]:
+                return []
+            cypher = rest
+        self.written_at[key] = f"{len(self.written_at)}:{time.perf_counter_ns()}"
         always, _, unless = cypher.partition("WITH b WHERE")
         if unless:
             assert "NOT coalesce(b.belief_status, '') IN $stays" in unless
@@ -243,20 +255,28 @@ class TestAStatusThatComesLate:
         assert graph.nodes["b-1"]["belief_status"] == "ACTIVE"
         assert self._reconcile({"b-1": "ACTIVE"})["synced"] == 0
 
-    @pytest.mark.parametrize("before", [None, "SUSPENDED"])
-    def test_the_reconciler_leaves_what_was_replaced_since_it_read(self, graph, before):
+    @pytest.mark.parametrize("before,read,then", [
+        (before, read, then) for before in (None, "ACTIVE", "SUSPENDED", "SUPERSEDED", "RETRACTED")
+        for read, then in (("ACTIVE", "SUSPENDED"), ("SUSPENDED", "ACTIVE"), ("ACTIVE", "SUPERSEDED"),
+                           ("ACTIVE", "RETRACTED"), ("SUPERSEDED", "RETRACTED"))])
+    def test_the_reconciler_leaves_what_was_written_since_it_read(self, graph, before, read, then):
+        """Whatever Neo4j said before, a change that comes in between stays."""
         from app.memory import belief_outbox
         from app.subia.belief import neo4j_mirror
 
-        def read_and_replace() -> list[dict]:
-            neo4j_mirror.mirror_belief("b-1", belief_status="SUPERSEDED")
-            return [{"belief_id": "b-1", "belief_status": "ACTIVE"}]
+        def read_before_a_change() -> list[dict]:
+            neo4j_mirror.mirror_belief("b-1", belief_status=then)
+            return [{"belief_id": "b-1", "belief_status": read}]
 
         if before:
             neo4j_mirror.mirror_belief("b-1", belief_status=before)
-        with patch.object(belief_outbox, "_fetch_all_postgres_beliefs", side_effect=read_and_replace):
+        with patch.object(belief_outbox, "_fetch_all_postgres_beliefs",
+                          side_effect=read_before_a_change):
             belief_outbox.reconcile_belief_outbox()
-        assert graph.nodes["b-1"]["belief_status"] == "SUPERSEDED"
+        after = graph.nodes["b-1"]["belief_status"]
+        assert after == then or after == before     # never what was read too early
+        self._reconcile({"b-1": then})
+        assert graph.nodes["b-1"]["belief_status"] == then
 
 
 # ═════════════════════════════════════════════════════════════════════════

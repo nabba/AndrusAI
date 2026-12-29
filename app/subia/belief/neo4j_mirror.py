@@ -112,7 +112,7 @@ def mirror_belief(
     confidence: float | None = None,
     belief_status: str | None = None,
     formed_at: datetime | None = None,
-    is_wrong: Collection[str | None] = (),
+    seen: Collection[str] | None = None,
 ) -> bool:
     """Upsert a :Belief node with the supplied fields. Best-effort.
 
@@ -120,8 +120,11 @@ def mirror_belief(
     key; everything else is optional. This lets callers issue partial
     updates (e.g., status-only after retract) without overwriting fields
     they don't have loaded. A belief that was replaced or withdrawn does not
-    become active again, see ``STAYS``, unless the status it has here is one of
-    those that are known to be wrong.
+    become active again, see ``STAYS``.
+
+    ``seen`` is for who corrects what is here: when the node was last written,
+    as they saw it ("" for never). Then all is written, but only if nobody has
+    written the node since.
 
     Returns True on success, False if Neo4j is unavailable or the write
     failed. Callers should not branch on the return value — it's for
@@ -142,17 +145,20 @@ def mirror_belief(
     if confidence is not None:
         set_clauses.append("b.confidence = $confidence")
         params["confidence"] = float(confidence)
-    status_clause = ""
+    # A write locks the node. So each comparison comes after one, and nobody can
+    # change what is compared before the next write.
+    unless_changed = status_clause = ""
+    if seen is not None:
+        unless_changed = ("SET b.belief_id = $belief_id\n    "
+                          "WITH b WHERE coalesce(toString(b.last_synced_at), '') IN $seen")
+        params["seen"] = list(seen)
     if belief_status is not None:
-        # After the other fields: writing those locks the node, so nobody can
-        # change its status between the comparison and the write.
         status_clause = "SET b.belief_status = $belief_status"
         params["belief_status"] = belief_status
-        if stays := [status for status in STAYS.get(belief_status, ())
-                     if status not in is_wrong]:
+        if seen is None and belief_status in STAYS:
             status_clause = (
                 "WITH b WHERE NOT coalesce(b.belief_status, '') IN $stays\n    " + status_clause)
-            params["stays"] = stays
+            params["stays"] = list(STAYS[belief_status])
 
     on_create_clause = ""
     if formed_at is not None:
@@ -165,6 +171,7 @@ def mirror_belief(
     cypher = f"""
     MERGE (b:Belief {{belief_id: $belief_id}})
     {on_create_clause}
+    {unless_changed}
     SET {", ".join(set_clauses)}
     {status_clause}
     """

@@ -112,10 +112,11 @@ def _is_neo4j_auth_error(exc: BaseException) -> bool:
     return any(frag in s for frag in _NEO4J_AUTH_ERROR_FRAGMENTS)
 
 
-def _fetch_existing_neo4j_belief_ids() -> dict[str, set[str | None]] | None:
-    """Return the ``belief_id`` of every ``:Belief`` node in Neo4j, with the
-    status it has there. None for a node that only stands for an edge so far;
-    more than one when two writers created the node at the same moment.
+def _fetch_existing_neo4j_belief_ids() -> dict[str, dict[str, str | None]] | None:
+    """Return the ``belief_id`` of every ``:Belief`` node in Neo4j, with its
+    status by when it was last written. ``{"": None}`` for a node that only
+    stands for an edge so far; more than one entry when two writers created
+    the node at the same moment.
 
     Returns None when Neo4j is unavailable (caller should skip the run).
 
@@ -154,11 +155,12 @@ def _fetch_existing_neo4j_belief_ids() -> dict[str, set[str | None]] | None:
     try:
         with driver.session() as session:
             result = session.run(
-                "MATCH (b:Belief) RETURN b.belief_id AS id, b.belief_status AS status")
-            found: dict[str, set[str | None]] = {}
+                "MATCH (b:Belief) RETURN b.belief_id AS id, b.belief_status AS status, "
+                "coalesce(toString(b.last_synced_at), '') AS written_at")
+            found: dict[str, dict[str, str | None]] = {}
             for record in result:
                 if record["id"]:
-                    found.setdefault(record["id"], set()).add(record["status"])
+                    found.setdefault(record["id"], {})[record["written_at"]] = record["status"]
             return found
     except Exception as exc:
         if _is_neo4j_auth_error(exc):
@@ -203,7 +205,8 @@ def reconcile_belief_outbox() -> dict[str, int]:
     }
 
     # Neo4j first: a status is copied there after it is stored in Postgres. So
-    # what Postgres says after this is newer, and right where the two differ.
+    # what Postgres says after this is newer, and right where the two differ,
+    # unless somebody writes the belief in Neo4j before it is corrected.
     in_neo4j = _fetch_existing_neo4j_belief_ids()
     pg_rows = _fetch_all_postgres_beliefs()
     counts["postgres_total"] = len(pg_rows)
@@ -222,8 +225,8 @@ def reconcile_belief_outbox() -> dict[str, int]:
 
     for row in pg_rows:
         bid, status = row["belief_id"], row.get("belief_status")
-        there = in_neo4j.get(bid, set())
-        if there == {status}:
+        there = in_neo4j.get(bid, {})
+        if set(there.values()) == {status}:
             continue
         ok = neo4j_mirror.mirror_belief(
             bid,
@@ -231,7 +234,7 @@ def reconcile_belief_outbox() -> dict[str, int]:
             confidence=row.get("confidence"),
             belief_status=status,
             formed_at=row.get("formed_at"),
-            is_wrong=there,
+            seen=there or [""],
         )
         if ok:
             counts["synced"] += 1
