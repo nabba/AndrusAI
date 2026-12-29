@@ -42,6 +42,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import psycopg2
@@ -51,11 +52,27 @@ logger = logging.getLogger(__name__)
 
 _pool: pg_pool.ThreadedConnectionPool | None = None
 _pool_lock = threading.Lock()
-# The connection of the ``transaction()`` that the caller is in.
-_in_transaction: ContextVar[Any] = ContextVar("control_plane_transaction", default=None)
 
 
-_FAILED = 3     # psycopg2.extensions.TRANSACTION_STATUS_INERROR
+@dataclass
+class _Transaction:
+    """The ``transaction()`` that the caller is in."""
+    connection: Any
+    failed: bool = False
+
+    @contextmanager
+    def noting_failures(self) -> Iterator[None]:
+        """The caller may swallow the error, and PostgreSQL does not know of a
+        query that failed before it was sent."""
+        try:
+            yield
+        except BaseException:
+            self.failed = True
+            raise
+
+
+_in_transaction: ContextVar[Optional[_Transaction]] = ContextVar(
+    "control_plane_transaction", default=None)
 
 
 class DBUnavailable(Exception):
@@ -347,8 +364,9 @@ def execute_required(
             (pool is reset as a side effect)
         psycopg2.Error: SQL error (missing table/column, syntax, etc.)
     """
-    if (conn := _in_transaction.get()) is not None:
-        return _run_query(conn, query, params, fetch)
+    if (within := _in_transaction.get()) is not None:
+        with within.noting_failures():
+            return _run_query(within.connection, query, params, fetch)
     p = get_pool()
     if not p:
         _diag_record_failure("pool_unavailable")
@@ -376,8 +394,9 @@ def transaction() -> Iterator[None]:
     or none does. Raises like ``execute_required``, and also when a query of the
     block failed and only its error was swallowed.
     """
-    if _in_transaction.get() is not None:
-        yield       # part of the one around it
+    if (within := _in_transaction.get()) is not None:
+        with within.noting_failures():
+            yield       # part of the one around it
         return
     p = get_pool()
     if not p:
@@ -387,12 +406,13 @@ def transaction() -> Iterator[None]:
     try:
         conn = _checkout(p)
         conn.autocommit = False
-        token = _in_transaction.set(conn)
+        within = _Transaction(conn)
+        token = _in_transaction.set(within)
         try:
             yield
         finally:
             _in_transaction.reset(token)
-        if conn.get_transaction_status() == _FAILED:
+        if within.failed:
             raise psycopg2.InternalError("a query of the transaction failed")
         conn.commit()
         done = True

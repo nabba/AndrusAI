@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -275,6 +275,8 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
     "{} This is the adjusted share price.", "{} That is the average Tallink price.",
     "This is the adjusted one. {}", "{} This refers to the average price.",
     "{} Based on the adjusted share price.", "{} The source gives the split-adjusted price.",
+    "{} This is the median share price.", "{} It is an estimate.", "{} (The opening price.)",
+    "{} It is not adjusted for splits but adjusted for dividends.", "{} It is not only adjusted.",
 ])
 def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, note):
     for correction in "actually it's €0.60", "No, Tallink share price was €0.60 on April 14, 2022.":
@@ -299,6 +301,9 @@ def test_another_kind_of_price_is_not_the_price(beliefs, pipeline, kind):
     "{} Volume was adjusted for the season.", "{} The share price of Nordea is adjusted.",
     "{} Net debt fell on average.", "Volume (adjusted) was high. {}",
     "{} Nordea's revenue rose (it was adjusted for one-offs).",
+    "{} The price is not adjusted for splits.", "{} It isn't an average.",
+    "{} This is not the median price.", "{} The price is expected to rise.",
+    "{} This was the highest price of the year.", "{} The target price is not known.",
 ])
 def test_a_note_about_something_else_changes_nothing(beliefs, pipeline, note):
     assert "NOT SAVED" not in _teach(
@@ -741,9 +746,8 @@ class _Connection:
     closed = 0
 
     def __init__(self) -> None:
-        self.asked: list[str] = []
         self.autocommit = True
-        self.status = 0
+        self.asked: list[str] = []
 
     def cursor(self) -> _Connection:
         return self
@@ -756,11 +760,7 @@ class _Connection:
     def execute(self, query: str, _params: tuple = ()) -> None:
         self.asked.append(query + (" alone" if self.autocommit else ""))
         if query == "wrong":
-            self.status = 3
             raise _DatabaseError("wrong")
-
-    def get_transaction_status(self) -> int:
-        return self.status
 
     def commit(self) -> None:
         self.asked.append("commit")
@@ -819,6 +819,26 @@ def test_a_transaction_with_a_failed_query_changes_nothing(connections, swallowe
     assert back == made and [connection.closed for connection in made] == [1, 0]
 
 
+def test_an_error_that_postgresql_does_not_know_of_counts_too(connections, monkeypatch):
+    def unsent(_self: _Connection, query: str, _params: tuple = ()) -> None:
+        if query == "wrong":
+            raise _DatabaseError("can't adapt type")
+
+    monkeypatch.setattr(_Connection, "execute", unsent)
+    made, _ = connections
+    with pytest.raises(_DatabaseError):
+        with db.transaction():
+            db.execute_required("one")
+            db.execute("wrong")
+    with pytest.raises(_DatabaseError):
+        with db.transaction():
+            with suppress(ValueError), db.transaction():
+                db.execute_required("one")
+                raise ValueError("only half of it is done")
+
+    assert [(connection.asked, connection.closed) for connection in made] == [([], 1)] * 2
+
+
 def test_a_connection_that_cannot_be_used_restarts_the_pool(connections, monkeypatch):
     restarts: list = []
     monkeypatch.setattr(db, "_reset_pool", lambda: restarts.append(1))
@@ -830,7 +850,7 @@ def test_a_connection_that_cannot_be_used_restarts_the_pool(connections, monkeyp
 
 
 def _unusable(connection: _Connection, _value: bool) -> None:
-    if hasattr(connection, "status"):       # not while it is being made
+    if hasattr(connection, "asked"):        # not while it is being made
         raise _ConnectionLost("closed")
 
 

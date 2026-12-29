@@ -685,12 +685,28 @@ _NOT_OF_A_NOUN = (
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
 _KIND_SAID_LATER = re.compile(
-    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross)"
+    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross|median|intraday"
+    r"|pre-market|after-hours|(?:un)?diluted|normali[sz]ed)"
     + _NOT_OF_A_NOUN, re.IGNORECASE)
 _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
+# These say what a figure is only next to it or with an article: "the price is
+# expected to rise" and "the lowest price of the year" are said of a plain one.
+_OTHER_KINDS = (r"(?:[^\W\d_]+-)*(?:minimum|maximum|weighted|underlying|comparable|attributable|opening"
+                r"|target|estimated?|expected|forecast|consensus)")
+_CALLED_THAT = re.compile(
+    rf"[,;(–—-]\s*(?:an?|the|its)\s+(?P<alone>{_OTHER_KINDS})"
+    r"(?:\s+(?:closing|share|stock|price|figure|value|one))*\s*(?:$|[^\w\s])"
+    r"|\b(?:this|that|it|these|those|which|here|prices?|figures?|values?|one|amount)\s+"
+    r"(?:is|was|are|were|shows?|gives?|means?|represents?|reflects?|refers?\s+to)\s+"
+    r"(?:(?:only|just|merely|really|actually)\s+)?(?:an?|the|its|their)\s+"
+    rf"(?:[\w’'-]+\s+){{0,2}}?(?P<named>{_OTHER_KINDS})\b", re.IGNORECASE)
 _A_KIND = re.compile(
-    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross|average)\b",
-    re.IGNORECASE)
+    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross|average|median"
+    r"|intraday|pre-market|after-hours|(?:un)?diluted|normali[sz]ed)\b", re.IGNORECASE)
+_NOT_THAT_KIND = re.compile(    # but "not only adjusted", "not fully adjusted"
+    r"(?:\b(?:not|never|neither|nor|no\s+longer)|n['’]t)\s+"
+    r"(?:(?:an?|the|its|on|in|been|being|yet|even|really|actually|currently)\s+){0,3}"
+    r"(?:[^\W\d_]+-)*" + _A_KIND.pattern, re.IGNORECASE)
 _CLAUSE_BEGINS = re.compile(     # not in "April 14, 2022"
     r"(,(?!\s*\d{4}\b)|[;()]|\s[–—-]\s|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
     r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
@@ -830,7 +846,12 @@ def _is_said_of_another_kind(figure: Figure, _form: str, sentence: str) -> bool:
 
 def _is_of_another_kind(figure: Figure, text: str) -> bool:
     """Whether what a text says of a figure makes it another one: "adjusted"."""
-    said = {"_".join(kind[0].lower().split()) for kind in _KIND_SAID_LATER.finditer(text)}
+    denied = [_A_KIND.search(kind[0])[0].lower() for kind in _NOT_THAT_KIND.finditer(text)]
+    if any(kind in re.split("[_ -]", kind_of) for kind in denied for kind_of in _kinds(figure.measure)):
+        return True
+    text = _NOT_THAT_KIND.sub(" ", text)
+    said = {(kind["alone"] or kind["named"]).lower() for kind in _CALLED_THAT.finditer(text)}
+    said |= {"_".join(kind[0].lower().split()) for kind in _KIND_SAID_LATER.finditer(text)}
     # "Up 5% on average" does not make the price an average one.
     if _AVERAGE_SAID_LATER.search(_MOVED_ON_AVERAGE.sub("", text)):
         said.add("average")
@@ -845,7 +866,8 @@ def _said_of_a_kind(text: str) -> list[tuple[str, bool]]:
     """The sentences that say what kind of a figure something is, and give no
     amount. And whether they name a figure."""
     return [(sentence, bool(topics_in(sentence))) for sentence in _SENTENCE_END.split(text)
-            if _A_KIND.search(sentence) and not amounts_in(sentence)]
+            if (_A_KIND.search(sentence) or _CALLED_THAT.search(sentence))
+            and not amounts_in(sentence)]
 
 
 def _sentence_at(text: str, position: int) -> str:
