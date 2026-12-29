@@ -683,7 +683,8 @@ def test_only_what_is_known_of_the_company_itself_counts(either_pipeline):
 @pytest.mark.parametrize("saved, said", [
     ("acme_bv::2022-04-14", "Acme BV"), ("acme_bv::2022-04-14", "Acme"),
     ("acme_kg::2022-04-14", "Acme GmbH & Co. KG"), ("acme_foods_llp::2022-04-14", "Acme Foods LLP"),
-    ("acme_bv::2022-04-14::group", "Acme Group BV"),
+    ("acme_bv::2022-04-14::group", "Acme Group BV"), ("bv_acme::2022-04-14", "BV Acme"),
+    ("kg_acme_foods::2022-04-14", "Acme Foods KG"), ("acme_bv_foods::2022-04-14", "Acme Foods"),
 ])
 def test_a_price_saved_with_the_form_in_the_name_is_found(either_pipeline, saved, said):
     beliefs = either_pipeline().beliefs

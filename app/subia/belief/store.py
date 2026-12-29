@@ -291,13 +291,18 @@ class BeliefStore:
     def find_facts_of(self, whose: str) -> list[Belief]:
         """Return the active facts under every key that names ``whose``, newest
         first: ``share_price@tallink`` and ``share_price@tallink::2022-04-14``.
-        Also those of longer names, ``share_price@tallink_bv``: only the caller
-        knows whether that is the same one."""
-        name = re.sub(r"([!%_])", r"!\1", whose)
-        found = self._active_facts("content LIKE %s ESCAPE '!'", f"%@{name}%")
-        return [fact for fact in found if f"{whose}_" == (
-            fact.content.partition(_FACT_SEPARATOR)[0].partition("::")[0].partition("@")[2]
-            + "_")[:len(whose) + 1]]
+        Also those of names with more words, ``share_price@bv_tallink``: only the
+        caller knows whether that is the same one."""
+        words = whose.split("_")
+        pattern = "%".join(re.sub(r"([!%])", r"!\1", word) for word in words)
+        found = self._active_facts("content LIKE %s ESCAPE '!'", f"%@%{pattern}%")
+
+        def has_all_words(fact: Belief) -> bool:
+            key = fact.content.partition(_FACT_SEPARATOR)[0].partition("::")[0]
+            name = iter(key.partition("@")[2].split("_"))
+            return all(word in name for word in words)      # in this order
+
+        return [fact for fact in found if has_all_words(fact)]
 
     @staticmethod
     def _active_facts(condition: str, *values: str) -> list[Belief]:
