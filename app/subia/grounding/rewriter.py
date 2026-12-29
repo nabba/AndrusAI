@@ -137,13 +137,15 @@ def _day_in_words(day: str) -> str:
 # meant. The user answers them: "actually it was €12 million".
 _REPLY_ABOUT = re.compile(
     r"I (?:don't|started to say [^\n]{1,80}?, but I) have a verified figure for "
-    r"(?P<figure>[^\n]{1,200}?)(?: yet\. I|: )")
+    r"(?P<figure>[^\n]{1,200}?)(?: yet\. I|: (?P<value>[^\n]{1,200}?)(?: \(source: |\. I))")
 
 
-def figure_in(reply: str) -> Optional[Figure]:
-    """The figure that one of the replies of this module is about."""
+def figure_in(reply: str) -> Optional[tuple[str, Figure]]:
+    """The figure that one of the replies of this module is about, and the value
+    that is known for it, if any."""
     about = _REPLY_ABOUT.match(reply)
-    return named_figure(about["figure"]) if about else None
+    figure = named_figure(about["figure"]) if about else None
+    return (about["value"] or "", figure) if about and figure else None
 
 
 def _render_escalate(check: EvidenceCheck) -> str:

@@ -169,7 +169,7 @@ def _figures_before(prior_response: str) -> Optional[list[tuple[str, Figure]]]:
     """The figures that an answer gives or asks about, each with its amount. None
     if one of them is not clear."""
     asked = figure_in(prior_response)
-    given = [("", asked)] if asked else [
+    given = [asked] if asked else [
         (amount[0], figure) for amount, figure in figures_of(prior_response)]
     return given if all(
         figure and figure.is_sure and figure.is_complete for _, figure in given) else None

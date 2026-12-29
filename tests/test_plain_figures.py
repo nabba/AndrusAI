@@ -136,6 +136,22 @@ def test_a_reply_names_the_company_that_the_question_means(pipeline):
     assert sorted(_verified(pipeline).values()) == ["€65", "€90"]
 
 
+@pytest.mark.parametrize("known, unclear, clear", [
+    ("€12 million", "€13", "€13 million"), ("€12 million", "€13 billion", "€13 million"),
+    ("-€12 million", "€13 million", "-€13 million")])
+def test_an_amount_of_another_size_or_sign_is_not_saved_after_a_refusal(pipeline, known, unclear, clear):
+    """As after an answer: "€13" can be meant as "€13 million"."""
+    said = "Tallink net profit was €10 million in Q3 2024."
+    pipeline.observe_user_message(f"Actually, the net profit of Tallink in Q3 2024 was {known}.")
+    refused = pipeline.check_egress(said)
+    assert refused.decision == BLOCK
+
+    assert pipeline.observe_user_message(f"Actually, it was {unclear}.", prior_response=refused.text).not_saved
+    assert list(_verified(pipeline).values()) == [known]
+    assert not pipeline.observe_user_message(f"Actually, it was {clear}.", prior_response=refused.text).not_saved
+    assert list(_verified(pipeline).values()) == [clear]
+
+
 # ── Everything else is unclear, however it is worded ─────────────────
 
 def _verified_figures() -> list[tuple[str, str, str]]:
