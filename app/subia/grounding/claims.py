@@ -264,10 +264,14 @@ _QUOTED = re.compile(
     r"""(?<!\w)["'“‘]([^\W\d_][^"'“”‘’\n]{0,40})["'”’](?=\W|$|s\b)""")
 
 
+_JOINED = re.compile(     # "Porsche_AG", "**Porsche**_AG", but not "1_000"
+    r"(?<=[^\W\d_])[*`]*_[*_`]*(?=[^\W_])|(?<=\d)[*`]*_[*_`]*(?=[^\W\d_])")
+
+
 def without_marks(text: str) -> str:
     """The text without Markdown, and without quotes around a few words. A word
     in them is read as any other: "Tallink **adjusted** share price"."""
-    return _QUOTED.sub(r"\1", _MARKS.sub("", text))
+    return _JOINED.sub(" ", _QUOTED.sub(r"\1", _MARKS.sub("", text)))
 
 
 def without_dots_in_names(text: str) -> str:
@@ -721,16 +725,21 @@ _NOT_OF_A_NOUN = (
     r"|rather|\d+\s+times|\d+:\d+|\d+[\s-]for[\s-]\d+)\b)\w)")
 _SAID_ALONE = (r"\b(?:[^\W\d_]+-){0,3}(?:(?:un)?adjusted|(?:pre|post|before|after)-tax"
                r"|(?:before|after)\s+(?:tax|interest)|net|gross|medians?|intraday"
-               r"|pre-market|after-hours|(?:un)?diluted|normali[sz]ed")
+               r"|pre-market|after-hours|(?:un)?diluted|normali[sz]ed|weighted(?!\s+average)")
 _KIND_SAID_LATER = re.compile(_SAID_ALONE + ")" + _NOT_OF_A_NOUN, re.IGNORECASE)
 _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
-# These say what a figure is only next to it or with an article: "the price is
-# expected to rise" and "the lowest price of the year" are said of a plain one.
+# These say what a figure is only next to it, with an article or on their own: "the
+# price is expected to rise" and "the lowest price of the year" are said of a plain one.
 _OTHER_KINDS = (r"(?:[^\W\d_]+-){0,3}(?:minimum|maximum|weighted|underlying|comparable|attributable|opening"
                 r"|target|estimated?|expected|forecast|consensus)")
 _CALLED_THAT = re.compile(
-    rf"[,;(–—-]\s*(?:an?|the|its)\s+(?P<alone>{_OTHER_KINDS})"
-    r"(?:\s+(?:closing|share|stock|price|figure|value|one))*\s*(?:$|[^\w\s])"
+    rf"(?:^|[,;:([–—*]|\s-)\s*(?:(?:an?|the|its)\s+)?(?P<alone>{_OTHER_KINDS})"
+    r"(?:\s+(?:closing|share|stock|price|figure|value|one))*\s*"
+    r"(?:$|[^\w\s]|(?:on|in|for)\s+(?:[QH]?\d|[^\W\d_]+\s\d))"
+    rf"|\b(?:is|was|are|were)\s+(?P<is>{_OTHER_KINDS})\s*(?:$|[^\w\s])"
+    rf"|\b(?:on|in)\s+(?:(?:an?|the|its)\s+)?(?P<basis>{_OTHER_KINDS})\s+(?:basis|terms)\b"
+    r"|\bat\s+(?:the\s+)?(?P<at>open(?:ing)?)\b(?!\s+of\s+(?!trad))"
+    r"|\(\s*(?P<peak>highest|lowest|high|low)\s*\)"
     r"|\b(?:this|that|it|these|those|which|here|prices?|figures?|values?|one|amount)\s+"
     r"(?:is|was|are|were|shows?|gives?|means?|represents?|reflects?|refers?\s+to)\s+"
     r"(?:(?:only|just|merely|really|actually)\s+)?(?:an?|the|its|their)\s+"
@@ -771,13 +780,14 @@ _WHAT_WAS_LAST_NAMED = re.compile(
 _THE_FIGURE = re.compile(
     r"\b(?:i|we|you|he|she|everything|here|there|average"
     r"|prices?|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
-    rf"|^(?:(?:the|all|these|those|its|their|our|both|final|\w+ed|{_SAID_ALONE}|average))\s+)*"
+    # Never read in two ways, or a long row of such words takes forever.
+    rf"|^(?>(?:(?:the|all|these|those|its|their|our|both|final|{_SAID_ALONE}|average)|\w+ed)\s+)*)"
     r"numbers(?!\s+of\b)"
     r"|clos(?:e|ing)|levels?|results?|series|shares?|stock|splits?|dividends?|basis"
     r"|adjustments?)\b", re.IGNORECASE)
 _BEGINS_WITH_NO_NOUN = re.compile(
     r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|\w+ed|\d\S*"
-    r"|medians?|intraday|pre-market|after-hours)\b", re.IGNORECASE)
+    rf"|medians?|intraday|pre-market|after-hours|\S*weighted|{_OTHER_KINDS}(?=\s*$))\b", re.IGNORECASE)
 _CHANGED_IT = re.compile(
     r"\badjusted\s+(?:it|this|that|these|those|them|(?:\w+\s+){0,2}(?:price|figure|value)s?)\b",
     re.IGNORECASE)
@@ -1068,7 +1078,7 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
     if any(_is_called(figure, kind) for kind in denied):
         return True
     text = _NOT_THAT_KIND.sub(" ", text)
-    said = {(kind["alone"] or kind["named"]).lower() for kind in _CALLED_THAT.finditer(text)}
+    said = {kind[kind.lastgroup].lower() for kind in _CALLED_THAT.finditer(text)}
     said |= {"_".join(kind[0].lower().split()) for kind in _KIND_SAID_LATER.finditer(text)}
     # "Up 5% on average" does not make the price an average one.
     if _AVERAGE_SAID_LATER.search(_MOVED_ON_AVERAGE.sub("", text)):

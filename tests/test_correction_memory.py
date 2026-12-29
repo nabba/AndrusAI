@@ -9,12 +9,14 @@ from __future__ import annotations
 import importlib
 import json
 import random
+import re
 import sqlite3
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -51,7 +53,6 @@ def beliefs(monkeypatch) -> _Table:
     con.row_factory = sqlite3.Row
     con.create_function("set_config", 3, lambda *_what: "")
     con.create_function("pg_advisory_xact_lock", 1, con.locks.append)
-    con.create_function("pg_advisory_xact_lock_shared", 1, lambda _lock: None)
     con.create_function("clock_timestamp", 0, lambda: "now")
     con.create_function("NOW", 0, lambda: "at the beginning" if con.in_transaction else "now")
     one_at_a_time = threading.RLock()
@@ -378,8 +379,8 @@ def test_a_note_about_the_first_of_two_prices_is_not_about_the_second(beliefs, p
     assert _values(beliefs) == ["€0.60"]
 
 
-@pytest.mark.parametrize("text", ["€5* 100 shares", "2**3", "share_price", "€0.65*1.2"])
-def test_marks_between_numbers_and_in_words_stay(text):
+@pytest.mark.parametrize("text", ["€5* 100 shares", "2**3", "1_000", "€0.65*1.2"])
+def test_marks_between_numbers_stay(text):
     from app.subia.grounding.claims import without_marks
 
     assert without_marks(text) == text
@@ -478,10 +479,65 @@ def test_a_belief_that_is_seen_late_is_still_indexed(monkeypatch, tmp_path):
     assert stored == ["older", "newer"]
 
 
+@pytest.mark.parametrize("name", ["Porsche_AG", "**Porsche**_AG", "_Porsche AG_", "Porsche (AG)"])
+def test_the_form_of_a_company_is_read_after_any_mark(beliefs, pipeline, name):
+    said = "{} share price was €85 on April 14, 2022."
+    _teach(pipeline, said.format("Porsche SE"), "actually it's €60")
+    _teach(pipeline, said.format(name), "actually it was €86")
+
+    assert sorted(_values(beliefs)) == ["€60", "€86"]
+
+
+@pytest.mark.parametrize("kind", ["volume-weighted", "weighted", "opening", "underlying", "comparable", "estimated"])
+@pytest.mark.parametrize("form", [
+    "{price} ({kind}) {day}", "{price} {day} ({kind})", "{price}, {kind}, {day}", "{price} {day} – {kind}",
+    "{price} {day}, on a {kind} basis", "({kind}) {price} {day}", "{price} {day}. The price is {kind}",
+])
+def test_a_kind_can_stand_after_the_amount(beliefs, pipeline, kind, form):
+    said = f"Tallink share price was {form.format(price='€0.65', kind=kind, day='on April 14, 2022')}."
+    _teach(pipeline, SAID, "actually it's €0.60")
+    assert pipeline().check_egress(said).decision == GroundingDecision.ESCALATE
+
+    _teach(pipeline, said, "actually it's €0.62")
+    assert "€0.60" in _values(beliefs)
+
+
+@pytest.mark.parametrize("rest", [
+    "and is expected to rise", "as expected", "better than expected", "in line with consensus",
+    "opening the way for growth", "and underlying demand was strong",
+])
+def test_such_words_about_something_else_change_nothing(beliefs, pipeline, rest):
+    _teach(pipeline, SAID, "actually it's €0.60")
+    said = f"Tallink share price was €0.65 on April 14, 2022, {rest}."
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("words", ["adjusted ", "diluted ", "un-adjusted ", "all the ", "before tax "])
+def test_a_long_row_of_such_words_takes_no_time(words):
+    from app.subia.grounding.claims import _THE_FIGURE
+
+    began = time.monotonic()
+    assert not _THE_FIGURE.search(words * 60)
+    assert time.monotonic() - began < 1
+    assert _THE_FIGURE.search(words * 60 + "numbers")
+
+
+def test_a_belief_gets_its_time_when_the_table_is_locked():
+    """NOW() is when the transaction began, and the gateway's clock is another one."""
+    from app.subia.belief import store
+
+    text = Path(store.__file__).read_text(encoding="utf-8")
+    assert len(re.findall(r"INSERT INTO beliefs", text)) == 2 == len(
+        re.findall(r"%s, clock_timestamp\(\), %s\)", text))
+    assert set(re.findall(r"last_updated = ([^,\n]+)", text)) == {"clock_timestamp()"}
+
+
 @pytest.mark.parametrize("is_free", [True, False])
-def test_the_index_reads_no_beliefs_while_some_are_saved(monkeypatch, is_free):
+def test_the_index_reads_no_beliefs_while_some_are_saved(monkeypatch, caplog, is_free):
     from app.memory import belief_outbox as outbox
-    from app.subia.belief.store import SAVING_BELIEFS
+
+    class InUse(Exception):
+        pgcode = "55P03"
 
     class Reader:
         asked: list[tuple] = []
@@ -492,11 +548,10 @@ def test_the_index_reads_no_beliefs_while_some_are_saved(monkeypatch, is_free):
         def __exit__(self, *_error: Any) -> None:
             pass
 
-        def execute(self, query: str, params: tuple) -> None:
-            self.asked.append((query, params))
-
-        def fetchone(self) -> tuple:
-            return (is_free,)
+        def execute(self, query: str, params: tuple = ()) -> None:
+            self.asked.append(query)
+            if "LOCK" in query and not is_free:
+                raise InUse
 
         def fetchall(self) -> list[tuple]:
             return [("id", "a belief", "", 0.9, "ACTIVE", 7.0)]
@@ -507,8 +562,8 @@ def test_the_index_reads_no_beliefs_while_some_are_saved(monkeypatch, is_free):
     monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(mem0_postgres_url="here"))
 
     assert [row["belief_id"] for row in outbox._fetch_unsynced_beliefs(0.0)] == ["id"] * is_free
-    assert reader.asked[0] == ("SELECT pg_try_advisory_xact_lock(%s)", (SAVING_BELIEFS,))
-    assert len(reader.asked) == 1 + is_free
+    assert reader.asked[0] == "LOCK TABLE beliefs IN SHARE MODE NOWAIT"
+    assert len(reader.asked) == 1 + is_free and not caplog.records
 
 
 @pytest.mark.parametrize("one, other, same", [
@@ -961,7 +1016,7 @@ def test_a_correction_first_waits_for_those_of_the_same_company(beliefs, pipelin
         _teach(pipeline, PRICE.format(company, "€80"), "actually it's €85")
         in_one = beliefs.asked[beliefs.asked.index("BEGIN"):beliefs.asked.index("COMMIT")]
         assert ["lock" in query for query in in_one[1:]][:3] == [True, True, False]
-        assert "INSERT" in in_one[-1] and "lock_shared" in in_one[-2]
+        assert "INSERT" in in_one[-1]
 
     porsche, porsche_too, tallink = beliefs.locks
     assert porsche == porsche_too != tallink

@@ -255,10 +255,8 @@ from pathlib import Path
 
 _WATERMARK_PATH = Path("/app/workspace/memory/belief_chroma_watermark.json")
 _BELIEF_COLLECTION = "beliefs"
-# A belief gets its ``last_updated`` before others can see it. A newer one may be
-# seen first, and the watermark must not pass the older. So nothing is read while
-# a transaction saves some. For a single statement, and for clocks that differ
-# a little, the newest are left for the next run.
+# The clock of the database can be set back a little. A belief of that time must
+# not be older than the watermark, so the newest are left for the next run.
 _SECONDS_TO_SETTLE = 60.0
 
 
@@ -290,7 +288,6 @@ def _fetch_unsynced_beliefs(since_ts: float) -> list[dict[str, Any]]:
     try:
         import psycopg2  # type: ignore
         from app.config import get_settings
-        from app.subia.belief.store import SAVING_BELIEFS
     except Exception:
         return []
 
@@ -306,10 +303,12 @@ def _fetch_unsynced_beliefs(since_ts: float) -> list[dict[str, Any]]:
 
     try:
         with conn.cursor() as cur:
-            # Kept until the connection is closed, below.
-            cur.execute("SELECT pg_try_advisory_xact_lock(%s)", (SAVING_BELIEFS,))
-            if not cur.fetchone()[0]:
-                return []       # some are being saved: the next run reads them
+            # A belief gets its ``last_updated`` before others can see it, so a
+            # newer one could be seen first and the older be passed over. Who
+            # changes beliefs holds a lock on the table that this one excludes,
+            # from before that time until all can see it. Without waiting: when
+            # some are being saved, the next run reads them.
+            cur.execute("LOCK TABLE beliefs IN SHARE MODE NOWAIT")
             # ``EXTRACT(EPOCH FROM last_updated)`` gives a float we can
             # compare against the watermark and store back as float.
             cur.execute(
@@ -322,7 +321,9 @@ def _fetch_unsynced_beliefs(since_ts: float) -> list[dict[str, Any]]:
             )
             rows = cur.fetchall()
     except Exception as exc:
-        logger.warning("belief_outbox(chroma): belief read failed: %s", exc)
+        is_in_use = getattr(exc, "pgcode", None) == "55P03"      # lock_not_available
+        logger.log(logging.DEBUG if is_in_use else logging.WARNING,
+                   "belief_outbox(chroma): belief read failed: %s", exc)
         rows = []
     finally:
         try:

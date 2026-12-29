@@ -44,16 +44,6 @@ _FACT_SEPARATOR = " = "
 _LONGEST_WAIT = "2s"
 
 
-def _lock_number(what: str) -> int:
-    """The number that PostgreSQL knows a lock by."""
-    return int.from_bytes(hashlib.sha256(what.encode()).digest()[:8], "big", signed=True)
-
-
-# Shared by all that save beliefs in a transaction, from before one gets its time
-# until others can see it. Who gets it alone sees every belief up to that time.
-SAVING_BELIEFS = _lock_number("beliefs are being saved")
-
-
 def _is_user_correction(evidence: list | None) -> bool:
     """A correction from the user holds until the user gives a newer one."""
     return any(
@@ -214,14 +204,13 @@ class BeliefStore:
         is stored, nobody else can do this for ``whose``, on any server."""
         from app.control_plane.db import execute_required, transaction
 
-        # NOW() would be when the transaction began, before the wait. What reads
-        # the beliefs that changed since its last run could miss this one.
+        lock = int.from_bytes(
+            hashlib.sha256(f"{FACT_DOMAIN}:{whose}".encode()).digest()[:8],
+            "big", signed=True)
         with transaction():
             execute_required("SELECT set_config('lock_timeout', %s, true)", (_LONGEST_WAIT,))
-            execute_required("SELECT pg_advisory_xact_lock(%s)",
-                             (_lock_number(f"{FACT_DOMAIN}:{whose}"),))
+            execute_required("SELECT pg_advisory_xact_lock(%s)", (lock,))
             key, old_ids = choose(self.find_facts_of(whose))
-            execute_required("SELECT pg_advisory_xact_lock_shared(%s)", (SAVING_BELIEFS,))
             belief = self._insert_fact(key, value, evidence, confidence)
             replaced = [old_id for old_id in old_ids if execute_required(
                 """
@@ -278,13 +267,13 @@ class BeliefStore:
             INSERT INTO beliefs
                 (belief_id, content, domain, confidence, evidence_sources,
                  formed_at, last_validated, last_updated, belief_status)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp(), %s)
             RETURNING belief_id
             """,
             (
                 belief.belief_id, belief.content, belief.domain, belief.confidence,
                 json.dumps(belief.evidence_sources), belief.formed_at,
-                belief.last_validated, belief.last_updated, belief.belief_status,
+                belief.last_validated, belief.belief_status,
             ),
             fetch=True,
         )
@@ -361,7 +350,7 @@ class BeliefStore:
         rows = execute_required(
             """
             UPDATE beliefs
-            SET belief_status = 'SUPERSEDED', superseded_by = %s, last_updated = NOW()
+            SET belief_status = 'SUPERSEDED', superseded_by = %s, last_updated = clock_timestamp()
             WHERE belief_status = 'ACTIVE' AND domain = %s AND belief_id <> %s
               AND substr(content, 1, length(%s)) = %s
               AND (formed_at, belief_id) <
@@ -472,7 +461,7 @@ class BeliefStore:
             updated = execute(
                 """
                 UPDATE beliefs
-                SET confidence = %s, last_updated = NOW(), belief_status = %s
+                SET confidence = %s, last_updated = clock_timestamp(), belief_status = %s
                 WHERE belief_id = %s AND belief_status IN ('ACTIVE', 'SUSPENDED')
                 RETURNING belief_id
                 """,
@@ -560,7 +549,7 @@ class BeliefStore:
             execute(
                 """
                 UPDATE beliefs
-                SET belief_status = 'RETRACTED', superseded_by = %s, last_updated = NOW()
+                SET belief_status = 'RETRACTED', superseded_by = %s, last_updated = clock_timestamp()
                 WHERE belief_id = %s
                 """,
                 (replacement_id, belief_id),
@@ -653,7 +642,7 @@ class BeliefStore:
                     (belief_id, content, content_embedding, domain, confidence,
                      evidence_sources, formed_at, last_validated, last_updated,
                      belief_status)
-                VALUES (%s, %s, %s::vector, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s::vector, %s, %s, %s, %s, %s, clock_timestamp(), %s)
                 """,
                 (
                     belief.belief_id,
@@ -664,7 +653,6 @@ class BeliefStore:
                     json.dumps(belief.evidence_sources),
                     belief.formed_at,
                     belief.last_validated,
-                    belief.last_updated,
                     belief.belief_status,
                 ),
             )
