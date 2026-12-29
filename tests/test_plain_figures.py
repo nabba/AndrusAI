@@ -138,6 +138,26 @@ def test_a_reply_names_the_company_that_the_question_means(pipeline):
     assert sorted(_verified(pipeline).values()) == ["€65", "€90"]
 
 
+@pytest.mark.parametrize("name", ["Apple Inc.", "Acme Co. Ltd.", "SoftBank Group Corp.", "Smith & Wesson Brands Inc."])
+@pytest.mark.parametrize("figure", ["{} EPS", "{} Q3 2024 EPS", "{} EBITDA", "EBITDA of {} (Q3 2024)", "{} Adjusted EPS"])
+def test_the_dot_of_a_company_form_does_not_end_the_sentence(pipeline, name, figure):
+    when = "" if "2024" in figure else " in Q3 2024"
+    said = f"{figure.format(name)} was {{}}{when}."
+    pipeline.observe_user_message("Actually, it was €3.", prior_response=said.format("€2"))
+    pipeline.observe_user_message(f"Actually, {said.format('€4')}")
+
+    assert list(_verified(pipeline).values()) == ["€4"]
+    assert pipeline.check_egress(said.format("€2")).decision == BLOCK
+    assert pipeline.check_egress(f"Sure. {said.format('€4')}").decision == ALLOW
+
+
+def test_a_new_sentence_after_a_company_form_is_one(pipeline):
+    pipeline.observe_user_message("Actually, the share price of Nordea is €12.")
+
+    assert pipeline.check_egress(
+        "This is owned by Acme Inc. The share price of Nordea is €13.").decision == ASK
+
+
 @pytest.mark.parametrize("known, unclear, clear", [
     ("€12 million", "€13", "€13 million"), ("€12 million", "€13 billion", "€13 million"),
     ("-€12 million", "€13 million", "-€13 million")])

@@ -242,9 +242,15 @@ _MARKS = re.compile(
     r"(?<![\w*`])[*_`]+|(?<=[^\W_])[*_`]+(?![\w*`])(?!\s\d{3}\b)"
     r"|</?(?:b|i|u|em|strong|code|mark|span)\b[^<>\n]{0,80}>"
     r"|\[(?=[^\[\]\n]{1,80}\]\()|(?<=[^\s\[])\]\([^()\s]{1,300}\)", re.IGNORECASE)
-# Not after the dot in "Acme Co. Ltd.", "J.P. Morgan" or "Acme Inc. was".
-_SENTENCE_END = re.compile(r"(?<=[.!?])(?<!\bCo\.)(?<!\b[A-Z]\.)\s+(?=[^a-z])|\s*\n\s*")
-DOT_IN_A_SENTENCE = re.compile(r"(?:\.(?=\s+[a-z])|(?<=\bCo)\.(?=\s)|(?<=\b[A-Z])\.(?=\s))")
+# Not after the dot in "Acme Co. Ltd.", "J.P. Morgan", "Acme Inc. was" or "Acme Inc. EPS".
+_FIGURE_NEXT = rf"(?=\s+(?:[~(]|(?:{_KIND}|{_WHAT}|[QH]\d|\d{{4}})\b))"
+_SENTENCE_END = re.compile(
+    r"(?<=[.!?])(?<!\bCo\.)(?<!\b[A-Z]\.)"
+    rf"(?!(?:(?<=\b(?:Inc|Ltd|Plc|LLC)\.)|(?<=\bCorp\.)){_FIGURE_NEXT})"
+    r"\s+(?=[^a-z])|\s*\n\s*")
+DOT_IN_A_SENTENCE = re.compile(
+    r"(?:\.(?=\s+[a-z])|(?<=\bCo)\.(?=\s)|(?<=\b[A-Z])\.(?=\s)"
+    rf"|(?:(?<=\b(?:Inc|Ltd|Plc|LLC))|(?<=\bCorp))\.{_FIGURE_NEXT})")
 # At the beginning of "Quarterly revenue was #" a word has a capital, too.
 _ALSO_AN_ADJECTIVE = re.compile(
     r"\w+(?:ed|ly|al|ing|ary|ory|est|ive|ble|ous)|core|record|total|overall|median|mean|target"
