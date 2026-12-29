@@ -372,7 +372,9 @@ class TestBeliefStoreMirrorWiring:
 
         store = BeliefStore()
         belief = Belief(content="x", domain="world_model", confidence=0.6)
-        with patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as m:
+        with patch("app.control_plane.db.execute",
+                   return_value=[{"belief_id": belief.belief_id}]), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as m:
             store._persist_belief(belief)
         m.assert_called_once()
         kwargs = m.call_args.kwargs
@@ -386,9 +388,23 @@ class TestBeliefStoreMirrorWiring:
 
         store = BeliefStore()
         belief = Belief(content="x", domain="world_model", confidence=0.6)
-        with patch("app.subia.belief.neo4j_mirror.mirror_belief",
-                   side_effect=RuntimeError("neo4j down")):
+        with patch("app.control_plane.db.execute",
+                   return_value=[{"belief_id": belief.belief_id}]), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief",
+                   side_effect=RuntimeError("neo4j down")) as m:
             store._persist_belief(belief)  # must not raise
+        m.assert_called_once()
+
+    @pytest.mark.parametrize("answer", [None, []])
+    def test_a_belief_that_was_not_stored_is_not_mirrored(self, answer):
+        """The database did not answer, or it refused the belief."""
+        from app.subia.belief.store import BeliefStore, Belief
+
+        with patch("app.control_plane.db.execute", return_value=answer), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief") as m:
+            BeliefStore()._persist_belief(
+                Belief(content="x", domain="world_model", confidence=0.6))
+        m.assert_not_called()
 
     def test_retract_belief_writes_status_and_supersession(self):
         from app.subia.belief.store import BeliefStore

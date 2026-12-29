@@ -77,14 +77,23 @@ def beliefs(monkeypatch) -> _Table:
 
     @contextmanager
     def transaction() -> Iterator[None]:
+        if db._in_transaction.get() is not None:
+            yield       # part of the one around it
+            return
+        within = db._Transaction(con)
         with one_at_a_time:
             run("BEGIN")
+            token = db._in_transaction.set(within)
             try:
                 yield
             except BaseException:
                 run("ROLLBACK")
                 raise
+            finally:
+                db._in_transaction.reset(token)
             run("COMMIT")
+        for action in within.after_commit:
+            action()
 
     monkeypatch.setattr(db, "transaction", transaction)
     monkeypatch.setattr(db, "execute_required", run)
@@ -1269,6 +1278,71 @@ def test_a_transaction_keeps_its_queries_together(connections):
     assert [connection.asked for connection in made] == [
         ["one", "two", "commit"], ["three alone"]]
     assert back == made
+
+
+def test_what_follows_a_transaction_waits_for_the_outermost(connections, caplog):
+    made, _ = connections
+
+    def follow(number: int) -> None:
+        db.execute_required(f"follow {number}")
+        if number == 1:
+            raise ValueError("the copy is not there")
+
+    with db.transaction():
+        with db.transaction():
+            db.execute_required("one")
+            db.after_commit(lambda: follow(1))
+        db.after_commit(lambda: follow(2))
+        db.execute_required("two")
+    db.after_commit(lambda: follow(3))
+
+    assert [connection.asked for connection in made] == [
+        ["one", "two", "commit"], ["follow 1 alone"], ["follow 2 alone"], ["follow 3 alone"]]
+    assert "what follows a transaction failed" in caplog.text
+
+
+@pytest.mark.parametrize("fails", ["the block", "a query", "a swallowed query", "commit"])
+def test_nothing_follows_a_transaction_that_is_taken_back(connections, monkeypatch, fails):
+    done: list = []
+    if fails == "commit":
+        monkeypatch.setattr(_Connection, "commit", lambda self: self.execute("wrong"))
+    with pytest.raises((_DatabaseError, ValueError)):
+        with db.transaction():
+            with db.transaction():
+                db.after_commit(lambda: done.append(1))
+            if fails == "the block":
+                raise ValueError("something else")
+            if "query" in fails:
+                (db.execute if "swallowed" in fails else db.execute_required)("wrong")
+    db.after_commit(lambda: done.append(2))
+
+    assert done == [2]
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_only_what_is_stored_in_the_end_is_copied(beliefs, pipeline, monkeypatch, stored):
+    """The correction can be part of a transaction that is taken back later."""
+    _teach(pipeline, SAID, CORRECTION)
+    old = beliefs.execute("SELECT belief_id FROM beliefs").fetchone()["belief_id"]
+    copied: list = []
+    monkeypatch.setattr(
+        BeliefStore, "_mirror", staticmethod(lambda belief: copied.append(belief.belief_id)))
+    monkeypatch.setattr(
+        BeliefStore, "_mirror_replaced", staticmethod(lambda *ids: copied.append(ids)))
+    new: list = []
+
+    with suppress(ValueError), db.transaction():
+        def choose(facts: list) -> tuple[str, list[str]]:
+            return "price", [old]
+
+        assert BeliefStore().replace_facts("Tallink", choose, "€0.61", [], 0.9) == 1
+        new += [row["belief_id"] for row in beliefs.execute(
+            "SELECT belief_id FROM beliefs WHERE belief_id != ?", (old,))]
+        assert not copied
+        if not stored:
+            raise ValueError("something else failed")
+
+    assert copied == ([new[0], ([old], new[0])] if stored else [])
 
 
 @pytest.mark.parametrize("swallowed", [True, False])

@@ -39,10 +39,10 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import psycopg2
@@ -59,6 +59,7 @@ class _Transaction:
     """The ``transaction()`` that the caller is in."""
     connection: Any
     failed: bool = False
+    after_commit: list[Callable[[], None]] = field(default_factory=list)
 
     @contextmanager
     def noting_failures(self) -> Iterator[None]:
@@ -431,6 +432,26 @@ def transaction() -> Iterator[None]:
                 _diag_record_release()
             except Exception:
                 pass
+    for action in within.after_commit:
+        _do_after_commit(action)
+
+
+def after_commit(action: Callable[[], None]) -> None:
+    """Do what depends on the ``transaction()`` that the caller is in once all of
+    it is stored, or at once when there is none. When it is taken back, the
+    action is never done. For copies that are kept elsewhere: an error of the
+    action is only logged, because what it follows is stored."""
+    if (within := _in_transaction.get()) is not None:
+        within.after_commit.append(action)
+    else:
+        _do_after_commit(action)
+
+
+def _do_after_commit(action: Callable[[], None]) -> None:
+    try:
+        action()
+    except Exception:
+        logger.warning("control_plane: what follows a transaction failed", exc_info=True)
 
 
 def execute_one_required(query: str, params: tuple = ()) -> dict | None:

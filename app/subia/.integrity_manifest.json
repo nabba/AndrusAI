@@ -49,8 +49,8 @@
       "size": 6909
     },
     "app/subia/belief/store.py": {
-      "sha256": "8a28ff2d184695593633bd907832a823117934a2edcbc42078a40df7d86098c7",
-      "size": 30074
+      "sha256": "4816b29ef337554947d7c5c5eb617734191c5ce111b1fa9c870736b02dafe75b",
+      "size": 30467
     },
     "app/subia/belief/world_model.py": {
       "sha256": "acbf50e5fba7568f6d1a8d8e3ec0bddf630f1a629861c952821dcd935c48d646",

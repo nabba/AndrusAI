@@ -188,8 +188,10 @@ class BeliefStore:
     def save_fact(self, key: str, value: str, evidence: list[dict],
                   confidence: float) -> Belief:
         """Store one fact under an exact key. Raises when it was not stored."""
+        from app.control_plane.db import after_commit
+
         belief = self._insert_fact(key, value, evidence, confidence)
-        self._make_searchable(belief)
+        after_commit(lambda: self._make_searchable(belief))
         return belief
 
     def replace_facts(
@@ -202,7 +204,7 @@ class BeliefStore:
         ``choose`` gets the active facts about ``whose``. It returns the key of
         the new one and the ids of those that it replaces, or raises. Until all
         is stored, nobody else can do this for ``whose``, on any server."""
-        from app.control_plane.db import execute_required, transaction
+        from app.control_plane.db import after_commit, execute_required, transaction
 
         lock = int.from_bytes(
             hashlib.sha256(f"{FACT_DOMAIN}:{whose}".encode()).digest()[:8],
@@ -222,9 +224,9 @@ class BeliefStore:
                 """,
                 (belief.belief_id, old_id), fetch=True,
             )]
-        self._make_searchable(belief)
-        for old_id in replaced:
-            self._mirror_replaced(old_id, belief.belief_id)
+            # Not here: this can be part of another transaction.
+            after_commit(lambda: self._make_searchable(belief))
+            after_commit(lambda: self._mirror_replaced(replaced, belief.belief_id))
         return len(replaced)
 
     def _make_searchable(self, belief: Belief) -> None:
@@ -243,11 +245,12 @@ class BeliefStore:
             logger.warning("belief_store: fact saved without embedding", exc_info=True)
 
     @staticmethod
-    def _mirror_replaced(old_id: str, new_id: str) -> None:
+    def _mirror_replaced(old_ids: list[str], new_id: str) -> None:
         try:
             from app.subia.belief import neo4j_mirror
-            neo4j_mirror.mirror_belief(old_id, belief_status="SUPERSEDED")
-            neo4j_mirror.mirror_supersession(old_id, new_id)
+            for old_id in old_ids:
+                neo4j_mirror.mirror_belief(old_id, belief_status="SUPERSEDED")
+                neo4j_mirror.mirror_supersession(old_id, new_id)
         except Exception:
             logger.debug("belief_store: neo4j mirror failed", exc_info=True)
 
@@ -330,7 +333,7 @@ class BeliefStore:
 
         The newest is the one that was formed last, not the one stored last:
         of two corrections at the same moment, the older can be stored late."""
-        from app.control_plane.db import execute_required
+        from app.control_plane.db import after_commit, execute_required
 
         start = f"{key}{_FACT_SEPARATOR}"
         newest = execute_required(
@@ -360,9 +363,9 @@ class BeliefStore:
             (surviving_id, FACT_DOMAIN, surviving_id, start, start, surviving_id),
             fetch=True,
         )
-        for row in rows:
-            self._mirror_replaced(str(row["belief_id"]), surviving_id)
-        return len(rows)
+        replaced = [str(row["belief_id"]) for row in rows]
+        after_commit(lambda: self._mirror_replaced(replaced, surviving_id))
+        return len(replaced)
 
     def query_relevant(self, query: str, domain: str = None, n: int = 5,
                        min_confidence: float = 0.0) -> list[Belief]:
@@ -428,7 +431,7 @@ class BeliefStore:
         is not changed: it would count as true again.
         """
         try:
-            from app.control_plane.db import execute
+            from app.control_plane.db import after_commit, execute
 
             rows = execute(
                 "SELECT confidence, evidence_sources FROM beliefs WHERE belief_id = %s",
@@ -471,15 +474,15 @@ class BeliefStore:
                 return None
 
             # Mirror confidence + status changes to Neo4j (best-effort).
-            try:
+            def mirror() -> None:
                 from app.subia.belief import neo4j_mirror
                 neo4j_mirror.mirror_belief(
                     belief_id,
                     confidence=new_conf,
                     belief_status=new_status,
                 )
-            except Exception:
-                logger.debug("belief_store: neo4j mirror failed", exc_info=True)
+
+            after_commit(mirror)
 
             update = MetacognitiveUpdate(
                 source_belief_id=belief_id,
@@ -546,7 +549,7 @@ class BeliefStore:
         """Retract a belief (strong contradicting evidence). None when that was
         not stored: then it is not retracted in Neo4j either."""
         try:
-            from app.control_plane.db import execute
+            from app.control_plane.db import after_commit, execute
             retracted = execute(
                 """
                 UPDATE beliefs
@@ -560,13 +563,13 @@ class BeliefStore:
                 return None
 
             # Mirror retraction + supersession edge to Neo4j (best-effort).
-            try:
+            def mirror() -> None:
                 from app.subia.belief import neo4j_mirror
                 neo4j_mirror.mirror_belief(belief_id, belief_status="RETRACTED")
                 if replacement_id:
                     neo4j_mirror.mirror_supersession(belief_id, replacement_id)
-            except Exception:
-                logger.debug("belief_store: neo4j mirror failed", exc_info=True)
+
+            after_commit(mirror)
 
             update = MetacognitiveUpdate(
                 source_belief_id=belief_id,
@@ -637,16 +640,18 @@ class BeliefStore:
             return stored_confidence
 
     def _persist_belief(self, belief: Belief) -> None:
-        """Store belief to PostgreSQL, then mirror to Neo4j (best-effort)."""
+        """Store belief to PostgreSQL, then mirror to Neo4j (best-effort). Not
+        when it was not stored: nothing would remove it from there."""
         try:
-            from app.control_plane.db import execute
-            execute(
+            from app.control_plane.db import after_commit, execute
+            stored = execute(
                 """
                 INSERT INTO beliefs
                     (belief_id, content, content_embedding, domain, confidence,
                      evidence_sources, formed_at, last_validated, last_updated,
                      belief_status)
                 VALUES (%s, %s, %s::vector, %s, %s, %s, %s, %s, clock_timestamp(), %s)
+                RETURNING belief_id
                 """,
                 (
                     belief.belief_id,
@@ -659,11 +664,13 @@ class BeliefStore:
                     belief.last_validated,
                     belief.belief_status,
                 ),
+                fetch=True,
             )
         except Exception:
             logger.debug("belief_store: persist failed", exc_info=True)
             return
-        self._mirror(belief)
+        if stored:
+            after_commit(lambda: self._mirror(belief))
 
     @staticmethod
     def _mirror(belief: Belief) -> None:
