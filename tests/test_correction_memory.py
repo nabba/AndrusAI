@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
+import threading
 import time
 from datetime import date
 from typing import Any, Callable
@@ -18,7 +19,9 @@ import pytest
 import app.control_plane.db as db
 from app.subia.belief.store import BeliefStore
 from app.subia.grounding import notation
-from app.subia.grounding.belief_adapter import InMemoryBeliefAdapter, Phase2BeliefAdapter
+from app.subia.grounding.belief_adapter import (
+    GroundedBelief, InMemoryBeliefAdapter, Phase2BeliefAdapter)
+from app.subia.grounding.correction import CorrectionCapture
 from app.subia.grounding.notation import amounts_in, same_amount
 from app.subia.grounding.pipeline import GroundingPipeline, GroundingPipelineConfig
 from app.subia.grounding.rewriter import GroundingDecision
@@ -177,6 +180,7 @@ def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
     " adjusted for the split", ", adjusted for dividends,", " (unadjusted)",
     " on an adjusted basis", " on average", " adjusted downwards", " adjusted retroactively",
     " on a weighted average basis", ", the 30-day moving average", " (average)",
+    " and that is on average", ", but measured on average",
 ])
 def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
     said = f"Tallink share price was €0.30{later} on April 14, 2022."
@@ -222,7 +226,9 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
 
     for what_else in ("with average volume rising", "and net debt fell", "at gross margins of 5%",
                       "up 3% from the average", "after tax changes", "before interest rates rose",
-                      "while adjusted volume increased", "above average", "higher than average"):
+                      "while adjusted volume increased", "above average", "higher than average",
+                      "while trading volume rose on average by 5%", "up 5% on average",
+                      "and volume was high on average"):
         said = f"Tallink share price was €0.65 on April 14, 2022, {what_else}."
         assert "0.595" in pipeline().check_egress(said).text
 
@@ -321,6 +327,46 @@ def test_what_else_the_user_asks_for_is_not_what_they_correct(either_pipeline, m
     assert "€86" in either_pipeline().check_egress(said).text
     assert either_pipeline().check_egress(
         PRICE.format("Porsche SE", "€65")).decision == GroundingDecision.ALLOW
+
+
+def test_a_kind_said_far_before_the_figure_is_not_overlooked(beliefs, pipeline):
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+    said = "Adjusted " + "consolidated " * 34 + SAID.replace("€0.65", "{}")
+
+    for value in "€0.595", "€0.65":
+        assert pipeline().check_egress(
+            said.format(value)).decision == GroundingDecision.ESCALATE
+    assert "NOT SAVED" in _teach(pipeline, said.format("€0.65"), "actually it's €0.60")[0]
+
+
+def test_two_sessions_can_correct_one_company_at_once(tmp_path):
+    """One reads "Porsche" and saves while another says that it is Porsche AG."""
+    is_saving, other_is_done = threading.Event(), threading.Event()
+
+    class Slow(InMemoryBeliefAdapter):
+        def upsert(self, topic_key: str, value: str, evidence: list, **how: Any) -> GroundedBelief:
+            if value == "€86":
+                is_saving.set()
+                other_is_done.wait(0.5)
+            return super().upsert(topic_key, value, evidence, **how)
+
+    store, registry = Slow(), SourceRegistry(path=tmp_path / "sources.json")
+
+    def correct(said: str, message: str) -> None:
+        CorrectionCapture(belief_adapter=store, source_registry=registry).detect_and_persist(
+            message, prior_response=said)
+
+    correct(PRICE.format("Porsche", "€80"), "actually it's €81")
+    one = threading.Thread(target=correct, args=(
+        PRICE.format("Porsche", "€81"), "actually it's €86"))
+    one.start()
+    assert is_saving.wait(5)
+    correct(PRICE.format("Porsche AG", "€81"), "actually it's €85")
+    other_is_done.set()
+    one.join()
+
+    assert [(belief.form, belief.value)
+            for belief in store.find_all_days("share_price@porsche")] == [("ag", "€85")]
 
 
 def test_a_company_form_in_small_letters_is_one_too(either_pipeline):

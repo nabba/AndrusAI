@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -29,6 +30,10 @@ from .notation import (
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
+
+# From looking up what is known of a company to replacing it, one correction at
+# a time: two sessions can correct "Porsche" and "Porsche AG" at once.
+_SAVING = threading.RLock()
 
 
 # ── Detection patterns (deterministic; LLM disambiguation optional) ─
@@ -582,34 +587,35 @@ class CorrectionCapture:
                 form=correction.form,
             )
             try:
-                same = beliefs_about(fake_claim, self._beliefs)
-                if same is None:
-                    refused = "there are corrections for several companies of that name"
-                    raise ValueError(refused)
-                # "Porsche" is "Porsche AG", if that is the only one known.
-                fake_claim.form = full_form([correction.form, *(b.form for b in same)])
-                key = topic_key_for(fake_claim)
-                evidence = [{
-                    "source": "user_correction",
-                    "phrase": correction.suggested_source_phrase or "",
-                    "url": correction.suggested_source_url or "",
-                }]
-                surviving = self._beliefs.upsert(
-                    key, correction.normalized_value, evidence,
-                    confidence=0.9,
-                )
-                report["belief_upserted"] = True
-                # Asymmetric confirmation: supersede prior beliefs on same topic
-                report["beliefs_superseded"] = self._beliefs.supersede_others(
-                    key, surviving.belief_id,
-                    reason="user_correction",
-                )
-                # What was stored before more of its name was known.
-                report["beliefs_superseded"] += sum(
-                    self._beliefs.retract(older.belief_id, "user_correction",
-                                          replaced_by=surviving.belief_id)
-                    for older in same
-                    if older.day == surviving.day and older.topic_key != key)
+                with _SAVING:
+                    same = beliefs_about(fake_claim, self._beliefs)
+                    if same is None:
+                        refused = "there are corrections for several companies of that name"
+                        raise ValueError(refused)
+                    # "Porsche" is "Porsche AG", if that is the only one known.
+                    fake_claim.form = full_form([correction.form, *(b.form for b in same)])
+                    key = topic_key_for(fake_claim)
+                    evidence = [{
+                        "source": "user_correction",
+                        "phrase": correction.suggested_source_phrase or "",
+                        "url": correction.suggested_source_url or "",
+                    }]
+                    surviving = self._beliefs.upsert(
+                        key, correction.normalized_value, evidence,
+                        confidence=0.9,
+                    )
+                    report["belief_upserted"] = True
+                    # Asymmetric confirmation: supersede prior beliefs on same topic
+                    report["beliefs_superseded"] = self._beliefs.supersede_others(
+                        key, surviving.belief_id,
+                        reason="user_correction",
+                    )
+                    # What was stored before more of its name was known.
+                    report["beliefs_superseded"] += sum(
+                        self._beliefs.retract(older.belief_id, "user_correction",
+                                              replaced_by=surviving.belief_id)
+                        for older in same
+                        if older.day == surviving.day and older.topic_key != key)
             except Exception as exc:
                 logger.warning("correction.persist: belief upsert failed: %s", exc)
 

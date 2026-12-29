@@ -260,26 +260,31 @@ def _just_after(text: str, position: int) -> str:
 
 
 def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
-    """Topic and measure of every topic word, and the text around it."""
+    """Topic and measure of every topic word, and the text around it. Twice, with
+    another measure, where a qualifier can stand further back than is read."""
     text = re.sub(r"\([^()]*\)", " ", text or "")
     for pattern, topic in _TOPIC_HINTS:
         for match in pattern.finditer(text):
             before = _just_before(text, match.start())
             detail = _QUALIFIER_AFTER.match(text, match.end())
-            measure = " ".join((
-                *_qualifiers_before(before),
-                "" if topic == "share_price" else match[0],
-                detail[1] if detail else ""))
-            yield (topic, "_".join(measure.lower().split()),
-                   before, _just_after(text, (detail or match).end()))
+            qualifiers, all_read = _qualifiers_before(before)
+            for unread in [""] if all_read else ["", "unread"]:
+                measure = " ".join((
+                    unread, *qualifiers,
+                    "" if topic == "share_price" else match[0],
+                    detail[1] if detail else ""))
+                yield (topic, "_".join(measure.lower().split()),
+                       before, _just_after(text, (detail or match).end()))
 
 
-def _qualifiers_before(before: str) -> list[str]:
+def _qualifiers_before(before: str) -> tuple[list[str], bool]:
     """The qualifiers of the figure that follows, also with a company or a word
-    like "closing" in between: "adjusted Tallink closing share price"."""
+    like "closing" in between: "adjusted Tallink closing share price". And
+    whether that is all of them."""
     found: list[str] = []
     typed_small = 0     # a company can be, but not two words: "annual report shows"
-    for word in reversed(re.split(r"[.,;:!?()]\s|\n", before)[-1].split()):
+    *earlier, clause = re.split(r"[.,;:!?()]\s|\n", before)
+    for word in reversed(clause.split()):
         plain = re.sub(r"['’]s?$", "", word).lower()
         if _IS_QUALIFIER.fullmatch(plain):
             found.insert(0, plain)
@@ -289,7 +294,9 @@ def _qualifiers_before(before: str) -> list[str]:
             break
         elif not word[0].isupper():
             typed_small += 1
-    return found
+    else:
+        return found, bool(earlier) or len(before) < _AROUND
+    return found, True
 
 
 def topics_in(text: str) -> set[tuple[str, str]]:
@@ -625,16 +632,29 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
 
 # "€0.30 adjusted for the split", "€5 million (net)", "€0.30 on average", but not
 # "€0.30, with average volume", "after tax changes" or "above the average".
-_AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|being|using)\s+)"
+_AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|being|using|and|or|but|while|when"
+            r"|though|although|because|since|also|only|just|\w+ed)\s+)"
             r"(?:(?:an?|the|its|their)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
             r"average")
-_SAID_LATER = re.compile(
-    r"(?:\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross)"
-    rf"|{_AVERAGE})\b"
-    r"(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
+_NOT_OF_A_NOUN = (
+    r"\b(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
     r"|and|or|but|while|when|with|basis|terms|figures?|prices?|values?|clos(?:e|ing)"
-    r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)", re.IGNORECASE)
+    r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
+_KIND_SAID_LATER = re.compile(
+    r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross)"
+    + _NOT_OF_A_NOUN, re.IGNORECASE)
+_AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
+# "while volume was high on average", "up 5% on average": that is no average price.
+_SAID_OF_ANOTHER = re.compile(
+    r"\b(?:while|whereas|and|but|although|though|because|since|when)\s+"
+    r"(?!(?:(?:also|only|just|all|both|then|thus|so)\s+)*(?:it|this|that|these|those|which|an?|the"
+    r"|its|their|our|on|is|was|net|gross|prices?|average|weighted|simple|moving|rolling|daily"
+    r"|weekly|monthly|quarterly|yearly|annual|closing|\w+ed|\d\S*)\b).*", re.IGNORECASE)
+_MOVED_ON_AVERAGE = re.compile(
+    r"\b(?:up|down|r[io]s(?:e|es|en|ing)|f[ae]ll(?:s|en|ing)?|gr[eo]w(?:s|n|ing)?|gain(?:s|ed|ing)"
+    r"|los(?:t|es|ing)|declin(?:ed|es|ing)|dropp(?:ed|ing)|(?:in|de)creas(?:ed|es|ing)"
+    r"|chang(?:ed|es|ing))(?:\s+(?:by\s+)?[€$£¥]?\d\S*)?\s+on\s+average\b", re.IGNORECASE)
 
 
 def says_which_kind(text: str) -> bool:
@@ -650,8 +670,10 @@ def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
     words = after[:min(others, default=None)].split()
     while others and words and _IS_QUALIFIER.fullmatch(words[-1]):
         words.pop()     # "and the average share price of Nordea"
-    said = {"average" if word[0].lower().endswith("average") else "_".join(word[0].lower().split())
-            for word in _SAID_LATER.finditer(" ".join(words))}
+    text = " ".join(words)
+    said = {"_".join(kind[0].lower().split()) for kind in _KIND_SAID_LATER.finditer(text)}
+    if _AVERAGE_SAID_LATER.search(_MOVED_ON_AVERAGE.sub("", _SAID_OF_ANOTHER.sub("", text))):
+        said.add("average")
     return any(f"_{word}_" not in f"_{figure.measure}_" for word in said)
 
 
