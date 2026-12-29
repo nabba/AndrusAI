@@ -345,7 +345,7 @@ def test_a_comparison_with_another_year_does_not_hide_a_wrong_figure(pipeline, r
 
 
 @pytest.mark.parametrize("draft", [
-    "It remains {}.", "It's currently trading at {}.", "Tallink shares trade at {}.",
+    "It remains {}.", "It's currently trading at {}.", "The current share price remains {}.", "Tallink shares trade at {}.",
     "I looked it up and it is {}.", "The price per share is {}."])
 def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")

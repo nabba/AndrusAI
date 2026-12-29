@@ -487,7 +487,9 @@ def _glimpses(
     """What the amounts of a text that is not plain are perhaps the values of: of
     the figure that the sentence names beside it, or of the one that was asked for."""
     found: list[tuple[re.Match, Optional[Figure]]] = []
-    now = "" if days_in(text) or days_in(question) else today().isoformat()
+    now = today().isoformat()
+    if (days_in(text) | days_in(question)) - {now}:
+        now = ""
     day_asked = asked.day if asked else ""
     guess = asked and replace(asked, day=day_asked or now, is_sure=False)
     # "Tallink trades at €0.65" is of the share, whatever else an answer gives.
