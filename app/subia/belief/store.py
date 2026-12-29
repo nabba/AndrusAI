@@ -543,17 +543,21 @@ class BeliefStore:
 
     def retract_belief(self, belief_id: str, reason: str,
                        replacement_id: str = None) -> MetacognitiveUpdate | None:
-        """Retract a belief (strong contradicting evidence)."""
+        """Retract a belief (strong contradicting evidence). None when that was
+        not stored: then it is not retracted in Neo4j either."""
         try:
             from app.control_plane.db import execute
-            execute(
+            retracted = execute(
                 """
                 UPDATE beliefs
                 SET belief_status = 'RETRACTED', superseded_by = %s, last_updated = clock_timestamp()
                 WHERE belief_id = %s
+                RETURNING belief_id
                 """,
-                (replacement_id, belief_id),
+                (replacement_id, belief_id), fetch=True,
             )
+            if not retracted:
+                return None
 
             # Mirror retraction + supersession edge to Neo4j (best-effort).
             try:

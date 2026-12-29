@@ -363,7 +363,7 @@ def _figure_said(
     """Which figure it is: what the user says, and for the rest what the answer
     said. None unless it is clear."""
     from .claims import (
-        _sentence_at, figure_meant, figures_of, is_perhaps_another, may_be_a_loss,
+        _SENTENCE_END, _sentence_at, figure_meant, is_perhaps_another, may_be_a_loss,
         says_which_kind, subjects_in, topics_in)
     if _names_another(message, value, prior_response):
         return None
@@ -373,10 +373,12 @@ def _figure_said(
         return None      # typed without a capital: a name, or any word
     if (others or topics_in(message) - topics_in(prior_response)) and not days_in(message):
         return None      # another figure: the answer's day is not its day
-    answers = figures_of(prior_response)
+    answers = {_sentence_at(prior_response, amount.start())
+               for amount in amounts_in(prior_response)} or {
+        sentence for sentence in _SENTENCE_END.split(prior_response) if topics_in(sentence)}
     texts = [message, prior_response]
-    if len(answers) == 1:
-        texts.insert(1, _sentence_at(prior_response, answers[0][0].start()))
+    if len(answers) == 1:      # also "I don't have a figure for Tallink revenue yet"
+        texts[1:1] = answers
     figure = figure_meant(texts)
     if not figure or figure.day.startswith(ABOUT):
         return None

@@ -202,12 +202,14 @@ def reconcile_belief_outbox() -> dict[str, int]:
         "skipped": 0,
     }
 
+    # Neo4j first: a status is copied there after it is stored in Postgres. So
+    # what Postgres says after this is newer, and right where the two differ.
+    in_neo4j = _fetch_existing_neo4j_belief_ids()
     pg_rows = _fetch_all_postgres_beliefs()
     counts["postgres_total"] = len(pg_rows)
     if not pg_rows:
         return counts
 
-    in_neo4j = _fetch_existing_neo4j_belief_ids()
     if in_neo4j is None:
         # Neo4j down — skip rather than error. Next idle pass will retry.
         counts["skipped"] = len(pg_rows)
@@ -220,9 +222,8 @@ def reconcile_belief_outbox() -> dict[str, int]:
 
     for row in pg_rows:
         bid, status = row["belief_id"], row.get("belief_status")
-        # One that was replaced since Postgres was read is right as it is there.
-        is_right = (status, *neo4j_mirror.STAYS.get(status, ()))
-        if bid in in_neo4j and all(there in is_right for there in in_neo4j[bid]):
+        there = in_neo4j.get(bid, set())
+        if there == {status}:
             continue
         ok = neo4j_mirror.mirror_belief(
             bid,
@@ -230,6 +231,7 @@ def reconcile_belief_outbox() -> dict[str, int]:
             confidence=row.get("confidence"),
             belief_status=status,
             formed_at=row.get("formed_at"),
+            is_wrong=there,
         )
         if ok:
             counts["synced"] += 1

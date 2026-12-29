@@ -610,6 +610,18 @@ def test_a_correction_after_the_question_is_of_the_same_day(beliefs, pipeline, f
     assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
 
 
+def test_the_reply_says_which_company_of_a_name_it_is(beliefs, pipeline):
+    """The question back and the refusal both name it, also when another is known."""
+    _teach(pipeline, "Porsche SE share price was €60 on April 14, 2022.", "actually it was €65")
+    said = "Porsche AG share price was €80 on April 14, 2022."
+    for decision, value in (GroundingDecision.ESCALATE, "€85"), (GroundingDecision.BLOCK, "€90"):
+        reply = pipeline().check_egress(said)
+        assert reply.decision == decision and "Porsche AG" in reply.text
+        _teach(pipeline, reply.text, f"no, actually it was {value}")
+        assert sorted(_values(beliefs)) == ["€65", value]
+    assert pipeline().check_egress(said.replace("80", "90")).decision == GroundingDecision.ALLOW
+
+
 @pytest.mark.parametrize("day", ["on April 14, 2022", "in Q3 2024", "in H1 2024", "in March 2024", "in 2023"])
 def test_a_correction_after_a_refusal_is_of_the_same_day(beliefs, pipeline, day):
     said = f"Tallink share price was €80 {day}."

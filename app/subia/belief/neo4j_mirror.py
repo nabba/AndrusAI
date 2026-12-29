@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Collection
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,7 @@ def mirror_belief(
     confidence: float | None = None,
     belief_status: str | None = None,
     formed_at: datetime | None = None,
+    is_wrong: Collection[str | None] = (),
 ) -> bool:
     """Upsert a :Belief node with the supplied fields. Best-effort.
 
@@ -119,7 +120,8 @@ def mirror_belief(
     key; everything else is optional. This lets callers issue partial
     updates (e.g., status-only after retract) without overwriting fields
     they don't have loaded. A belief that was replaced or withdrawn does not
-    become active again, see ``STAYS``.
+    become active again, see ``STAYS``, unless the status it has here is one of
+    those that are known to be wrong.
 
     Returns True on success, False if Neo4j is unavailable or the write
     failed. Callers should not branch on the return value — it's for
@@ -146,10 +148,11 @@ def mirror_belief(
         # change its status between the comparison and the write.
         status_clause = "SET b.belief_status = $belief_status"
         params["belief_status"] = belief_status
-        if stays := STAYS.get(belief_status):
+        if stays := [status for status in STAYS.get(belief_status, ())
+                     if status not in is_wrong]:
             status_clause = (
                 "WITH b WHERE NOT coalesce(b.belief_status, '') IN $stays\n    " + status_clause)
-            params["stays"] = list(stays)
+            params["stays"] = stays
 
     on_create_clause = ""
     if formed_at is not None:
