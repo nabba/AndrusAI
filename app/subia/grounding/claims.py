@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from enum import Enum
 from functools import lru_cache
-from itertools import combinations, takewhile
+from itertools import combinations, groupby, takewhile
 from typing import Any, Optional
 
 from .notation import (
@@ -327,11 +327,29 @@ def _just_after(text: str, position: int) -> str:
     return _GAP.sub(" " * 4, text[position:])[:_AROUND] if _GAP.search(near) else near
 
 
+# From its beginning, or a long text takes seconds.
+_LONG_CLAUSE = re.compile(rf"(?<![^.,;:!?\n])[^.,;:!?\n]{{{_AROUND},}}")
+
+
+def _each_word_once(clause: re.Match) -> str:
+    """The clause without what is repeated in a row of words that name nobody. So
+    the company before a long row of "consolidated" is still near its figure."""
+    pieces: list[str] = []
+    for names_nobody, row in groupby(
+            re.findall(r"\s*\S+\s*", clause[0]),
+            key=lambda word: bool(_NOT_A_NAME.fullmatch(word.strip()))):
+        if names_nobody:
+            row = {word.strip().lower(): word for word in row}.values()
+        pieces += row
+    return "".join(pieces)
+
+
 def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
     """Topic and measure of every topic word, and the text around it. Twice, with
     another measure, where a qualifier can stand further back than is read."""
-    text = re.sub(r"\([^()]*\)", " ", _KIND_IN_BRACKETS.sub(
-        lambda kind: f" {kind[1].lower()} ", text or ""))
+    text = _LONG_CLAUSE.sub(_each_word_once, re.sub(
+        r"\([^()]*\)", " ", _KIND_IN_BRACKETS.sub(
+            lambda kind: f" {kind[1].lower()} ", text or "")))
     for pattern, topic in _TOPIC_HINTS:
         for match in pattern.finditer(text):
             before = _just_before(text, match.start())
@@ -760,13 +778,17 @@ _AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using
             r"(?:(?:an?|the|its|their|this|that|these|those)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
             r"averages?")
+_FIGURE_NOUN = (r"(?:(?:figure|price|value|one|quote|result|profit|revenue)s?|loss(?:es)?|earnings|ebitda"
+                r"|data|numbers)")
+_NO_NOUN = (r"(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
+            r"|and|or|but|while|when|with)")
+_HOW_OFTEN = r"(?:dai|week|month|quarter|year)ly"
 _NOT_OF_A_NOUN = (
-    r"\b(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
-    r"|and|or|but|while|when|with|basis|terms|(?:(?!(?:and|or|but)\b)[\w’'-]+\s+){0,2}"
-    r"(?:(?:figure|price|value|one|quote|result|profit|revenue)s?|loss(?:es)?|earnings|ebitda"
-    r"|data|numbers)|clos(?:e|ing)"
+    rf"\b(?!\s+(?!(?:{_NO_NOUN}|basis|terms"
+    rf"|(?:(?!(?:and|or|but)\b)[\w’'-]+\s+){{0,2}}(?:{_FIGURE_NOUN}|clos(?:e|ing))"
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
-    r"|(?:up|down)(?:wards?)?|\w+ly"
+    # "Adjusted daily", "adjusted daily for splits", but not "adjusted daily volume"
+    rf"|(?:up|down)(?:wards?)?|{_HOW_OFTEN}(?!\s+(?!{_NO_NOUN}\b)\w)|(?!{_HOW_OFTEN}\b)\w+ly"
     # "Adjusted today", "adjusted twice", "adjusted because of the split"
     r"|today|tonight|yesterday|tomorrow|now|then|last|next|earlier|later|ago|already|again|too|also"
     r"|so|here|there|once|twice|each|every|always|throughout|through|under|using|via|within|without"
@@ -835,7 +857,10 @@ _FIRST_WORDS = re.compile(
 _WHAT_WAS_LAST_NAMED = re.compile(
     r"\b(?:it|this|these|those|they|one|ones)\b", re.IGNORECASE)
 _THE_FIGURE = re.compile(
-    r"\b(?:i|we|you|he|she|everything|here|there|average"
+    r"\b(?:i|we|you|he|she|everything|here|there"
+    # "The average is", "the average used", but not "the average volume is".
+    r"|averages?(?:(?=\s+(?:is|was|are|were|has|have|had|will|would|can|could|may|might|must|should|does|did"
+    rf"|do|\w+ed|shown|given|taken|that|which|we|i|you|they)\b)|{_NOT_OF_A_NOUN})"
     r"|(?<!target )prices?(?!\s+(?:targets?|forecasts?|estimates?|guidance|changes?|range)\b)"
     r"|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
     # Never read in two ways, or a long row of such words takes forever.

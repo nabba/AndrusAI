@@ -111,7 +111,8 @@ class InMemoryBeliefAdapter:
 
     def find_all_of(self, subject: str) -> list[GroundedBelief]:
         return sorted(
-            (b for b in self._by_id.values() if b.status == "ACTIVE" and b.is_of(subject)),
+            # A copy: others may add beliefs meanwhile.
+            (b for b in list(self._by_id.values()) if b.status == "ACTIVE" and b.is_of(subject)),
             key=lambda b: b.formed_at or "", reverse=True,
         )
 

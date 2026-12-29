@@ -133,12 +133,12 @@
       "size": 2939
     },
     "app/subia/grounding/belief_adapter.py": {
-      "sha256": "4f6090b0cd18526763153b920c2adc79566ddc7cdd24966c0cc43c8cada8e2c3",
-      "size": 10399
+      "sha256": "c77a486fecba6f44bffe4e76bad8447b3c34eca58a7fb900eccc47d0ce392a0c",
+      "size": 10461
     },
     "app/subia/grounding/claims.py": {
-      "sha256": "ee61fad20978f8a5581bcf34a22aba76fd0b2577ad8c3fc28c5ba7a7dd141a07",
-      "size": 67217
+      "sha256": "70170578054e66571d9d4c4db8f7fb4a8bbfd819de0c707243827783ae17bcb8",
+      "size": 68493
     },
     "app/subia/grounding/correction.py": {
       "sha256": "afdbb5dc413db240bfb5214c1b392f4de51c5d7131001420a175a0963218a890",

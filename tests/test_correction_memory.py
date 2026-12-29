@@ -858,12 +858,62 @@ def test_what_else_the_user_asks_for_is_not_what_they_correct(either_pipeline, m
 
 def test_a_kind_said_far_before_the_figure_is_not_overlooked(beliefs, pipeline):
     pipeline().observe_user_message(CORRECTION, prior_response=SAID)
-    said = "Adjusted " + "consolidated " * 34 + SAID.replace("€0.65", "{}")
+    said = "Adjusted " + "grupp " * 80 + SAID.replace("€0.65", "{}")
 
     for value in "€0.595", "€0.65":
         assert pipeline().check_egress(
             said.format(value)).decision == GroundingDecision.ESCALATE
     assert "NOT SAVED" in _teach(pipeline, said.format("€0.65"), "actually it's €0.60")[0]
+
+
+@pytest.mark.parametrize("row", [
+    "consolidated " * 34, "Consolidated " * 34, "last reported closing " * 20, "old  " * 90])
+def test_a_long_row_of_words_changes_nothing(beliefs, pipeline, row):
+    """The company, or the kind of figure, stands before all of them."""
+    wrong = "Tallink {}share price was €0.65."
+    _teach(pipeline, SAID.replace("on April 14, 2022", "today"), CORRECTION)
+    for words in "", row:
+        assert pipeline().check_egress(
+            wrong.format(words)).decision == GroundingDecision.BLOCK
+
+    _teach(pipeline, f"Adjusted {row}{SAID}", "actually it's €0.60")
+    assert "€0.60" in pipeline().check_egress("Adjusted " + SAID).text
+
+
+@pytest.mark.parametrize("note, is_of_it", [
+    ("The average daily trading volume was adjusted.", False),
+    ("The average daily volume is adjusted for splits.", False),
+    ("Average trading volume was adjusted.", False),
+    ("The average passenger number was adjusted.", False),
+    ("The daily trading volume was adjusted.", False),
+    ("The average is adjusted.", True), ("Averages are adjusted.", True),
+    ("The average used here is adjusted.", True), ("The average of the day was adjusted.", True),
+    ("The average, adjusted for splits, is shown.", True), ("It is a daily average.", True),
+    ("The average daily price is adjusted.", True), ("It was the average daily close.", True),
+    ("It had an adjusted daily volume of 2 million.", False),
+    ("It is adjusted daily.", True), ("It is adjusted daily for splits.", True),
+])
+def test_an_average_of_something_else_is_not_the_price(beliefs, pipeline, note, is_of_it):
+    noted = _teach(pipeline, f"{SAID} {note}", CORRECTION)[0]
+    assert ("NOT SAVED" in noted) == is_of_it
+
+    _teach(pipeline, SAID, CORRECTION)
+    assert pipeline().check_egress(f"{CORRECT} {note}").decision == (
+        GroundingDecision.ESCALATE if is_of_it else GroundingDecision.ALLOW)
+
+
+def test_the_store_in_memory_can_be_read_while_it_grows(monkeypatch):
+    store = InMemoryBeliefAdapter()
+    for day in "2022-04-14", "2022-04-15":
+        store.upsert(f"share_price@tallink::{day}", "€0.595", [])
+    is_of = GroundedBelief.is_of
+
+    def meanwhile(belief: GroundedBelief, subject: str) -> bool:
+        store.upsert("share_price@nordea::2022-04-14", "€9", [])
+        return is_of(belief, subject)
+
+    monkeypatch.setattr(GroundedBelief, "is_of", meanwhile)
+    assert len(store.find_all_of("tallink")) == 2
 
 
 @pytest.mark.parametrize("known", [None, "Porsche", "Porsche AG"])
