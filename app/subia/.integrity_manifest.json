@@ -137,8 +137,8 @@
       "size": 8567
     },
     "app/subia/grounding/claims.py": {
-      "sha256": "fa56b0fb59707335fcc52c57856b8aa1f6768fcbfd08015834d83ce559a355fc",
-      "size": 36984
+      "sha256": "2db229f4ee96ef1078267c75247cd93eb02d1451220634b3e87d2c8342f2fc66",
+      "size": 38744
     },
     "app/subia/grounding/correction.py": {
       "sha256": "36b616b46c350288a2281f0c12e8e0d9279cd14ae9719b0c11790168db1493e5",

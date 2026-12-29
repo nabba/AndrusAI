@@ -655,31 +655,69 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
 # "€0.30 adjusted for the split", "€5 million (net)", "€0.30 on average", but not
 # "€0.30, with average volume", "after tax changes" or "above the average".
 _AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using|and|or|but"
-            r"|while|when|though|although|because|since|also|only|just|\w+ed)\s+)"
+            r"|while|when|where|once|if|with|though|although|because|since|also|only|just|it|them"
+            r"|\w+ed)\s+)"
             r"(?:(?:an?|the|its|their)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
             r"average")
 _NOT_OF_A_NOUN = (
     r"\b(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
     r"|and|or|but|while|when|with|basis|terms|figures?|prices?|values?|clos(?:e|ing)"
+    r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
 _KIND_SAID_LATER = re.compile(
     r"\b(?:(?:un)?adjusted|pre-tax|(?:before|after)\s+(?:tax|interest)|net|gross)"
     + _NOT_OF_A_NOUN, re.IGNORECASE)
 _AVERAGE_SAID_LATER = re.compile(_AVERAGE + _NOT_OF_A_NOUN, re.IGNORECASE)
-# "while volume was adjusted for the season", "; volume was high on average": a
-# clause that begins with something else than the figure, or how it is measured.
-_SAID_OF_ANOTHER = re.compile(
-    r"(?:\b(?:while|whereas|and|but|although|though|because|since|when|with)\s+|;\s*(?=\S)"
-    r"|(?:,|\bas\s)\s*(?=(?:[^\s,;]+\s+){1,6}?"
-    r"(?:is|was|are|were|has|had|rose|fell|grew|stayed|remained)\b))"
-    r"(?!(?:(?:while|whereas|and|but|although|though|because|since|when|with|also|only|just"
-    r"|all|both|then|thus|so)\s+)*"
-    r"(?:it|this|that|these|those|which|is|was|in|at|for|by|from|per|on|as|before|after"
-    r"|net|gross|pre-tax|\w+ed|\d\S*"
-    r"|(?:(?:an?|the|its|their|our)\s+)?(?:[\w-]+\s+){0,3}?"
-    r"(?:average|prices?|figures?|values?|shares?|stock|splits?|dividends?))\b).*",
+_CLAUSE_BEGINS = re.compile(
+    r"([,;]|\b(?:while|whereas|and|but|or|although|though|because|since|when|where|with|as|if|once"
+    r"|until|which|that|(?:after|before)(?!\s+(?:tax|interest)\b))\b)", re.IGNORECASE)
+_ITS_VERB = re.compile(
+    r"((?:[^\s,;]+\s+){0,8}?)(?:is|was|are|were|be|been|being|has|had|have|will|would|can|could|may"
+    r"|might|must|should|do|does|did|rose|fell|grew|went|came|stayed|remained|increased|decreased"
+    r"|declined|dropped|gained|jumped|climbed)\b", re.IGNORECASE)
+# Before what a clause speaks of. A number is the year of "April 14, 2022".
+_FIRST_WORDS = re.compile(
+    r"(?:(?:also|only|just|all|both|then|thus|so|\d+)(?![\w%-])[\s:()–—-]*)*", re.IGNORECASE)
+_THE_FIGURE = re.compile(
+    r"\b(?:it|this|these|those|they|i|we|you|he|she|one|ones|everything|here|there|average"
+    r"|prices?|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
+    r"|clos(?:e|ing)|levels?|rates?|results?|series|shares?|stock|splits?|dividends?|basis"
+    r"|adjustments?)\b", re.IGNORECASE)
+_BEGINS_WITH_NO_NOUN = re.compile(
+    r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|\w+ed|\d\S*)\b", re.IGNORECASE)
+_CHANGED_IT = re.compile(
+    r"\badjusted\s+(?:it|this|that|these|those|them|(?:\w+\s+){0,2}(?:price|figure|value)s?)\b",
     re.IGNORECASE)
+
+
+def _said_of_the_figure(text: str) -> str:
+    """What follows an amount, without the clauses about something else: "while
+    volume was adjusted for the season", "and volume was high on average"."""
+    first, *rest = _CLAUSE_BEGINS.split(text)
+    kept, of_it = [first], True
+    for begins_with, clause in zip(rest[::2], rest[1::2]):
+        told = clause.strip()
+        told = told[_FIRST_WORDS.match(told).end():]
+        if not told:
+            continue
+        verb = _ITS_VERB.match(told)
+        is_new = begins_with in ",;"
+        if verb and verb[1]:
+            of_it = is_kept = bool(_THE_FIGURE.search(verb[1]))
+        elif verb:
+            is_kept = of_it         # "and was adjusted": the same as before
+        elif is_new:
+            of_it = is_kept = True  # ", adjusted for the split"
+        elif _BEGINS_WITH_NO_NOUN.match(told):
+            is_kept = of_it         # "and adjusted for the split"
+        else:
+            is_kept = bool(_THE_FIGURE.search(told))    # "with volume adjusted for"
+        if is_kept or _CHANGED_IT.search(told):
+            kept += [begins_with, told]
+    return " ".join(kept)
+
+
 _MOVED_ON_AVERAGE = re.compile(
     r"\b(?:up|down|r[io]s(?:e|es|en|ing)|f[ae]ll(?:s|en|ing)?|gr[eo]w(?:s|n|ing)?|gain(?:s|ed|ing)"
     r"|los(?:t|es|ing)|declin(?:ed|es|ing)|dropp(?:ed|ing)|(?:in|de)creas(?:ed|es|ing)"
@@ -700,7 +738,7 @@ def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
     words = after[:min(others, default=None)].split()
     while others and words and _IS_QUALIFIER.fullmatch(words[-1]):
         words.pop()     # "and the average share price of Nordea"
-    text = _SAID_OF_ANOTHER.sub("", " ".join(words))
+    text = _said_of_the_figure(" ".join(words))
     said = {"_".join(kind[0].lower().split()) for kind in _KIND_SAID_LATER.finditer(text)}
     # "Up 5% on average" does not make the price an average one.
     if _AVERAGE_SAID_LATER.search(_MOVED_ON_AVERAGE.sub("", text)):

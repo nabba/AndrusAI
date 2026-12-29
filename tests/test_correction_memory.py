@@ -181,7 +181,9 @@ def test_an_adjusted_price_is_not_the_price(beliefs, pipeline, figure):
     " on a weighted average basis", ", the 30-day moving average", " (average)",
     " and that is on average", ", but measured on average", ", and that is adjusted",
     ", but prices are adjusted for the split", " with splits adjusted for",
-    "; the figure is adjusted for the split",
+    "; the figure is adjusted for the split", " that is adjusted", " and we have adjusted it",
+    ", after volume rose and the price was adjusted", ", with volume up 5%, adjusted for the split",
+    " in Helsinki and Tallinn, adjusted for the split", " was adjusted for the split",
 ])
 def test_what_an_amount_is_can_also_follow_it(beliefs, pipeline, later):
     said = f"Tallink share price was €0.30{later} on April 14, 2022."
@@ -471,6 +473,8 @@ def test_what_the_answer_says_of_another_company_does_not_count(beliefs, pipelin
 @pytest.mark.parametrize("what_else", [
     "while volume was adjusted for seasonality", "with volume adjusted for the season",
     "but the volume was adjusted", "volume was adjusted for seasonality",
+    "after volume was adjusted for seasonality", "once ticket sales were adjusted",
+    "while volume rose and was adjusted for the season",
 ])
 def test_an_undated_price_is_checked_whatever_is_said_after_it(either_pipeline, what_else):
     said = "Tallink share price was {}."
