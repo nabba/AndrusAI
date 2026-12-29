@@ -121,8 +121,9 @@ class GroundingPipeline:
                 decide_for_claim(c, belief_adapter=self.beliefs, source_registry=self.registry)
                 for c in claims]
             # An answer that gives the known value can give other amounts, too.
+            # That a ticket is €0.595 does not give the share price.
             given = [
-                v.backing_belief for v in decided if v.backing_belief
+                v.backing_belief for v in decided if v.backing_belief and not v.claim.is_aside
                 and same_amount(v.claim.normalized_value, v.backing_belief.value)]
             for c, verdict in zip(claims, decided):
                 needs_backing = (

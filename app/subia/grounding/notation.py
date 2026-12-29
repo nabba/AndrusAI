@@ -104,7 +104,8 @@ def _blank(match: re.Match) -> str:
 
 def _find_days(text: str) -> tuple[list[tuple[int, str, str]], str]:
     found: list[tuple[int, str, str]] = []
-    rest = AMOUNT.sub(lambda m: _blank(m) if currency_of(m[0]) else m[0], text)
+    # Not with blanks: "at €0.60 now" is not "at now".
+    rest = AMOUNT.sub(lambda m: "§" * len(m[0]) if currency_of(m[0]) else m[0], text)
     for pattern, read in _DAY_FORMS:
         def note(match: re.Match, read: Callable = read) -> str:
             found.append((match.start(), text[slice(*match.span())], read(match)))
