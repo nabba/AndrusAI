@@ -684,7 +684,7 @@ def may_be_a_loss(figure: Figure, amount: str, texts: Iterable[str]) -> bool:
 _AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using|and|or|but"
             r"|while|when|where|once|if|with|though|although|because|since|also|only|just|it|them"
             r"|(?:show|give|use|mean|represent|reflect|quote|cite|take)s?|refers?\s+to|here"
-            r"|\w+ed)\s+)"
+            r"|\w+ed|(?:now|still|always|already|\w+ly)(?=\s+(?:(?:an?|the)\s|averages\b)))\s+)"
             r"(?:(?:an?|the|its|their|this|that|these|those)\s+)?(?:(?:(?:volume-)?weighted|simple|moving|rolling"
             r"|daily|weekly|monthly|quarterly|yearly|annual|closing|\d+-(?:day|week|month))\s+)*"
             r"averages?")
@@ -694,7 +694,12 @@ _NOT_OF_A_NOUN = (
     r"(?:(?:figure|price|value|one|quote|result|profit|revenue)s?|loss(?:es)?|earnings|ebitda"
     r"|data|numbers)|clos(?:e|ing)"
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
-    r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
+    r"|(?:up|down)(?:wards?)?|\w+ly"
+    # "Adjusted today", "adjusted twice", "adjusted because of the split"
+    r"|today|tonight|yesterday|tomorrow|now|then|last|next|earlier|later|ago|already|again|too|also"
+    r"|so|here|there|once|twice|each|every|always|throughout|through|under|using|via|within|without"
+    r"|because|due|given|following|where|whereas|if|unless|although|though|than|like|except|instead"
+    r"|rather|\d+\s+times|\d+:\d+|\d+[\s-]for[\s-]\d+)\b)\w)")
 _SAID_ALONE = (r"\b(?:[^\W\d_]+-){0,3}(?:(?:un)?adjusted|(?:pre|post|before|after)-tax"
                r"|(?:before|after)\s+(?:tax|interest)|net|gross|medians?|intraday"
                r"|pre-market|after-hours|(?:un)?diluted|normali[sz]ed")
@@ -766,7 +771,13 @@ _A_FIGURE = (r"(?:prices?|figures?|values?|numbers|data|ones?|that|those|quot(?:
 _A_FIGURE_OF = re.compile(
     rf"\b{_A_FIGURE}(?:\s+(?:of|for)\s+[^,;()]{{1,40}}?)?\s+(?P<how>for|of|on|at|in)\s+(?:the\s+)?$",
     re.IGNORECASE)
-_A_YEAR = re.compile(r"(?:19|20)\d\d")
+# What can say for certain which day is meant, unlike "last week".
+_A_CERTAIN_DAY = re.compile(
+    r"(?:19|20)\d\d|\b(?:today|tonight|yesterday|tomorrow|this\s+(?:morning|afternoon|evening)"
+    r"|current|latest|most\s+recent)\b", re.IGNORECASE)
+# "Today the price is adjusted" does not say that it is today's price.
+_SAYS_WHEN = re.compile(
+    r"(?:to(?:day|night|morrow)|yesterday|this|currently|(?:right\s+)?now|at|as)\b(?!['’]s)", re.IGNORECASE)
 _BEFORE_ITS_DAY = re.compile(r"(?:^|\b(?:the|its|their|our|for)\s|['’]s\s)\s*$", re.IGNORECASE)
 _THEN_A_FIGURE = re.compile(
     rf"(?:['’]s)?\s+(?:(?:the|its|their|our)\s+)?(?:[\w’'-]+\s+){{0,3}}?{_A_FIGURE}\b", re.IGNORECASE)
@@ -806,7 +817,7 @@ _ADJUSTED_FOR = re.compile(r"\b(?:adjusted\s+for|net\s+of)\s+(?:the\s+)?[\w-]+",
 def _says_which_day(figure: Figure, clause: str, is_told: bool) -> Optional[bool]:
     """Whether a clause speaks of a figure of the same day, or of another one:
     "the share price for May 2, 2023". None when it does not say."""
-    days = days_written(clause) if _A_YEAR.search(clause) else []
+    days = days_written(clause) if _A_CERTAIN_DAY.search(clause) else []
     if not days:
         return None
     if not all(_is_another_day(day, figure.day) for _, _, day in days):
@@ -818,7 +829,8 @@ def _says_which_day(figure: Figure, clause: str, is_told: bool) -> Optional[bool
     of_it = _A_FIGURE_OF.search(before)
     # "We adjusted the price on May 2, 2023" says when that was done.
     is_of_it = (of_it and (is_told or of_it["how"].lower() in ("for", "of"))
-                or _BEFORE_ITS_DAY.search(before) and _THEN_A_FIGURE.match(after))
+                or _BEFORE_ITS_DAY.search(before) and _THEN_A_FIGURE.match(after)
+                and not _SAYS_WHEN.match(clause, start))
     return False if is_of_it else None
 
 
@@ -836,15 +848,20 @@ def _with_days_in_one_piece(text: str) -> str:
     return "".join(pieces) + text[end:]
 
 
+_QUARTERS = {"q1": {1}, "q2": {2}, "q3": {3}, "q4": {4}, "h1": {1, 2}, "h2": {3, 4}}
+
+
 def _is_another_day(day: str, other: str) -> bool:
     """Whether two days, or longer times, have nothing in common for sure."""
     if not (day and other) or day[0] in (VAGUE, ABOUT) or other[0] in (VAGUE, ABOUT):
         return False
     if day[:4] != other[:4]:
         return True
-    kind, other_kind = day[5:6], other[5:6]
-    if kind in ("q", "h") or other_kind in ("q", "h"):
-        return kind == other_kind and day != other
+    part, other_part = _QUARTERS.get(day[5:]), _QUARTERS.get(other[5:])
+    if part and other_part:
+        return not part & other_part
+    if day[5:6] in ("q", "h") or other[5:6] in ("q", "h"):
+        return False        # a business year can begin in any month
     shared = min(len(day), len(other))
     return day[:shared] != other[:shared]
 
@@ -911,7 +928,7 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
     """What a text says of a figure, without the clauses about something else:
     "while volume was adjusted for the season", "and volume was high on average".
     It is what follows the amount in its sentence, or another sentence."""
-    tells_days = bool(_A_YEAR.search(text))
+    tells_days = bool(_A_CERTAIN_DAY.search(text))
     if tells_days:
         text = _with_days_in_one_piece(text)
         tells_days = not _is_of_more_days(text)

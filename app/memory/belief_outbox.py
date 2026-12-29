@@ -250,10 +250,15 @@ def reconcile_belief_outbox() -> dict[str, int]:
 # idempotent against the chosen ID.
 
 import json
+import time
 from pathlib import Path
 
 _WATERMARK_PATH = Path("/app/workspace/memory/belief_chroma_watermark.json")
 _BELIEF_COLLECTION = "beliefs"
+# A belief gets its ``last_updated`` before others can see it. A newer one may be
+# seen first, and the watermark must not pass the older. So the newest are left
+# for the next run, for longer than it takes to save one.
+_SECONDS_TO_SETTLE = 60.0
 
 
 def _load_watermark() -> float:
@@ -344,7 +349,9 @@ def sync_new_beliefs_to_chromadb() -> dict[str, int]:
     """
     counts: dict[str, int] = {"scanned": 0, "indexed": 0, "skipped_empty": 0}
     since = _load_watermark()
-    rows = _fetch_unsynced_beliefs(since)
+    settled = time.time() - _SECONDS_TO_SETTLE      # before the read, not after
+    rows = [row for row in _fetch_unsynced_beliefs(since)
+            if row["last_updated_ts"] < settled]
     counts["scanned"] = len(rows)
     if not rows:
         counts["watermark"] = since  # type: ignore[assignment]

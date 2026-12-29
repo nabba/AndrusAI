@@ -368,11 +368,59 @@ def test_another_kind_of_price_is_not_the_price(beliefs, pipeline, kind):
     "{} The share price for May 2, 2023 is adjusted.", "{} The 2023 prices are averages.",
     "{} For May 2, 2023, the price is adjusted.", "{} The price on June 5, 2023 was adjusted.",
     "The one for May 2, 2023 and June 5, 2025 is split-adjusted. {}",
+    "{} The share price for yesterday is adjusted.", "{} Today's price is an average.",
+    "{} The current share price is adjusted.",
 ])
 def test_a_note_about_something_else_changes_nothing(beliefs, pipeline, note):
     assert "NOT SAVED" not in _teach(
         pipeline, note.format(SAID), "No, Tallink share price was €0.595 on April 14, 2022.")[0]
     assert _values(beliefs) == ["€0.595"]
+
+
+@pytest.mark.parametrize("note", [
+    "Yesterday the share price was adjusted.", "The share price is adjusted today.",
+    "The share price is currently adjusted.", "The share price for last week is adjusted.",
+    "The share price is now an average.", "The share price was adjusted last week.", "The price is split-adjusted because of the split.",
+    "The prices until yesterday are adjusted.", "The current one is adjusted as well.",
+])
+def test_when_a_price_was_adjusted_is_not_its_day(beliefs, pipeline, note):
+    assert "NOT SAVED" in _teach(pipeline, f"{SAID} {note}", "actually it's €0.595")[0]
+    _teach(pipeline, SAID, "actually it's €0.595")
+    assert pipeline().check_egress(f"{SAID} {note}").decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("period, other, clear", [
+    ("Q3 2024", "H1 2024", True), ("Q3 2024", "Q2 2024", True), ("H2 2024", "Q1 2024", True),
+    ("Q3 2024", "H2 2024", False), ("H1 2024", "Q2 2024", False), ("Q3 2024", "2024", False),
+    ("Q3 2024", "May 2024", False),     # a business year can begin in any month
+])
+def test_a_note_about_another_part_of_the_year_changes_nothing(beliefs, pipeline, period, other, clear):
+    said = f"Tallink net profit was €10 million in {period}. The net profit for {other} is adjusted."
+    assert ("NOT SAVED" in _teach(pipeline, said, "actually it was €12 million")[0]) != clear
+
+
+def test_a_belief_that_is_seen_late_is_still_indexed(monkeypatch, tmp_path):
+    """It has its time before others can see it. A newer one is seen first."""
+    from app.memory import belief_outbox as outbox
+
+    now, seen, stored = [1000.0], ["newer"], []
+    rows = [{"belief_id": name, "content": name, "domain": "", "confidence": 0.9,
+             "belief_status": "ACTIVE", "last_updated_ts": at}
+            for name, at in (("older", 990.0), ("newer", 995.0))]
+    monkeypatch.setattr(outbox, "_WATERMARK_PATH", tmp_path / "watermark.json")
+    monkeypatch.setattr(outbox.time, "time", lambda: now[0])
+    monkeypatch.setattr(outbox, "_fetch_unsynced_beliefs", lambda since: [
+        row for row in rows if row["belief_id"] in seen and row["last_updated_ts"] > since])
+    monkeypatch.setattr(importlib.import_module("app.memory.chromadb_manager"), "store",
+                        lambda _where, text, _labels: stored.append(text))
+
+    outbox.sync_new_beliefs_to_chromadb()
+    seen.append("older")
+    now[0] += 300
+    outbox.sync_new_beliefs_to_chromadb()
+    outbox.sync_new_beliefs_to_chromadb()
+
+    assert stored == ["older", "newer"]
 
 
 @pytest.mark.parametrize("one, other, same", [
