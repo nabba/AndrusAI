@@ -350,9 +350,13 @@ def _hard_archive(record: Any) -> bool:
     (operator can clear blacklist + status to restore the record).
     """
     try:
-        from app.self_improvement.integrator import update_record
+        from app.self_improvement.integrator import change_record
+
+        def archive(current: Any) -> None:
+            current.status = "archived"
+
         record.status = "archived"
-        return bool(update_record(record))
+        return change_record(record.id, archive)
     except Exception:
         return False
 

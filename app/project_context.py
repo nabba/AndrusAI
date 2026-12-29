@@ -6,7 +6,8 @@ growing a new parameter.
 
 Resolution order used by ``resolve_current_project_id()``:
   1. The thread-/task-local ContextVar (set via ``project_scope(...)`` or
-     ``set_current_project_id(...)``).
+     ``set_current_project_id(...)``). An empty id there means that the
+     project is not known, and ends the search with ``None``.
   2. The global "active project" from ``control_plane.projects``.
   3. ``None`` — row will be stored without a project_id (legacy behaviour).
 """
@@ -49,8 +50,8 @@ def get_current_project_id() -> str | None:
 def resolve_current_project_id() -> str | None:
     """Return the best-guess current project id: ContextVar → active project → None."""
     pid = _project_id.get()
-    if pid:
-        return pid
+    if pid is not None:
+        return pid or None
     try:
         from app.control_plane.projects import get_projects
         return get_projects().get_active_project_id() or None

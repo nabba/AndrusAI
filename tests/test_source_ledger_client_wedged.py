@@ -130,6 +130,8 @@ def test_replay_counts_wedge_errors_on_upsert_failure(
     class _OpenOkUpsertFails:
         def get_or_create_collection(self, name):
             class _Col:
+                def get(self, *, ids, include):
+                    return {"ids": [], "metadatas": []}
                 def upsert(self, *, ids, documents, metadatas, embeddings):
                     raise Exception(_CODE_26_SEGMENTS)
             return _Col()

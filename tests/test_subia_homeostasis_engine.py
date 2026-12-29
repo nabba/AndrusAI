@@ -223,7 +223,7 @@ class TestSafety:
 # ── Loop integration ────────────────────────────────────────────
 
 class TestLoopIntegration:
-    def test_loop_pre_task_populates_homeostasis(self):
+    def test_loop_pre_task_populates_homeostasis(self, monkeypatch):
         """After a full pre_task run, homeostatic variables exist
         and at least one deviation is reported.
         """
@@ -233,7 +233,7 @@ class TestLoopIntegration:
         # Only mock chromadb_manager (its embed() hits Ollama). The chromadb
         # library itself is installed and safe to import.
         if "app.memory.chromadb_manager" not in sys.modules:
-            sys.modules["app.memory.chromadb_manager"] = MagicMock()
+            monkeypatch.setitem(sys.modules, "app.memory.chromadb_manager", MagicMock())
 
         from app.subia.kernel import Prediction
         from app.subia.loop import SubIALoop
@@ -265,13 +265,13 @@ class TestLoopIntegration:
         # After a candidate item, novelty_balance should be above initial
         assert loop.kernel.homeostasis.variables["novelty_balance"] > 0.5
 
-    def test_success_outcome_raises_progress(self):
+    def test_success_outcome_raises_progress(self, monkeypatch):
         import sys
         from unittest.mock import MagicMock
         # Only mock chromadb_manager (its embed() hits Ollama). The chromadb
         # library itself is installed and safe to import.
         if "app.memory.chromadb_manager" not in sys.modules:
-            sys.modules["app.memory.chromadb_manager"] = MagicMock()
+            monkeypatch.setitem(sys.modules, "app.memory.chromadb_manager", MagicMock())
 
         from app.subia.loop import SubIALoop
         from app.subia.scene.buffer import CompetitiveGate

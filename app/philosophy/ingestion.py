@@ -145,9 +145,6 @@ def ingest_file(
         logger.warning(f"No chunks produced from: {filepath.name}")
         return 0
 
-    # Remove existing chunks from this source before re-ingesting
-    store.remove_by_source(filepath.name)
-
     chunks = []
     metadatas = []
     for chunk_content, char_position in raw_chunks:
@@ -156,7 +153,9 @@ def ingest_file(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    added = store.add_documents(chunks=chunks, metadatas=metadatas)
+    added = store.replace_source(
+        filepath.name, chunks=chunks, metadatas=metadatas,
+    )
     logger.info(
         f"  → {added} chunks from {filepath.name} "
         f"({base_meta['author']}, {base_meta['tradition']})"
@@ -190,7 +189,7 @@ def _detect_dialectics(
     a Claim → CounterClaim relationship.
     """
     try:
-        from app.philosophy.dialectics import get_graph
+        from app.philosophy.dialectics import CLAIM_CHARS, get_graph
         graph = get_graph()
     except Exception:
         return
@@ -204,8 +203,8 @@ def _detect_dialectics(
         first_200 = chunk_b[:200]
         if _COUNTER_PATTERNS.search(first_200):
             graph.store_argument(
-                claim_text=chunks[i][:1000],
-                counter_claim_text=chunk_b[:1000],
+                claim_text=chunks[i][:CLAIM_CHARS],
+                counter_claim_text=chunk_b[:CLAIM_CHARS],
                 source=source,
                 tradition_a=tradition,
                 tradition_b=tradition,
@@ -242,8 +241,6 @@ def ingest_text(
     if not raw_chunks:
         return 0
 
-    store.remove_by_source(filename)
-
     chunks = []
     metadatas = []
     for chunk_content, char_position in raw_chunks:
@@ -252,7 +249,32 @@ def ingest_text(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    return store.add_documents(chunks=chunks, metadatas=metadatas)
+    added = store.replace_source(filename, chunks=chunks, metadatas=metadatas)
+    _detect_dialectics(chunks, metadatas, base_meta)
+    return added
+
+def save_text(text: str, filename: str, **labels: str) -> int:
+    """Store a text's passages and its file. Call it in ``text_turn``.
+
+    Raises ``NothingToStore`` if there is no passage to store.
+    """
+    from app.memory.library_store import NothingToStore, saved_file
+
+    with saved_file(Path(config.TEXTS_DIR) / filename, text):
+        added = ingest_text(text=text, filename=filename, **labels)
+        if not added:
+            raise NothingToStore
+    return added
+
+
+def remove_text(filename: str) -> int:
+    """Remove a text's passages and then its file. Call it in ``text_turn``."""
+    from app.memory.library_store import remove_file
+
+    removed = get_store().remove_by_source(filename)
+    remove_file(Path(config.TEXTS_DIR), filename)
+    return removed
+
 
 def ingest_directory(
     texts_dir: Path | None = None,
@@ -278,10 +300,14 @@ def ingest_directory(
     total_chunks = 0
     errors = []
 
+    from app.memory.library_store import text_turn
+
     for filepath in md_files:
         try:
-            added = ingest_file(filepath, store)
-            total_chunks += added
+            with text_turn("philosophy"):
+                if not filepath.exists():  # deleted while this one waited
+                    continue
+                total_chunks += ingest_file(filepath, store)
         except Exception as e:
             msg = f"Failed to ingest {filepath.name}: {e}"
             logger.error(msg)

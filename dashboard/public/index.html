@@ -1036,7 +1036,7 @@
       <tr><td style="white-space:nowrap;font-weight:600;color:var(--blue)">📎 + kb add [category]</td><td>Ingest attached file(s) into the KB (send file with message "kb add research")</td></tr>
       <tr><td style="white-space:nowrap;font-weight:600;color:var(--blue)">kb search &lt;query&gt;</td><td>Semantic search across all ingested documents</td></tr>
       <tr><td style="white-space:nowrap;font-weight:600;color:var(--blue)">kb remove &lt;source&gt;</td><td>Remove a document from the knowledge base</td></tr>
-      <tr><td style="white-space:nowrap;font-weight:600;color:var(--blue)">kb reset</td><td>Clear the entire knowledge base</td></tr>
+      <tr><td style="white-space:nowrap;font-weight:600;color:var(--blue)">kb reset confirm</td><td>Clear the entire knowledge base (without &quot;confirm&quot; it only says what would be deleted)</td></tr>
 
       <!-- Meta-Cognitive -->
       <tr><td colspan="2" style="font-weight:700;color:var(--blue);padding-top:12px;border-bottom:none;font-size:.75rem">🧠 Meta-Cognitive — Introspection</td></tr>
@@ -1840,7 +1840,7 @@ window.resetKB = function() {
   if (!confirm("Reset entire knowledge base? This deletes ALL documents.")) return;
   const statusEl = document.getElementById("kb-upload-status");
   statusEl.innerHTML = `<span style="color:var(--orange)">Resetting knowledge base…</span>`;
-  fetch("/kb/reset", { method: "POST" }).then(r => {
+  fetch("/kb/reset?confirm=" + encodeURIComponent("EMPTY KNOWLEDGE BASE"), { method: "POST" }).then(r => {
     if (r.ok) {
       statusEl.innerHTML = `<span style="color:var(--green)">Knowledge base reset</span>`;
       setTimeout(() => { statusEl.innerHTML = ""; }, 5000);
@@ -1848,7 +1848,7 @@ window.resetKB = function() {
     }
     throw new Error("API returned " + r.status);
   }).catch(() => {
-    sendCmd("kb reset");
+    sendCmd("kb reset confirm");
     statusEl.innerHTML = `<span style="color:var(--blue)">Reset requested via chat…</span>`;
     setTimeout(() => { statusEl.innerHTML = ""; }, 5000);
   });

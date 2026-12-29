@@ -11,6 +11,7 @@ import asyncio
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
@@ -26,6 +27,61 @@ MAX_UPLOAD_SIZE = 20 * 1024 * 1024  # 20 MB
 def _ensure_dirs():
     FICTION_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
     FICTION_TEXTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _stored_name(filename: str) -> str:
+    """The ``book_name`` of a file in the library: "texts/book.md" is "book.md"."""
+    from app.fiction_inspiration import book_name
+
+    return filename if Path(filename).name == filename \
+        else book_name(FICTION_LIBRARY_DIR / filename)
+
+
+def _book_files(filename: str) -> list[Path]:
+    """Where the file of a book with this ``book_name`` can be: uploads from
+    the queue used to go elsewhere. Nowhere if it is not in the library."""
+    if Path(filename).name == filename:
+        return [FICTION_TEXTS_DIR / filename, FICTION_LIBRARY_DIR / filename]
+    return [] if Path(filename).is_absolute() else [FICTION_LIBRARY_DIR / filename]
+
+
+def save_book(text: str, filename: str, replaces: str | None = None) -> int:
+    """Store a book's file and its passages. Call it in ``text_turn``.
+
+    An earlier version, and the book in the file ``replaces`` if given, goes
+    once the new text is stored. Raises ``NothingToStore`` if there is no
+    passage to store.
+    """
+    from app.fiction_inspiration import ingest_book
+    from app.memory.library_store import NothingToStore, saved_file
+
+    saved = FICTION_TEXTS_DIR / filename
+    with saved_file(saved, text):
+        # It adds what it finds out about the book to the file.
+        chunks = ingest_book(saved, False, source_file=filename).get("ingested", 0)
+        if not chunks:
+            raise NothingToStore
+
+    for file in _book_files(filename):
+        if file != saved:
+            file.unlink(missing_ok=True)
+    if replaces and _stored_name(replaces) != filename:
+        remove_book(replaces)
+    return chunks
+
+
+def remove_book(filename: str) -> int:
+    """Remove a book's passages and then its file. Call it in ``text_turn``."""
+    from app.fiction_inspiration import _get_collection, passages_of
+    from app.memory.library_store import delete_passages
+
+    filename = _stored_name(filename)
+    col = _get_collection()
+    removed = delete_passages("memory", col, lambda: passages_of(col, filename))
+    # A file left behind would bring the book back when the folder is read again.
+    for file in _book_files(filename):
+        file.unlink(missing_ok=True)
+    return removed
 
 
 @fiction_router.post("/upload")
@@ -57,6 +113,16 @@ async def upload_fiction_text(
     if not content.strip():
         raise HTTPException(400, "File is empty.")
 
+    from app.api.kb_dedup import in_turn
+    return await in_turn("fiction", _store_upload,
+                         safe_name, content, author, title, theme, overwrite)
+
+
+async def _store_upload(
+    safe_name: str, content: bytes, author: str, title: str, theme: str,
+    overwrite: bool,
+) -> dict[str, Any]:
+    """Store one book and then its file. Call it ``in_turn``."""
     # ── Duplicate check (2026-04-26) ─────────────────────────────────
     from app.api.kb_dedup import find_duplicate
     try:
@@ -64,52 +130,24 @@ async def upload_fiction_text(
         col = await asyncio.to_thread(_get_collection)
     except Exception:
         col = None
+    # First where uploads from the queue used to go. One that was not taken in
+    # is only there, and storing the new book deletes it.
     dup = await asyncio.to_thread(
+        find_duplicate,
+        new_content=content,
+        new_filename=safe_name,
+        existing_files_dir=FICTION_LIBRARY_DIR,
+    ) or await asyncio.to_thread(
         find_duplicate,
         new_content=content,
         new_filename=safe_name,
         existing_files_dir=FICTION_TEXTS_DIR,
         collection=col,
         filename_meta_key="source_file",
+        kb="memory",
     )
     if dup and not overwrite:
         raise HTTPException(status_code=409, detail=dup.as_detail())
-    if dup and overwrite:
-        try:
-            (FICTION_TEXTS_DIR / dup.existing_filename).unlink(missing_ok=True)
-            if col is not None:
-                # PROGRAM §56 iter-2 — resolve ids first so we can
-                # tombstone them; then delete by ids (avoids two
-                # different code paths for the same logical op).
-                def _fetch_ids() -> list[str]:
-                    try:
-                        existing = col.get(where={"source_file": dup.existing_filename})
-                        return list(existing.get("ids") or [])
-                    except Exception:
-                        return []
-                ids_to_drop = await asyncio.to_thread(_fetch_ids)
-                if ids_to_drop:
-                    await asyncio.to_thread(col.delete, ids=ids_to_drop)
-                    try:
-                        from app.memory.source_ledger import hook_collection_delete
-                        col_name = getattr(col, "name", "fiction")
-                        # Fiction lives in the ``memory`` KB (collection
-                        # is opened via chromadb_manager.get_client()
-                        # which writes to /app/workspace/memory). The
-                        # earlier "knowledge" tag was a kb_name
-                        # mis-tag — corrected 2026-05-18 ultrathink pass.
-                        hook_collection_delete("memory", col_name, ids_to_drop)
-                    except Exception:
-                        pass
-                else:
-                    # Fallback: original where-delete path (no ids found
-                    # to ledger but at least don't leak stale rows).
-                    await asyncio.to_thread(
-                        col.delete, where={"source_file": dup.existing_filename},
-                    )
-        except Exception:
-            logger.debug("fiction: pre-overwrite cleanup failed", exc_info=True)
-
     text = content.decode("utf-8", errors="replace")
 
     # Prepend frontmatter if metadata provided and not already present
@@ -126,15 +164,12 @@ async def upload_fiction_text(
         fm_lines.append("---")
         text = "\n".join(fm_lines) + "\n\n" + text
 
-    # Save to fiction library
-    dest = FICTION_TEXTS_DIR / safe_name
-    dest.write_text(text, encoding="utf-8")
-
-    # Ingest into ChromaDB
+    from app.memory.library_store import NothingToStore
     try:
-        from app.fiction_inspiration import ingest_book
-        result = await asyncio.to_thread(ingest_book, dest, False)
-        chunks = result.get("chunks", 0)
+        chunks = await asyncio.to_thread(
+            save_book, text, safe_name, dup.existing_filename if dup else None)
+    except NothingToStore as e:
+        raise HTTPException(422, str(e))
     except Exception as e:
         logger.error(f"Fiction ingestion failed for {safe_name}: {e}")
         raise HTTPException(500, f"Ingestion failed: {str(e)[:200]}")
@@ -239,8 +274,9 @@ async def fiction_status():
 async def reingest_fiction():
     """Re-ingest all fiction books."""
     try:
+        from app.api.kb_dedup import read_again
         from app.fiction_inspiration import ingest_library
-        result = await asyncio.to_thread(ingest_library)
+        result = await read_again(ingest_library)
         return {"status": "ok", **result}
     except Exception as e:
         raise HTTPException(500, str(e)[:200])

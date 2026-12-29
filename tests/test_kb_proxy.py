@@ -5,6 +5,7 @@ the source ledger (embeddings dropped) and succeed even with the gateway down,
 reads route to the gateway and are fail-soft, and a worker must not destroy a
 collection. Pure logic — source_ledger + HTTP are monkeypatched, so host-runnable.
 """
+import contextlib
 import sys
 import types
 
@@ -16,7 +17,7 @@ kb_proxy = pytest.importorskip("app.memory.kb_proxy")
 @pytest.fixture(autouse=True)
 def _no_replay(monkeypatch):
     # Don't spawn real replay-trigger threads during unit tests.
-    monkeypatch.setattr(kb_proxy, "_trigger_replay", lambda kb, since_ts=None: None)
+    monkeypatch.setattr(kb_proxy, "_trigger_replay", lambda kb, since_ts: None)
 
 
 def test_proxy_never_opens_chromadb():
@@ -41,11 +42,14 @@ def test_proxy_client_is_cached_per_kb():
 
 def _fake_ledger(monkeypatch, sink: dict):
     fake = types.SimpleNamespace(
-        hook_collection_add=lambda kb, col, ids, docs, metas=None: sink.update(add=(kb, col, ids, docs, metas)),
-        hook_collection_update=lambda kb, col, ids, docs=None, metas=None: sink.update(update=(kb, col, ids, docs, metas)),
-        hook_collection_delete=lambda kb, col, ids: sink.update(delete=(kb, col, ids)),
+        hook_collection_add=lambda kb, col, ids, docs, metas=None: sink.update(add=(kb, col, ids, docs, metas)) or len(ids),
+        hook_collection_update=lambda kb, col, ids, docs=None, metas=None: sink.update(update=(kb, col, ids, docs, metas)) or len(ids),
+        hook_collection_delete=lambda kb, col, ids: sink.update(delete=(kb, col, ids)) or len(ids),
+        worker_write=lambda kb: contextlib.nullcontext(0.0),
     )
     monkeypatch.setitem(sys.modules, "app.memory.source_ledger", fake)
+    # Once another test has imported it, the import takes it from the package.
+    monkeypatch.setattr(sys.modules["app.memory"], "source_ledger", fake, raising=False)
 
 
 def test_add_writes_ledger_dropping_embeddings(monkeypatch):
@@ -111,3 +115,17 @@ def test_gateway_daemons_guarded_in_worker_mode():
         src = (repo / rel).read_text()
         # The guard lives at the top of start(): if worker → return.
         assert 'IDLE_SCHEDULER_ROLE' in src and '"worker"' in src, f"{rel}: missing worker guard"
+
+
+def test_looking_up_what_to_delete_does_not_fail_quietly(monkeypatch):
+    """With nothing found, the old version of a text would stay in place."""
+    from app.memory.library_store import matching_ids
+
+    col = kb_proxy._ProxyCollection("episteme", "episteme_research")
+    monkeypatch.setattr(kb_proxy, "_internal_post", lambda *a, **k: None)
+    with pytest.raises(RuntimeError):
+        matching_ids("episteme", col, {"source_file": "a.md"})
+
+    monkeypatch.setattr(kb_proxy, "_internal_post",
+                        lambda *a, **k: {"result": {"ids": ["p1"]}})
+    assert matching_ids("episteme", col, {"source_file": "a.md"}) == ["p1"]

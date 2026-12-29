@@ -64,6 +64,11 @@ class WorkspaceItem:
     consumed: bool = False
     metadata: dict = field(default_factory=dict)
 
+    @property
+    def id(self) -> str:
+        """Its name as a SceneItem has it: both kinds are in the scene."""
+        return self.item_id
+
     def to_dict(self) -> dict:
         return {
             "item_id": self.item_id,
@@ -94,6 +99,15 @@ def _cosine_sim(a: list[float], b: list[float]) -> float:
     if na == 0 or nb == 0:
         return 0.5
     return (dot / (na * nb) + 1.0) / 2.0
+
+def _holds_attention(item: WorkspaceItem) -> bool:
+    """True while the item's wonder keeps its salience from fading."""
+    try:
+        from app.subia.wonder.register import freeze_decay_for
+        return bool(freeze_decay_for(item))
+    except Exception:
+        return False
+
 
 class SalienceScorer:
     """Compute composite salience score for a workspace candidate."""
@@ -132,13 +146,7 @@ class SalienceScorer:
         # shouldn't fade out under routine recency pressure. The
         # predicate freeze_decay_for() is the canonical Phase 12 check
         # (compares wonder_intensity to WONDER_FREEZE_THRESHOLD).
-        decay_frozen = False
-        try:
-            from app.subia.wonder.register import freeze_decay_for
-            decay_frozen = bool(freeze_decay_for(item))
-        except Exception:
-            pass
-        if decay_frozen:
+        if _holds_attention(item):
             decay = 1.0  # No decay — wonder holds attention
         else:
             decay = (1.0 - item.decay_rate) ** item.cycles_in_workspace
@@ -155,7 +163,10 @@ class CompetitiveGate:
     """Capacity-constrained competitive workspace gate."""
 
     def __init__(self, capacity: int = 5, novelty_floor_pct: float = 0.20,
-                 consumption_decay: float = 0.50):
+                 consumption_decay: float = 0.50, fade: bool = False):
+        """`fade` makes every item lose `decay_rate` of its salience per
+        cycle, so old items make room for new ones."""
+        self.fade = fade
         self.capacity = capacity
         self.novelty_floor_pct = novelty_floor_pct
         self.consumption_decay = consumption_decay
@@ -189,15 +200,36 @@ class CompetitiveGate:
             self.consumption_decay = max(0.10, min(0.90, consumption_decay))
 
     def advance_cycle(self) -> None:
-        """Advance workspace cycle. Apply decay to all active items."""
+        """Advance the cycle; consumed items lose salience, and with `fade`
+        all others too, except those the system is still wondering about."""
         with self._lock:
             self._cycle += 1
             self._novelty_admitted_this_cycle = False
             for item in self._active:
                 item.cycles_in_workspace += 1
+            # Waiting items fade as well. Otherwise a displaced one would
+            # outlast, and then replace, the item that displaced it.
+            fading = [*self._active, *(self._peripheral if self.fade else ())]
+            for item in {id(item): item for item in fading}.values():
                 # Consumption decay: already-acted-on items lose salience faster
                 if item.consumed:
                     item.salience_score *= self.consumption_decay
+                elif self.fade and not _holds_attention(item):
+                    item.salience_score *= 1.0 - item.decay_rate
+
+    def withdraw(self, item_ids: set[str]) -> None:
+        """Take items out of the workspace, for example when the task they
+        belong to is over. Displaced and rejected items wait in the
+        peripheral queue, so they are taken out of there as well."""
+        with self._lock:
+            self._active = [
+                item for item in self._active if item.item_id not in item_ids
+            ]
+            waiting = [
+                item for item in self._peripheral if item.item_id not in item_ids
+            ]
+            self._peripheral.clear()
+            self._peripheral.extend(waiting)
 
     def evaluate(self, candidate: WorkspaceItem) -> GateResult:
         """Evaluate a candidate for workspace admission."""

@@ -94,6 +94,12 @@ Genesis `prev_hash` is 64 zeros.
 `canonical_json` = `json.dumps(..., sort_keys=True, separators=(",", ":"))` —
 deterministic bytes regardless of dict insertion order.
 
+A worker process only writes to the ledger and asks the gateway to replay it.
+`workspace/<kb>/.source_ledger.waiting.json` holds the times of its writes that
+no replay has brought in yet. The daily pass replays from the earliest of them,
+and the ledger is not compacted before that: a compacted ledger no longer shows
+deletions.
+
 ## Operator runbook
 
 ### "Source-ledger drift" Signal alert

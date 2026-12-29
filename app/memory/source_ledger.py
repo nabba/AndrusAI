@@ -93,6 +93,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from operator import ge, gt, le, lt
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -106,6 +107,32 @@ LEDGER_FILENAME = ".source_ledger.jsonl"
 APPEND_LOCK_FILENAME = ".source_ledger.append.lock"
 GENESIS_HASH = "0" * 64
 _REPLAY_BATCH = 32  # rows per chromadb upsert call during replay
+
+# Collections of the main memory that their owners create to be searched by
+# cosine. The ledger does not say so, and a rebuild has to.
+_COSINE_IN_MEMORY = frozenset({
+    "consolidation_proposals", "fiction_inspiration", "learning_gaps",
+    "literature_inspiration", "meta_agent_recipes", "result_cache",
+    "self_knowledge", "self_ref_exemplars", "skill_records", "tool_registry",
+    "trajectory_index",
+})
+
+
+def collection_options(
+    kb_name: str, collection: str, first_labels: Optional[dict] = None,
+) -> dict:
+    """Options to create a collection again with, so that it is searched as
+    before. Without the cosine distance relevant passages score too low.
+
+    ``first_labels`` are the labels of its first passage. The memory of a
+    single agent or task has no fixed name, and is by cosine if the memory
+    platform started it. That labels what it stores.
+    """
+    from app.memory.library_store import COSINE
+
+    by_cosine = (kb_name != "memory" or collection in _COSINE_IN_MEMORY
+                 or "memory_space" in (first_labels or {}))
+    return {"metadata": dict(COSINE)} if by_cosine else {}
 
 
 # ── Per-KB append serialization ──────────────────────────────────────────
@@ -173,13 +200,27 @@ def _append_lock(kb_name: str, path: Path) -> Iterator[None]:
     rewrite.
 
     Reentrant: an outer hold may legitimately wrap inner appends (e.g.
-    compaction's final tail-stab + atomic-rename block). The RLock
-    handles thread-level recursion; the fcntl flock is acquired ONLY
+    compaction's final tail-stab + atomic-rename block).
+    """
+    with one_at_a_time(_get_kb_lock(kb_name), path.parent / APPEND_LOCK_FILENAME,
+                       or_refuse=False):
+        yield
+
+
+@contextlib.contextmanager
+def one_at_a_time(
+    thread_lock: "threading.RLock", lock_path: Path, *, or_refuse: bool,
+) -> Iterator[None]:
+    """Hold ``thread_lock``, and ``lock_path`` against other processes.
+
+    If other processes would not see it, raises OSError with ``or_refuse``,
+    unless that is so on this file system for good. Goes on without it.
+
+    The RLock handles thread-level recursion; the fcntl flock is acquired ONLY
     on the outermost frame because flock(2) on the same file via
     different open() calls within the same process treats those as
     independent locks and would self-deadlock.
     """
-    thread_lock = _get_kb_lock(kb_name)
     # Check before acquire: if this thread already owns the RLock,
     # we're a nested call and the flock is already held one frame up.
     already_held = False
@@ -195,17 +236,19 @@ def _append_lock(kb_name: str, path: Path) -> Iterator[None]:
         if not already_held:
             try:
                 import fcntl  # POSIX-only
-                path.parent.mkdir(parents=True, exist_ok=True)
-                lock_path = path.parent / APPEND_LOCK_FILENAME
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
                 flock_handle = lock_path.open("w")
                 fcntl.flock(flock_handle.fileno(), fcntl.LOCK_EX)
-            except (ImportError, OSError):
+            except (ImportError, OSError) as exc:
                 if flock_handle is not None:
                     try:
                         flock_handle.close()
                     except Exception:
                         pass
                     flock_handle = None
+                from app.memory.library_store import NO_LOCKS
+                if or_refuse and getattr(exc, "errno", None) not in NO_LOCKS:
+                    raise
         yield
     finally:
         if flock_handle is not None:
@@ -393,72 +436,80 @@ def _last_hash(path: Path) -> str:
 
 
 def _safe_append(path: Path, line: str) -> None:
-    """Atomic-append a line. Falls back from app.safe_io.safe_append
-    (POSIX flock + fsync) to plain Python open(..., 'a') if safe_io
-    isn't importable (tests / stripped builds)."""
+    """Append one or more lines. Falls back from app.safe_io.safe_append
+    (fsync, free-space check) to plain Python open(..., 'a') if that fails
+    (tests / stripped builds).
+
+    Call it under ``_append_lock``: what a failed attempt has written is cut
+    off again. Half a line would spoil the next row too."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    size = path.stat().st_size if path.exists() else 0
     try:
         from app.safe_io import safe_append  # type: ignore
         safe_append(path, line)
         return
     except Exception:
-        pass
-    # Fallback — atomic enough for tests; safe_io adds the flock+fsync
-    # for production single-writer guarantees.
-    with path.open("a", encoding="utf-8") as f:
-        if not line.endswith("\n"):
-            line = line + "\n"
-        f.write(line)
+        _cut_back(path, size)
+    try:
+        with path.open("a", encoding="utf-8") as f:
+            if not line.endswith("\n"):
+                line = line + "\n"
+            f.write(line)
+    except Exception:
+        _cut_back(path, size)
+        raise
+
+
+def _cut_back(path: Path, size: int) -> None:
+    if path.exists() and path.stat().st_size > size:
+        os.truncate(path, size)
 
 
 def _append_op(kb_name: str, op: str, collection: str, doc_id: str,
                text: str = "", metadata: Optional[dict] = None,
                ts: Optional[float] = None) -> Optional[LedgerRow]:
-    """Generic op-append. Called by ``append_row`` (add), ``append_update``,
-    and ``append_delete``. Hash chain stays valid across all three op
-    types because the ``op`` field is part of the hashed payload for
+    """Append one row. See ``_append_rows``. None if it could not be written."""
+    rows = _append_rows(kb_name, op, collection, [(doc_id, text, metadata)], ts)
+    return rows[0] if rows else None
+
+
+def _append_rows(kb_name: str, op: str, collection: str,
+                 documents: list[tuple[str, str, Optional[dict]]],
+                 ts: Optional[float] = None) -> list[LedgerRow]:
+    """Generic op-append for ``(doc_id, text, metadata)`` of one or more
+    documents: all of them, or none. Hash chain stays valid across all three
+    op types because the ``op`` field is part of the hashed payload for
     non-add operations.
 
     Failure-isolated: any error is logged and the function returns
-    ``None`` — callers must not be impacted by ledger I/O failures.
+    an empty list — callers must not be impacted by ledger I/O failures.
     """
     if op not in _VALID_OPS:
         logger.warning("source_ledger: invalid op %s for kb=%s", op, kb_name)
-        return None
+        return []
     try:
         path = ledger_path(kb_name)
+        rows: list[LedgerRow] = []
         with _append_lock(kb_name, path):
             prev = _last_hash(path)
-            ts_v = float(ts) if ts is not None else time.time()
-            payload = {
-                "ts": ts_v,
-                "collection": collection,
-                "doc_id": doc_id,
-                "text": text,
-                "metadata": dict(metadata or {}),
-                "prev_hash": prev,
-            }
-            # Backward-compat: op is included in the hashed payload only
-            # when it's not the default ``add``. This way pre-tombstone
-            # ``add`` rows hash identically under both the old and new
-            # schema. See ``LedgerRow.payload_for_hash`` for the symmetric
-            # read path.
-            if op != OP_ADD:
-                payload["op"] = op
-            h = _compute_hash(prev, payload)
-            row = LedgerRow(
-                ts=ts_v, collection=collection, doc_id=doc_id, text=text,
-                metadata=dict(metadata or {}), prev_hash=prev, hash=h, op=op,
-            )
-            line = _canonical_json(row.to_dict())
-            _safe_append(path, line + "\n")
-            return row
+            for doc_id, text, metadata in documents:
+                row = LedgerRow(
+                    ts=float(ts) if ts is not None else time.time(),
+                    collection=collection, doc_id=doc_id, text=text,
+                    metadata=dict(metadata or {}), prev_hash=prev, hash="", op=op,
+                )
+                row.hash = prev = _compute_hash(prev, row.payload_for_hash)
+                rows.append(row)
+            if rows:
+                _safe_append(path, "".join(
+                    _canonical_json(row.to_dict()) + "\n" for row in rows))
+        return rows
     except Exception:
         logger.debug(
-            "source_ledger: _append_op failed kb=%s op=%s collection=%s",
+            "source_ledger: append failed kb=%s op=%s collection=%s",
             kb_name, op, collection, exc_info=True,
         )
-        return None
+        return []
 
 
 def append_row(kb_name: str, collection: str, doc_id: str, text: str,
@@ -527,22 +578,12 @@ def hook_collection_add(kb_name: str, collection: str,
     ledger. Used by KB-specific vectorstores (episteme, experiential,
     philosophy) that bypass ``chromadb_manager.store``.
 
-    Returns the number of rows successfully appended. Failure-isolated
-    per-row — one bad row doesn't break the rest.
+    Returns the number of rows appended: all that have a text, or 0.
     """
-    if not ids:
-        return 0
-    metas = metadatas or [{}] * len(ids)
-    n_appended = 0
-    for i, doc_id in enumerate(ids):
-        text = documents[i] if i < len(documents) else ""
-        meta = metas[i] if i < len(metas) else {}
-        if not text:
-            continue
-        row = append_row(kb_name, collection, str(doc_id), text, meta or {})
-        if row is not None:
-            n_appended += 1
-    return n_appended
+    metas = metadatas or []
+    return len(_append_rows(kb_name, OP_ADD, collection, [
+        (str(doc_id), text, metas[i] if i < len(metas) else None)
+        for i, (doc_id, text) in enumerate(zip(ids, documents)) if text]))
 
 
 def hook_collection_delete(kb_name: str, collection: str,
@@ -552,16 +593,11 @@ def hook_collection_delete(kb_name: str, collection: str,
     Replay treats each tombstone as terminal for ``(collection, doc_id)``
     so deleted rows don't get resurrected on rebuild.
 
-    Failure-isolated per-row.
+    All of them, or none and 0: the caller then deletes nothing, and a noted
+    deletion would remove the document at the next rebuild all the same.
     """
-    if not ids:
-        return 0
-    n_appended = 0
-    for doc_id in ids:
-        row = append_delete(kb_name, collection, str(doc_id))
-        if row is not None:
-            n_appended += 1
-    return n_appended
+    return len(_append_rows(
+        kb_name, OP_DELETE, collection, [(str(doc_id), "", None) for doc_id in ids]))
 
 
 def hook_collection_update(kb_name: str, collection: str,
@@ -574,25 +610,83 @@ def hook_collection_update(kb_name: str, collection: str,
     the supplied facets are recorded. Replay folds updates over the
     last add/update per doc_id.
 
-    Failure-isolated per-row.
+    All of them, or none and 0, as with deletions.
     """
-    if not ids:
-        return 0
-    n_appended = 0
+    texts, metas = documents or [], metadatas or []
+    rows = []
     for i, doc_id in enumerate(ids):
-        new_text = None
-        if documents is not None and i < len(documents):
-            new_text = documents[i]
-        new_meta = None
-        if metadatas is not None and i < len(metadatas):
-            new_meta = metadatas[i]
-        row = append_update(
-            kb_name, collection, str(doc_id),
-            new_text=new_text, new_metadata=new_meta,
-        )
-        if row is not None:
-            n_appended += 1
-    return n_appended
+        labels = metas[i] if i < len(metas) else None
+        rows.append((str(doc_id), (texts[i] if i < len(texts) else None) or "",
+                     _META_NO_CHANGE_SENTINEL if labels is None else labels))
+    return len(_append_rows(kb_name, OP_UPDATE, collection, rows))
+
+
+# ── What a worker process has written ────────────────────────────────────
+#
+# A worker only writes to the ledger, and asks the gateway to replay it. If
+# the gateway does not get to that, a full replay does not help: it deletes
+# nothing. So the time of each write is kept in a small file until a replay
+# from that time on has succeeded. The time is noted before the rows: rows that
+# nothing brings in would be lost to compaction. Reading and writing the file
+# takes the append lock, so whoever sees a time can also read its rows.
+
+
+_WAITING_FILENAME = ".source_ledger.waiting.json"
+
+
+@contextlib.contextmanager
+def worker_write(kb_name: str) -> Iterator[float]:
+    """Hold the ledger while a worker process writes rows, and note that the
+    library does not have them yet. Gives the time to replay from. Raises
+    before anything is written if that cannot be noted."""
+    with _append_lock(kb_name, ledger_path(kb_name)):
+        since = time.time() - 1.0
+        _set_waiting(kb_name, [*waiting_writes(kb_name), since])
+        yield since
+
+
+def waiting_writes(kb_name: str) -> list[float]:
+    """Since when the library may lack what a worker has written, per write.
+    If that cannot be read: since the beginning."""
+    path = ledger_path(kb_name).with_name(_WAITING_FILENAME)
+    with _append_lock(kb_name, ledger_path(kb_name)):
+        try:
+            return [float(since) for since in json.loads(path.read_text())]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, TypeError):
+            logger.error("source_ledger: cannot read %s", path, exc_info=True)
+            return [0.0]
+
+
+def writes_replayed(kb_name: str, since: list[float]) -> None:
+    """These writes, from ``waiting_writes`` before the replay, are done."""
+    with _append_lock(kb_name, ledger_path(kb_name)):
+        try:
+            _set_waiting(kb_name, [
+                write for write in waiting_writes(kb_name) if write not in set(since)])
+        except OSError:  # they are replayed once more
+            logger.error("source_ledger: cannot update the waiting writes of %s",
+                         kb_name, exc_info=True)
+
+
+def _set_waiting(kb_name: str, writes: list[float]) -> None:
+    """On the disk when this returns, so that no row gets there before it."""
+    path = ledger_path(kb_name).with_name(_WAITING_FILENAME)
+    if not writes:
+        path.unlink(missing_ok=True)
+        return
+    draft = path.with_suffix(".tmp")
+    with draft.open("w") as file:
+        file.write(json.dumps(writes))
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(draft, path)
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 # ── Read ─────────────────────────────────────────────────────────────────
@@ -878,7 +972,10 @@ class ReplayResult:
     kb_name: str
     rows_seen: int = 0
     rows_upserted: int = 0
+    rows_deleted: int = 0
     rows_skipped: int = 0
+    # Documents that an error kept from being stored or deleted.
+    rows_failed: int = 0
     collections_seen: list[str] = field(default_factory=list)
     error: str = ""
     duration_s: float = 0.0
@@ -896,7 +993,9 @@ class ReplayResult:
             "kb_name": self.kb_name,
             "rows_seen": self.rows_seen,
             "rows_upserted": self.rows_upserted,
+            "rows_deleted": self.rows_deleted,
             "rows_skipped": self.rows_skipped,
+            "rows_failed": self.rows_failed,
             "collections_seen": self.collections_seen,
             "error": self.error,
             "duration_s": round(self.duration_s, 3),
@@ -916,6 +1015,61 @@ _CLIENT_WEDGED_SIGNATURES = (
 def _is_client_wedged_exc(exc: BaseException) -> bool:
     msg = str(exc)
     return any(sig in msg for sig in _CLIENT_WEDGED_SIGNATURES)
+
+
+class _LedgerReplaced(RuntimeError):
+    """The ledger was compacted while it was being replayed."""
+
+
+class _ChangesSince:
+    """Follows what is added to a ledger from a moment on."""
+
+    def __init__(self, kb_name: str) -> None:
+        self._kb_name = kb_name
+        self._path = ledger_path(kb_name)
+        with _append_lock(kb_name, self._path):
+            self._end = self._path.stat().st_size if self._path.exists() else 0
+            self._last_row = self._read_last_row() if self._end else b""
+
+    def _read_last_row(self) -> bytes:
+        with self._path.open("rb") as f:
+            size = 4096
+            while True:
+                start = max(0, self._end - size)
+                f.seek(start)
+                chunk = f.read(self._end - start)
+                cut = chunk.rstrip(b"\n").rfind(b"\n") + 1
+                if cut or not start:
+                    return chunk[cut:]
+                size *= 4
+
+    def apply_to(self, state: dict) -> None:
+        """Bring a folded state up to date.
+
+        Raises ``_LedgerReplaced`` if the ledger was compacted, by this process
+        or another one. The hash of a row covers all rows before it, so while
+        the last row is still in its place, nothing before it has changed.
+        """
+        with _append_lock(self._kb_name, self._path):
+            try:
+                with self._path.open("rb") as f:
+                    f.seek(self._end - len(self._last_row))
+                    same = f.read(len(self._last_row)) == self._last_row
+                    new = f.read()
+            except FileNotFoundError:
+                same, new = not self._end, b""
+        if not same:
+            raise _LedgerReplaced("ledger compacted during the replay")
+        rows = new.splitlines(keepends=True)
+        if rows:
+            self._end += len(new)
+            self._last_row = rows[-1]
+        for line in rows:
+            try:
+                row = LedgerRow.from_json(line.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            _apply_row_to_state(state, row)
 
 
 def replay_kb(kb_name: str, since_ts: Optional[float] = None,
@@ -940,6 +1094,13 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     Idempotent: doc_id-keyed via chromadb's upsert. Re-running on a
     full KB is a no-op (or near-no-op if some metadata was updated).
+
+    The live KB stays in use: a document that is changed or deleted while the
+    replay runs is left as that change made it.
+
+    With ``since_ts``, documents that the ledger has marked deleted since then
+    are deleted: a worker process only notes a deletion. A full replay fills
+    gaps and deletes nothing.
     """
     started = time.monotonic()
     result = ReplayResult(ok=False, kb_name=kb_name)
@@ -950,6 +1111,7 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
     try:
         from app.memory import chromadb_manager  # late import
+        from app.memory.library_store import COSINE, replay_lock
     except Exception as exc:
         result.error = f"chromadb_manager_import: {exc}"
         return result
@@ -974,123 +1136,170 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
     # are skipped entirely. Updates merge text/metadata on top of the
     # latest add for that doc.
     #
-    # State shape: state[(collection, doc_id)] = LedgerRow representing
-    # the doc's final state after all observed ops. None means "deleted
-    # — skip this doc in the replay output."
-    state: dict[tuple[str, str], Optional[LedgerRow]] = {}
-    rows_iter = read_since(kb_name, since_ts) if since_ts is not None else read_all(kb_name)
+    # State shape: state[(collection, doc_id)] = (text, metadata, ts), the
+    # doc's final state after all observed ops. None means "deleted — skip
+    # this doc in the replay output."
+    state: dict[tuple[str, str], Optional[tuple]] = {}
+    live = target_path is None
+    changes = _ChangesSince(kb_name) if live else None  # before reading
+    rows_iter = read_all(kb_name)
+    if since_ts is not None:
+        # Their older rows too: an update tells only what is new.
+        recent = {(row.collection, row.doc_id) for row in read_since(kb_name, since_ts)}
+        rows_iter = (row for row in rows_iter if (row.collection, row.doc_id) in recent)
 
+    incomplete: set[tuple[str, str]] = set()
     for row in rows_iter:
         result.rows_seen += 1
         if max_rows is not None and result.rows_seen > max_rows:
             break
-        key = (row.collection, row.doc_id)
-        if row.op == OP_ADD:
-            state[key] = row
-        elif row.op == OP_UPDATE:
-            prior = state.get(key)
-            if prior is None:
-                # Update with no prior add — skip; we can't reconstruct
-                # the original text. This is the legitimate case where
-                # the add row was deleted from the ledger or never
-                # captured (rare). Counted as skipped.
-                result.rows_skipped += 1
-                continue
-            merged_text = row.text or prior.text
-            # Metadata semantics (iter-3):
-            #   * no-change sentinel  → keep prior metadata
-            #   * explicit {}         → clear metadata
-            #   * any other dict      → overwrite with the new dict
-            if _is_no_change_sentinel(row.metadata):
-                merged_meta = prior.metadata
-            else:
-                merged_meta = dict(row.metadata or {})
-            state[key] = LedgerRow(
-                ts=row.ts, op=OP_ADD,  # fold back to add for replay
-                collection=row.collection, doc_id=row.doc_id,
-                text=merged_text, metadata=merged_meta,
-                prev_hash=row.prev_hash, hash=row.hash,
-            )
-        elif row.op == OP_DELETE:
-            # Terminal — doc is gone, drop from rebuild output.
-            state[key] = None
-        # Unknown op (forward-compat): leave state alone.
+        if row.op == OP_UPDATE and state.get((row.collection, row.doc_id)) is None:
+            # Update with no prior add — the add row was deleted from the
+            # ledger or never captured (rare). Counted as skipped, unless the
+            # live KB still has the document: see below.
+            result.rows_skipped += 1
+            incomplete.add((row.collection, row.doc_id))
+        _apply_row_to_state(state, row)
+    incomplete -= state.keys()
+    if live and incomplete:
+        try:
+            if _note_updated_in_full(kb_name, client):
+                return replay_kb(kb_name, since_ts, max_rows=max_rows)
+        except Exception as exc:
+            logger.warning("source_ledger.replay_kb: updates in %s wait, their "
+                           "documents could not be noted: %s", kb_name, exc)
+            result.rows_failed += len(incomplete)
+            if _is_client_wedged_exc(exc):
+                result.client_wedged_errors += 1
+    current = dict(state)  # kept up to date with later changes
+
+    def as_read(key: tuple[str, str]) -> bool:
+        """Whether a document is still what the ledger said when it was read.
+
+        Noting the same text again is no change: a worker does it.
+        """
+        read, now = state[key], current[key]
+        return read == now or bool(read and now and read[:2] == now[:2])
+
+    def start_again() -> ReplayResult:
+        logger.info("source_ledger.replay_kb: %s compacted meanwhile, "
+                    "starting again", kb_name)
+        return replay_kb(kb_name, since_ts, max_rows=max_rows)
 
     # Build per-collection batches from the folded state.
-    by_col: dict[str, list[LedgerRow]] = {}
-    for (col_name, _doc_id), row in state.items():
-        if row is None:
-            continue  # deleted doc — skip
-        if not row.text or not row.text.strip():
+    by_col: dict[str, list[tuple[str, str, dict]]] = {}
+    deleted: dict[str, list[str]] = {}
+    for (col_name, doc_id), doc in state.items():
+        if doc is None:
+            deleted.setdefault(col_name, []).append(doc_id)
+            continue
+        text, metadata, _ts = doc
+        if not text or not text.strip():
             result.rows_skipped += 1
             continue
-        by_col.setdefault(col_name, []).append(row)
+        by_col.setdefault(col_name, []).append((doc_id, text, metadata))
 
     # Now flush each collection in batches.
     for col_name, rows in by_col.items():
         if col_name not in result.collections_seen:
             result.collections_seen.append(col_name)
         try:
-            col = client.get_or_create_collection(col_name)
+            col = client.get_or_create_collection(
+                col_name, **collection_options(kb_name, col_name, rows[0][2]))
         except Exception as exc:
             logger.warning(
                 "source_ledger.replay_kb: collection %s open failed: %s",
                 col_name, exc,
             )
             result.rows_skipped += len(rows)
+            result.rows_failed += len(rows)
             if _is_client_wedged_exc(exc):
                 result.client_wedged_errors += 1
             continue
 
+        from app.memory.library_store import only_these_labels
+
         for batch_start in range(0, len(rows), _REPLAY_BATCH):
             batch = rows[batch_start : batch_start + _REPLAY_BATCH]
             try:
-                ids = [r.doc_id for r in batch]
-                docs = [r.text for r in batch]
-                metas = [r.metadata or {} for r in batch]
+                ids = [doc_id for doc_id, _, _ in batch]
+                docs = [text for _, text, _ in batch]
+                # None, not {}: ChromaDB refuses an empty set of labels, and
+                # with it the whole batch.
+                metas = [metadata or None for _, _, metadata in batch]
                 # Compute embeddings in a single pass using the live
                 # backend. We could let chromadb auto-embed but the
                 # gateway has a curated embed function with metal
                 # acceleration + caching — use it.
                 embeddings = []
-                for r in batch:
+                for doc_id, text, _ in batch:
                     try:
-                        embeddings.append(chromadb_manager.embed(r.text))
+                        embeddings.append(chromadb_manager.embed(text))
                     except Exception as exc:
                         # Drop this row from the batch; embed errors
                         # should not nuke the whole replay.
                         logger.debug(
                             "source_ledger.replay_kb: embed failed for doc_id=%s: %s",
-                            r.doc_id, exc,
+                            doc_id, exc,
                         )
                         embeddings.append(None)
                 # Filter rows where embed failed.
                 keep = [(i, e) for i, e in enumerate(embeddings) if e is not None]
+                result.rows_failed += len(batch) - len(keep)
                 if not keep:
                     result.rows_skipped += len(batch)
                     continue
-                kept_ids = [ids[i] for i, _ in keep]
-                kept_docs = [docs[i] for i, _ in keep]
-                kept_metas = [metas[i] for i, _ in keep]
-                kept_embeds = [e for _, e in keep]
-                # upsert is idempotent on id — exactly what we want.
-                col.upsert(
-                    ids=kept_ids,
-                    documents=kept_docs,
-                    metadatas=kept_metas,
-                    embeddings=kept_embeds,
-                )
+                # Changes hold the same lock until they are in the ledger, so
+                # none can come between looking them up and storing.
+                with replay_lock(kb_name) if live else contextlib.nullcontext():
+                    if changes is not None:
+                        changes.apply_to(current)
+                        keep = [(i, e) for i, e in keep if as_read((col_name, ids[i]))]
+                    kept_ids = [ids[i] for i, _ in keep]
+                    if kept_ids:
+                        # upsert is idempotent on id — exactly what we want.
+                        col.upsert(
+                            ids=kept_ids,
+                            documents=[docs[i] for i, _ in keep],
+                            metadatas=only_these_labels(
+                                col, kept_ids, [metas[i] for i, _ in keep]),
+                            embeddings=[e for _, e in keep],
+                        )
                 result.rows_upserted += len(kept_ids)
                 result.rows_skipped += len(batch) - len(kept_ids)
+            except _LedgerReplaced:
+                return start_again()
             except Exception as exc:
                 logger.warning(
                     "source_ledger.replay_kb: batch upsert failed kb=%s col=%s: %s",
                     kb_name, col_name, exc,
                 )
                 result.rows_skipped += len(batch)
+                result.rows_failed += len(batch)
                 if _is_client_wedged_exc(exc):
                     result.client_wedged_errors += 1
                 continue
+
+    for col_name, gone in deleted.items() if live and since_ts is not None else ():
+        try:
+            col = client.get_or_create_collection(col_name, **collection_options(kb_name, col_name))
+            with replay_lock(kb_name):
+                changes.apply_to(current)
+                gone = [doc_id for doc_id in gone if as_read((col_name, doc_id))]
+                stored = list(col.get(ids=gone, include=[]).get("ids") or []) if gone else []
+                if stored:
+                    col.delete(ids=stored)
+            result.rows_deleted += len(stored)
+        except _LedgerReplaced:
+            return start_again()
+        except Exception as exc:
+            logger.warning(
+                "source_ledger.replay_kb: deletion failed kb=%s col=%s: %s",
+                kb_name, col_name, exc,
+            )
+            result.rows_failed += len(gone)
+            if _is_client_wedged_exc(exc):
+                result.client_wedged_errors += 1
 
     result.duration_s = time.monotonic() - started
     result.ok = True
@@ -1098,6 +1307,49 @@ def replay_kb(kb_name: str, since_ts: Optional[float] = None,
 
 
 # ── Bootstrap (back-fill ledger from existing chromadb contents) ─────────
+
+
+def _note_updated_in_full(kb_name: str, client: Any) -> int:
+    """Note the documents of a live KB of which the ledger has updates only.
+
+    An update tells what is new. Without the rest, a rebuild leaves the
+    document out, and what a worker process has changed never reaches the KB.
+    Returns how many documents were noted; raises if that is not possible.
+    """
+    from app.memory.library_store import replay_lock
+
+    noted = 0
+    # Nobody may delete such a document before it is noted.
+    with replay_lock(kb_name), _append_lock(kb_name, ledger_path(kb_name)):
+        known: set[tuple[str, str]] = set()
+        updates: dict[str, dict[str, list[LedgerRow]]] = {}
+        for row in read_all(kb_name):
+            if (row.collection, row.doc_id) in known:
+                continue
+            if row.op == OP_UPDATE:
+                updates.setdefault(row.collection, {}).setdefault(
+                    row.doc_id, []).append(row)
+            else:
+                known.add((row.collection, row.doc_id))
+                updates.get(row.collection, {}).pop(row.doc_id, None)
+        for col in client.list_collections() if any(updates.values()) else ():
+            rows = updates.get(col.name)
+            if not rows:
+                continue
+            found = col.get(ids=list(rows), include=["documents", "metadatas"])
+            documents = []
+            for doc_id, text, labels in zip(
+                    found["ids"], found["documents"], found["metadatas"]):
+                state = {(col.name, doc_id): (text or "", labels or {}, 0.0)}
+                for row in rows[doc_id]:
+                    _apply_row_to_state(state, row)
+                text, labels, _ts = state[(col.name, doc_id)]
+                if text:    # else there is nothing to embed
+                    documents.append((doc_id, text, labels))
+            if len(_append_rows(kb_name, OP_ADD, col.name, documents)) < len(documents):
+                raise OSError(f"the ledger of {kb_name} could not be written")
+            noted += len(documents)
+    return noted
 
 
 def bootstrap_kb(kb_name: str, max_rows: Optional[int] = None) -> dict:
@@ -1129,6 +1381,19 @@ def bootstrap_kb(kb_name: str, max_rows: Optional[int] = None) -> dict:
         info["error"] = "bootstrap_disabled"
         return info
 
+    from app.memory.library_store import library_lock
+
+    try:
+        # A passage deleted after it is read here would be noted as a new one.
+        with library_lock(kb_name):
+            return _fill_ledger(kb_name, max_rows, info)
+    except OSError as exc:
+        info["error"] = f"bootstrap: {exc}"
+        return info
+
+
+def _fill_ledger(kb_name: str, max_rows: Optional[int], info: dict) -> dict:
+    """Note every passage of a KB that the ledger has no row for."""
     # Build a set of (collection, doc_id) we already have in the
     # ledger so we can skip duplicates fast.
     seen: set[tuple[str, str]] = set()
@@ -1143,6 +1408,7 @@ def bootstrap_kb(kb_name: str, max_rows: Optional[int] = None) -> dict:
 
     try:
         client = chromadb_manager.get_kb_client(kb_name)
+        info["rows_added"] = _note_updated_in_full(kb_name, client)
         collections = client.list_collections()
     except Exception as exc:
         info["error"] = f"list_collections: {exc}"
@@ -1237,12 +1503,16 @@ def check_drift(kb_name: str) -> DriftResult:
     lost). Ledger-short is repaired by bootstrap, not replay.
     """
     result = DriftResult(kb_name=kb_name)
-    result.ledger_rows = count_rows(kb_name)
 
-    # Per-collection ledger counts.
-    for row in read_all(kb_name):
-        result.ledger_rows_by_collection[row.collection] = (
-            result.ledger_rows_by_collection.get(row.collection, 0) + 1
+    # Count the documents the ledger says should exist, not its rows: updates
+    # and deletions are rows too, and would look like lost data.
+    state, _ = _fold_ledger_from(ledger_path(kb_name), 0)
+    for (collection, _doc_id), row in state.items():
+        if row is None:
+            continue
+        result.ledger_rows += 1
+        result.ledger_rows_by_collection[collection] = (
+            result.ledger_rows_by_collection.get(collection, 0) + 1
         )
 
     try:
@@ -1287,21 +1557,17 @@ def check_drift(kb_name: str) -> DriftResult:
 
 
 def list_kbs() -> list[str]:
-    """All chromadb-managed KBs under the workspace root.
+    """All KBs that have a ChromaDB database or a ledger.
 
-    Same filter as ``chromadb_integrity.chromadb_kbs`` — skips
-    quarantined snapshots, derived backup dirs, etc.
+    Either can be there without the other: the database is in another folder
+    if ``CHROMA_DATA_ROOT`` is set, and gone if the KB is to be rebuilt.
+    Skips quarantined snapshots, derived backup dirs, etc.
     """
-    root = _workspace_root()
-    if not root.exists():
-        return []
-    out: list[str] = []
-    for p in root.glob("*/chroma.sqlite3"):
-        parent = p.parent
-        if any(seg in parent.name for seg in ("corrupt_", "bak_", "_backup", ".backup")):
-            continue
-        out.append(parent.name)
-    return sorted(out)
+    from app.memory.chromadb_integrity import chromadb_kbs, is_set_aside
+
+    folders = [path.parent for path in chromadb_kbs()]
+    folders += [path.parent for path in _workspace_root().glob(f"*/{LEDGER_FILENAME}")]
+    return sorted({folder.name for folder in folders if not is_set_aside(folder)})
 
 
 # ── Compaction ───────────────────────────────────────────────────────────
@@ -1409,6 +1675,88 @@ def _fold_ledger_from(ledger: Path, start_offset: int,
     except OSError:
         pass
     return state, rows
+
+
+def count_surviving(kb_name: str, max_rows: Optional[int] = None) -> int:
+    """How many documents a replay of (the first ``max_rows`` rows of) the
+    ledger brings back. Updates and deletions are rows, but not documents."""
+    state: dict = {}
+    for seen, row in enumerate(read_all(kb_name)):
+        if max_rows is not None and seen >= max_rows:
+            break
+        _apply_row_to_state(state, row)
+    return sum(1 for row in state.values() if row is not None)
+
+
+def noted_rows(
+    kb_name: str, collection: str, stored: Optional[dict[str, tuple[str, dict]]] = None,
+) -> dict[str, Optional[tuple[str, dict]]]:
+    """The text and labels each document of ``collection`` has after a full
+    replay, by doc id. None for one that the replay would delete.
+
+    Some documents the ledger has updates of, but not the rest. ``stored`` is
+    what the library has: they are left out if it is not given.
+    """
+    known = {(collection, doc_id): (text or "", labels or {}, 0.0)
+             for doc_id, (text, labels) in (stored or {}).items()}
+    state, _ = _fold_ledger_from(ledger_path(kb_name), 0, base_state=known)
+    return {doc_id: row and row[:2]
+            for (name, doc_id), row in state.items() if name == collection}
+
+
+def waiting_ids(kb_name: str, collection: str) -> list[str]:
+    """The documents noted since the oldest write of a worker process that still
+    waits. For all others the library is right: not every change to it is noted."""
+    waiting = waiting_writes(kb_name)
+    if not waiting:
+        return []
+    return list(dict.fromkeys(row.doc_id for row in read_since(kb_name, min(waiting))
+                              if row.collection == collection))
+
+
+def surviving_ids(kb_name: str, collection: str, where: Optional[dict] = None) -> list[str]:
+    """Doc ids a full replay would bring back into ``collection``, or those of
+    them that have the labels ``where``."""
+    return [
+        doc_id for doc_id, row in noted_rows(kb_name, collection).items()
+        if row is not None and matches(row[1], where)
+    ]
+
+
+def matches(labels: dict, where: Optional[dict]) -> bool:
+    """Whether labels match a ChromaDB filter, judged as ChromaDB does it.
+
+    For rows that the library does not have yet. A filter that is not known
+    here raises: a deletion must not pass over rows in silence.
+    """
+    def meets(key: str, wanted: Any) -> bool:
+        if key == "$and":
+            return all(matches(labels, part) for part in wanted)
+        if key == "$or":
+            return any(matches(labels, part) for part in wanted)
+        conditions = wanted if isinstance(wanted, dict) else {"$eq": wanted}
+        return all(_compare(labels.get(key), operator, operand)
+                   for operator, operand in conditions.items())
+
+    return all(meets(key, wanted) for key, wanted in (where or {}).items())
+
+
+_IN_ORDER = {"$gt": gt, "$gte": ge, "$lt": lt, "$lte": le}
+
+
+def _compare(value: Any, operator: str, operand: Any) -> bool:
+    if operator == "$ne":       # also true without the label, as in ChromaDB
+        return not _compare(value, "$eq", operand)
+    if operator == "$nin":
+        return not _compare(value, "$in", operand)
+    if operator == "$in":
+        return any(_compare(value, "$eq", one) for one in operand)
+    if operator == "$eq":       # True is not 1 there
+        return value == operand and isinstance(value, bool) == isinstance(operand, bool)
+    if operator in _IN_ORDER:
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and _IN_ORDER[operator](value, operand))
+    raise ValueError(f"a filter with {operator} cannot be applied to the ledger")
 
 
 def compact_ledger(kb_name: str, force: bool = False) -> CompactionResult:
@@ -1563,6 +1911,13 @@ def compact_ledger(kb_name: str, force: bool = False) -> CompactionResult:
         # against writers. Lock hold is bounded by tail size, not
         # ledger size.
         with _append_lock(kb_name, ledger):
+            if waiting_writes(kb_name):
+                # Deletions are left out of the compacted ledger. The library
+                # would never hear of those it does not have yet.
+                compacted.unlink(missing_ok=True)
+                result.skipped_reason = "worker_writes_waiting"
+                result.ok = True
+                return result
             final_size = ledger.stat().st_size
             if final_size > snapshot_size:
                 _, tail_consumed = _fold_ledger_from(

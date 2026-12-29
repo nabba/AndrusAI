@@ -63,6 +63,7 @@ def compose_trajectory_hint_block(
     try:
         from app.retrieval.orchestrator import RetrievalOrchestrator
         from app.retrieval import config as cfg
+        from app.self_improvement.lessons import free_to_use
     except Exception:
         return ""
 
@@ -87,8 +88,8 @@ def compose_trajectory_hint_block(
             predicted_failure_mode=(predicted_failure_mode or "").lower(),
             top_k=top_k,
             # extra_where pins to active records — archived/superseded
-            # skills never surface here.
-            extra_where={"status": "active"},
+            # skills never surface here, nor do those of transfer memory.
+            extra_where=free_to_use({"status": "active"}),
         )
     except Exception:
         logger.debug("compose_trajectory_hint_block: retrieve failed",

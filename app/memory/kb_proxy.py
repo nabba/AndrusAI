@@ -15,7 +15,8 @@ store/retrieve, the integrator, scoped_memory, and the LLM-tool-mediated
   serialized cross-process by §68's flock, so a worker write succeeds even if
   the gateway is down and can never produce a second SQLite writer. The
   gateway's ``source_ledger_daemon`` replays ledger→ChromaDB; this module also
-  fires a best-effort prompt-sync replay so the write is visible quickly.
+  fires a best-effort prompt-sync replay so the write is visible quickly. A
+  write waits in a file beside the ledger until a replay has succeeded.
 
 INVARIANT: this module never opens a ChromaDB client (no ``PersistentClient``).
 It only does local file I/O (ledger) + HTTP (reads/replay-trigger).
@@ -26,7 +27,6 @@ import json
 import logging
 import os
 import threading
-import time
 import urllib.request
 from typing import Any, Optional
 
@@ -60,7 +60,7 @@ def _internal_post(path: str, body: dict, *, timeout: int = 30) -> Optional[dict
         return json.loads(resp.read() or b"{}")
 
 
-def _trigger_replay(kb: str, since_ts: Optional[float] = None) -> None:
+def _trigger_replay(kb: str, since_ts: float) -> None:
     """Fire-and-forget prompt-sync: ask the gateway to replay the RECENT ledger
     tail for ``kb`` into ChromaDB so a worker write becomes visible promptly.
 
@@ -70,13 +70,18 @@ def _trigger_replay(kb: str, since_ts: Optional[float] = None) -> None:
     tail (slow + redundant). Passing the write's start time replays only the few
     rows that write produced. The write is already durable in the ledger and the
     daily daemon is the backstop, so any failure here is swallowed."""
-    body = {"kb": kb}
-    if since_ts is not None:
-        body["since_ts"] = since_ts
+    from app.memory import source_ledger
 
     def _go() -> None:
         try:
-            _internal_post("/internal/kb/replay", body, timeout=120)
+            # This replay covers these too, but none that is written later.
+            covered = [write for write in source_ledger.waiting_writes(kb)
+                       if write >= since_ts]
+            out = _internal_post("/internal/kb/replay",
+                                 {"kb": kb, "since_ts": since_ts}, timeout=120)
+            result = (out or {}).get("result") or {}
+            if result.get("ok") and not result.get("rows_failed"):
+                source_ledger.writes_replayed(kb, covered)
         except Exception:
             logger.debug("kb_proxy: prompt-sync replay failed for kb=%s", kb, exc_info=True)
 
@@ -128,6 +133,24 @@ class _ProxyCollection:
             logger.warning("kb_proxy.get fail-soft for %s/%s", self._kb, self.name, exc_info=True)
             return dict(_EMPTY_GET)
 
+    def ids_where(self, where: dict) -> list[str]:
+        """Ids of the matching documents, asked for in order to delete them.
+        Also of those that are only in the ledger so far. Those of which the
+        ledger has just a change are added by `library_store.matching_ids`.
+
+        Raises if the gateway does not answer. A dropped delete would leave
+        old text in place, or bring it back on the next replay.
+        """
+        from app.memory.source_ledger import surviving_ids
+
+        out = _internal_post("/internal/kb/collection/get",
+                             {"kb": self._kb, "collection": self.name, "where": where, "include": []})
+        result = (out or {}).get("result")
+        if result is None:
+            raise RuntimeError(f"gateway cannot look up {self._kb}/{self.name}")
+        found = list(result.get("ids") or [])
+        return list(dict.fromkeys(found + surviving_ids(self._kb, self.name, where)))
+
     def count(self) -> int:
         try:
             out = _internal_post("/internal/kb/collection/count", {"kb": self._kb, "collection": self.name})
@@ -147,44 +170,51 @@ class _ProxyCollection:
             return dict(_EMPTY_GET)
 
     # ── writes (ledger-first; local + durable; never silently drop) ───────
+    def _check_noted(self, noted: int, wanted: int) -> None:
+        """The ledger is all a worker writes to. What is not there is lost."""
+        if noted < wanted:
+            raise RuntimeError(
+                f"{self._kb}: the ledger took {noted} of {wanted} changes")
+
     def add(self, *, ids=None, documents=None, metadatas=None, embeddings=None, **_ignored):
         from app.memory import source_ledger
-        t0 = time.time()
-        source_ledger.hook_collection_add(self._kb, self.name, _as_list(ids), _as_list(documents), metadatas)
-        _trigger_replay(self._kb, since_ts=t0 - 2.0)
+        with source_ledger.worker_write(self._kb) as since:
+            ids, documents = _as_list(ids), _as_list(documents)
+            self._check_noted(
+                source_ledger.hook_collection_add(
+                    self._kb, self.name, ids, documents, metadatas),
+                sum(bool(text) for text in documents[:len(ids)]))  # it skips empty ones
+        _trigger_replay(self._kb, since)
 
     def upsert(self, *, ids=None, documents=None, metadatas=None, embeddings=None, **_ignored):
         # Recorded as an add row: replay folds latest-add-wins per (collection,
         # doc_id) and re-applies via col.upsert, so the end state matches a
         # chromadb upsert. (chromadb upsert REPLACES, does not merge — unchanged.)
-        from app.memory import source_ledger
-        t0 = time.time()
-        source_ledger.hook_collection_add(self._kb, self.name, _as_list(ids), _as_list(documents), metadatas)
-        _trigger_replay(self._kb, since_ts=t0 - 2.0)
+        self.add(ids=ids, documents=documents, metadatas=metadatas)
 
     def update(self, *, ids=None, documents=None, metadatas=None, **_ignored):
         from app.memory import source_ledger
-        t0 = time.time()
-        source_ledger.hook_collection_update(self._kb, self.name, _as_list(ids), documents, metadatas)
-        _trigger_replay(self._kb, since_ts=t0 - 2.0)
+        with source_ledger.worker_write(self._kb) as since:
+            ids = _as_list(ids)
+            self._check_noted(source_ledger.hook_collection_update(
+                self._kb, self.name, ids, documents, metadatas), len(ids))
+        _trigger_replay(self._kb, since)
 
     def delete(self, *, ids=None, where: Optional[dict] = None, **_ignored):
         from app.memory import source_ledger
         target_ids = _as_list(ids)
         if not target_ids and where:
-            # Resolve ids gateway-side first, then tombstone. A dropped delete
-            # would resurrect data on the next replay, so RAISE on failure
-            # rather than silently no-op (this is the one gateway-dependent
-            # write; all others are local).
-            out = _internal_post("/internal/kb/collection/get",
-                                 {"kb": self._kb, "collection": self.name, "where": where, "include": []})
-            target_ids = list(((out or {}).get("result") or {}).get("ids") or [])
+            # Resolve ids gateway-side first, then tombstone (this is the one
+            # gateway-dependent write; all others are local).
+            from app.memory.library_store import matching_ids
+            target_ids = matching_ids(self._kb, self, where)
             if not target_ids:
                 return  # nothing matched
         if target_ids:
-            t0 = time.time()
-            source_ledger.hook_collection_delete(self._kb, self.name, target_ids)
-            _trigger_replay(self._kb, since_ts=t0 - 2.0)
+            with source_ledger.worker_write(self._kb) as since:
+                self._check_noted(source_ledger.hook_collection_delete(
+                    self._kb, self.name, target_ids), len(target_ids))
+            _trigger_replay(self._kb, since)
 
 
 class _ProxyClient:

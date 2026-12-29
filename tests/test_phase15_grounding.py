@@ -18,6 +18,7 @@ Sections:
 from __future__ import annotations
 
 import os
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -288,7 +289,7 @@ class TestCorrectionCapture:
         fake = FactualClaim(text="0.65", kind=ClaimKind.NUMERIC_PRICE,
                             span=(0, 4), normalized_value="0.65",
                             attributed_date="April 14, 2022",
-                            topic_hint="share_price")
+                            topic_hint="share_price", subject="tallink")
         key = topic_key_for(fake)
         beliefs.upsert(key, "0.65", [{"source": "guess"}], confidence=0.4)
         # Now persist the user's correction
@@ -300,6 +301,8 @@ class TestCorrectionCapture:
         # Verified belief now exists
         b = beliefs.find(key)
         assert b is not None and "0.595" in b.value
+        assert [old.status for old in beliefs._by_id.values()
+                if old.value == "0.65"] == ["SUPERSEDED"]
         # Audit appended
         assert audit_log
 
@@ -359,7 +362,7 @@ class TestPipeline:
         f = FactualClaim(text="0.595", kind=ClaimKind.NUMERIC_PRICE,
                          span=(0, 5), normalized_value="0.595",
                          attributed_date="April 14, 2022",
-                         topic_hint="share_price")
+                         topic_hint="share_price", subject="tallink")
         assert beliefs.find(topic_key_for(f)) is not None
 
     def test_pipeline_swallows_internal_errors(self, tmp_path):
@@ -454,7 +457,10 @@ class TestTallinkScenarioRegression:
         )
         return pipeline, beliefs, reg
 
-    def test_full_six_turn_replay(self, tmp_path):
+    def test_full_six_turn_replay(self, tmp_path, monkeypatch):
+        # "4 years ago" is counted from the day of the conversation.
+        monkeypatch.setattr(
+            "app.subia.grounding.notation.today", lambda: date(2026, 4, 14))
         pipeline, beliefs, reg = self._setup(tmp_path)
 
         # Turn 1: user asks for historical price; bot drafts fabricated €0.60
@@ -493,9 +499,10 @@ class TestTallinkScenarioRegression:
         r5 = pipeline.check_egress(
             draft5, user_message="what was tallink share price 4 years ago",
         )
-        # The verified belief is €0.595 → fabricated €0.65 must be BLOCKED
+        # The verified belief is €0.595 → fabricated €0.65 must be held back
         # (asymmetric confirmation — verified beats fabricated)
-        assert r5.decision == GroundingDecision.BLOCK, (
+        # A question will do: "consensus target price" is no plain share price.
+        assert r5.decision in (GroundingDecision.BLOCK, GroundingDecision.ESCALATE), (
             "Turn 5: the bot must NOT regress to the fabricated €0.65 after "
             "user corrected with €0.595"
         )

@@ -18,6 +18,7 @@ import hashlib
 import importlib
 import json
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -274,6 +275,15 @@ class _FakeClient:
         return self._cols
 
 
+def _use_manager(monkeypatch, manager) -> None:
+    """Also in the package: once another test has imported the real module,
+    ``from app.memory import chromadb_manager`` takes it from there."""
+    import app.memory
+
+    monkeypatch.setitem(sys.modules, "app.memory.chromadb_manager", manager)
+    monkeypatch.setattr(app.memory, "chromadb_manager", manager, raising=False)
+
+
 def test_check_drift_in_sync(ledger_module, tmp_path, monkeypatch):
     kb = "memory"
     _make_workspace_kb(tmp_path, kb)
@@ -284,9 +294,7 @@ def test_check_drift_in_sync(ledger_module, tmp_path, monkeypatch):
     class FakeMgr:
         def get_kb_client(self, name):
             return _FakeClient([_FakeCollection("beliefs", 10)])
-    import sys
-    fake = FakeMgr()
-    monkeypatch.setitem(sys.modules, "app.memory.chromadb_manager", fake)
+    _use_manager(monkeypatch, FakeMgr())
     drift = ledger_module.check_drift(kb)
     assert drift.direction == "in_sync"
     assert not drift.needs_replay
@@ -301,8 +309,7 @@ def test_check_drift_kb_short_triggers_replay(ledger_module, tmp_path, monkeypat
     class FakeMgr:
         def get_kb_client(self, name):
             return _FakeClient([_FakeCollection("beliefs", 5)])
-    import sys
-    monkeypatch.setitem(sys.modules, "app.memory.chromadb_manager", FakeMgr())
+    _use_manager(monkeypatch, FakeMgr())
     drift = ledger_module.check_drift(kb)
     assert drift.direction == "kb_short"
     assert drift.needs_replay  # 75% loss, well above 5% threshold
@@ -318,8 +325,7 @@ def test_check_drift_ledger_short_no_replay(ledger_module, tmp_path, monkeypatch
     class FakeMgr:
         def get_kb_client(self, name):
             return _FakeClient([_FakeCollection("beliefs", 20)])
-    import sys
-    monkeypatch.setitem(sys.modules, "app.memory.chromadb_manager", FakeMgr())
+    _use_manager(monkeypatch, FakeMgr())
     drift = ledger_module.check_drift(kb)
     assert drift.direction == "ledger_short"
     assert not drift.needs_replay
@@ -335,8 +341,7 @@ def test_check_drift_below_threshold_no_replay(ledger_module, tmp_path, monkeypa
     class FakeMgr:
         def get_kb_client(self, name):
             return _FakeClient([_FakeCollection("beliefs", 98)])  # 2% short
-    import sys
-    monkeypatch.setitem(sys.modules, "app.memory.chromadb_manager", FakeMgr())
+    _use_manager(monkeypatch, FakeMgr())
     drift = ledger_module.check_drift(kb)
     assert drift.direction == "kb_short"
     assert not drift.needs_replay  # 2% below 5% threshold

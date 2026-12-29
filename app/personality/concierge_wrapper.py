@@ -55,6 +55,8 @@ _SKIP_PREFIXES = (
     "Skill: ",                           # /skill show
     "Saved skill ",                      # /skill save confirmation
     "Deleted skill ",                    # /skill delete confirmation
+    "Not checked: I couldn't compare ",  # app/subia/grounding/rewriter.py, "Notices"
+    "Not saved: I haven't saved ",
     "✓ ",                                # completion ping echo
     "✗ ",
 )

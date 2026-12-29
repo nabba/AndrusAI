@@ -1818,6 +1818,7 @@ class Commander:
                     "crew": crew_name,
                     "difficulty": difficulty,
                     "task_id": _subjective_task_id,
+                    "assignment": crew_task,
                     "operation_type": "crew_kickoff",
                     "subjective_scope": "internal_crew",
                 },
@@ -1917,12 +1918,13 @@ class Commander:
             from app.subia.belief.internal_state import (
                 MetacognitiveStateVector, CertaintyVector, SomaticMarker,
             )
+            from app.subia.live_integration import get_experience_match
             # Build MCSV from the latest internal state if available
             _cv = getattr(self, "_last_certainty", None) or CertaintyVector()
             _sm = getattr(self, "_last_somatic", None) or SomaticMarker()
             _mcsv = MetacognitiveStateVector.from_state(
                 _cv, _sm,
-                mem0_hit_rate=0.5,  # default; live value from Mem0 query count
+                mem0_hit_rate=get_experience_match(crew_task),
                 token_depth_ratio=min(difficulty / 10.0, 1.0),
             )
             if _mcsv.requires_observer:

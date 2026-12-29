@@ -228,7 +228,7 @@ def maybe_dual_write(
             ids=[doc_id],
             embeddings=[target_emb],
             documents=[text],
-            metadatas=[metadata or {}],
+            metadatas=[metadata or None],   # {} is refused
         )
         state_mod.increment_shadow_write(1)
     except Exception:
@@ -310,10 +310,10 @@ def backfill_one_collection(
         if not ids:
             break
         docs = chunk.get("documents") or [None] * len(ids)
-        metas = chunk.get("metadatas") or [{}] * len(ids)
+        metas = chunk.get("metadatas") or [None] * len(ids)
         new_ids: list[str] = []
         new_docs: list[str] = []
-        new_metas: list[dict] = []
+        new_metas: list[dict | None] = []
         new_embs: list[list[float]] = []
         for i, doc_id in enumerate(ids):
             rows_processed += 1
@@ -328,7 +328,7 @@ def backfill_one_collection(
                 continue
             new_ids.append(doc_id)
             new_docs.append(docs[i])
-            new_metas.append(metas[i] if isinstance(metas[i], dict) else {})
+            new_metas.append(metas[i] or None)   # {} is refused
             new_embs.append(emb)
         if new_ids:
             try:

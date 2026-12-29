@@ -100,18 +100,18 @@ def _scratch_root() -> Path:
 def _pick_kb() -> str | None:
     """Pick one KB at random that has a non-trivial ledger.
 
-    Skip KBs with empty ledgers — there's nothing meaningful to
-    drill. If every KB is empty the drill is SKIPPED, not failed.
+    Skip KBs whose ledger holds no documents — there's nothing meaningful
+    to drill. If every KB is empty the drill is SKIPPED, not failed.
     """
     try:
-        from app.memory.source_ledger import list_kbs, count_rows
+        from app.memory.source_ledger import count_surviving, list_kbs
     except Exception:
         logger.debug("source_ledger_replay: import failed", exc_info=True)
         return None
     candidates = []
     for kb in list_kbs():
         try:
-            if count_rows(kb) > 0:
+            if count_surviving(kb) > 0:
                 candidates.append(kb)
         except Exception:
             continue
@@ -141,7 +141,7 @@ def _run(*, dry_run: bool = True) -> DrillResult:
         detail: dict[str, Any] = {"kb_name": kb}
 
         try:
-            from app.memory.source_ledger import count_rows, replay_kb, verify_chain
+            from app.memory.source_ledger import count_surviving, replay_kb, verify_chain
         except Exception as exc:
             return DrillResult(
                 drill_name=SPEC.name,
@@ -155,7 +155,7 @@ def _run(*, dry_run: bool = True) -> DrillResult:
                 failure_class=FailureClass.CODE_ERROR,
             )
 
-        ledger_rows = min(count_rows(kb), _DRILL_REPLAY_CAP)
+        ledger_rows = count_surviving(kb, max_rows=_DRILL_REPLAY_CAP)
         detail["ledger_rows"] = ledger_rows
 
         chain = verify_chain(kb)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, HTTPException
 
 from app.experiential import config
+from app.memory.library_store import new_entry_id
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +98,7 @@ async def upload_entry(
         emotional_valence = "neutral"
 
     now = datetime.now(timezone.utc)
-    entry_id = f"exp_{now.strftime('%Y%m%d_%H%M%S')}_{agent}"
+    entry_id = new_entry_id("exp", agent)
 
     metadata = {
         "entry_type": entry_type,
@@ -139,15 +141,10 @@ async def upload_entry(
 async def delete_entry(entry_id: str):
     """Delete a journal entry by its ID."""
     from app.experiential.vectorstore import get_store
+    from app.memory.library_store import delete_passages
     store = get_store()
     try:
-        store._collection.delete(ids=[entry_id])
-        # PROGRAM §56 iter-2 — ledger tombstone
-        try:
-            from app.memory.source_ledger import hook_collection_delete
-            hook_collection_delete("experiential", store.collection_name, [entry_id])
-        except Exception:
-            pass
+        await asyncio.to_thread(delete_passages, "experiential", store._collection, lambda: [entry_id])
         _report_async()
         return {"status": "ok", "deleted": entry_id}
     except Exception as e:

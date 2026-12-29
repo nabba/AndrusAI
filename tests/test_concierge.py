@@ -118,6 +118,19 @@ def test_skip_failure_notices(_enable_concierge, monkeypatch):
         assert apply_concierge(notice) == notice
 
 
+def test_skip_replies_with_a_notice_about_figures(_enable_concierge, monkeypatch):
+    """What was not checked or not saved must reach the user."""
+    from app.personality.concierge_wrapper import apply_concierge
+    from app.subia.grounding.rewriter import not_checked_notice, not_saved_notice
+    monkeypatch.setattr(
+        "app.personality.concierge_wrapper._rewrite_with_llm",
+        lambda *a, **kw: pytest.fail("a notice must go out as written"),
+    )
+    for notice in not_checked_notice(), not_saved_notice("€3", "it is unclear."):
+        reply = f"{notice}{'Revenue was €5 million, as far as I know. ' * 20}"
+        assert apply_concierge(reply) == reply
+
+
 def test_rewrite_replaces_terse_with_warm(_enable_concierge, monkeypatch):
     from app.personality.concierge_wrapper import apply_concierge
     handle = patch_chat_completion(

@@ -321,13 +321,13 @@ def _stream_chroma_jsonl(kb_root: Path, collection: str, batch: int = 500) -> It
             return
         docs = chunk.get("documents") or [None] * len(ids)
         metas = chunk.get("metadatas") or [None] * len(ids)
-        embs = chunk.get("embeddings") or [None] * len(ids)
+        embs = chunk["embeddings"]   # can be an array
         for i in range(len(ids)):
             row = {
                 "id": ids[i],
                 "document": docs[i],
                 "metadata": metas[i] if isinstance(metas[i], dict) else None,
-                "embedding": embs[i],
+                "embedding": [float(number) for number in embs[i]],
             }
             yield json.dumps(row, default=str)
         offset += len(ids)

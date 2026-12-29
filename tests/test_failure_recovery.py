@@ -595,7 +595,7 @@ class TestPostgreSQLResilience:
 
 
 class TestChromaDBDimensionRecovery:
-    """Dimension mismatch: detect, log to journal, recreate collection."""
+    """Dimension mismatch: detect, report, and keep the collection."""
 
     def test_dimension_mismatch_detected(self):
         """When stored dims != model dims, mismatch should be detected."""
@@ -603,28 +603,18 @@ class TestChromaDBDimensionRecovery:
         model_dim = 768
         assert stored_dim != model_dim
 
-    def test_journal_entry_format(self):
-        """Journal entry should contain collection name and dimension info."""
-        name = "team_shared"
-        existing_dim = 384
-        current_dim = 768
-        summary = f"ChromaDB '{name}' recreated: dims {existing_dim}→{current_dim}"
-        assert "team_shared" in summary
-        assert "384" in summary
-        assert "768" in summary
+    def test_mismatch_keeps_the_collection(self, caplog):
+        """Vectors of another length are reported. Nothing is deleted."""
+        from app.memory.library_store import open_collection
 
-    def test_recreation_preserves_empty_collection(self):
-        """After recreation, collection should exist but be empty."""
-        mock_client = MagicMock()
-        mock_col = MagicMock()
-        mock_col.count.return_value = 0
-        mock_client.get_or_create_collection.return_value = mock_col
-        mock_client.delete_collection.return_value = None
+        client = MagicMock()
+        col = client.get_or_create_collection.return_value
+        col.count.return_value = 7
+        col.peek.return_value = {"embeddings": [[0.1] * 384]}
 
-        # Simulate recreation
-        mock_client.delete_collection("test_col")
-        new_col = mock_client.get_or_create_collection("test_col")
-        assert new_col.count() == 0
+        assert open_collection(client, "team_shared") is col
+        client.delete_collection.assert_not_called()
+        assert "dimension mismatch in 'team_shared' (stored=384" in caplog.text
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

@@ -5,6 +5,7 @@ aesthetics/vectorstore.py — ChromaDB vector store for aesthetic patterns.
 from __future__ import annotations
 
 import logging
+import uuid
 from pathlib import Path
 
 import chromadb
@@ -37,35 +38,10 @@ class AestheticStore:
         # path (§83 leak fix). Mirrors knowledge_base (migrated 2026-06-01).
         from app.memory.chromadb_manager import get_client_for_path
         self._client = get_client_for_path(str(self.persist_dir))
-        col = self._client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
-
-        from app.memory.chromadb_manager import get_embed_dim
-        try:
-            if col.count() > 0:
-                sample = col.peek(1)  # returns embeddings by default in chromadb 1.x
-                embs = sample.get("embeddings") if sample else None
-                if embs is not None and len(embs) > 0 and embs[0] is not None and len(embs[0]) > 0:
-                    if len(embs[0]) != get_embed_dim():
-                        logger.warning("AestheticStore: dimension mismatch — recreating")
-                        self._client.delete_collection(self.collection_name)
-                        col = self._client.get_or_create_collection(
-                            name=self.collection_name,
-                            metadata={"hnsw:space": "cosine"},
-                        )
-        except Exception as e:
-            if "dimension" in str(e).lower():
-                logger.warning("AestheticStore: dimension error — recreating: %s", e)
-                try:
-                    self._client.delete_collection(self.collection_name)
-                    col = self._client.get_or_create_collection(
-                        name=self.collection_name,
-                        metadata={"hnsw:space": "cosine"},
-                    )
-                except Exception:
-                    pass
+        # A vector length (dimension) mismatch is logged there, never "fixed"
+        # by deleting the collection.
+        from app.memory.library_store import open_collection
+        col = open_collection(self._client, self.collection_name)
 
         self._collection = col
         logger.info(
@@ -83,28 +59,13 @@ class AestheticStore:
             return False
 
         if pattern_id is None:
-            existing = self._collection.count()
-            pattern_id = f"aes_{existing:06d}"
+            pattern_id = f"aes_{uuid.uuid4().hex}"
 
         metadata.setdefault("epistemic_status", "evaluative/subjective")
 
-        from app.memory.chromadb_manager import embed
+        from app.memory.library_store import add_entry
         try:
-            self._collection.add(
-                documents=[text],
-                metadatas=[metadata],
-                embeddings=[embed(text)],
-                ids=[pattern_id],
-            )
-            # PROGRAM §56 — source ledger dual-write.
-            try:
-                from app.memory.source_ledger import hook_collection_add
-                hook_collection_add(
-                    "aesthetics", self.collection_name,
-                    [pattern_id], [text], [metadata],
-                )
-            except Exception:
-                logger.debug("AestheticsStore: source_ledger hook failed", exc_info=True)
+            add_entry("aesthetics", self._collection, pattern_id, text, metadata)
             return True
         except Exception as e:
             logger.error("Failed to add aesthetic pattern: %s", e)
@@ -117,6 +78,21 @@ class AestheticStore:
         where_filter: dict | None = None,
         min_score: float = config.MIN_RELEVANCE_SCORE,
     ) -> list[dict]:
+        """Search. Leaves out lessons that are not to be used in an answer."""
+        from app.self_improvement.lessons import best_current, free_to_use
+
+        return best_current(
+            lambda n: self.search_all(query_text, n, free_to_use(where_filter), min_score),
+            n_results)
+
+    def search_all(
+        self,
+        query_text: str,
+        n_results: int = config.DEFAULT_TOP_K,
+        where_filter: dict | None = None,
+        min_score: float = config.MIN_RELEVANCE_SCORE,
+    ) -> list[dict]:
+        """Search, also in the lessons that are not for use."""
         count = self._collection.count()
         if count == 0:
             return []
@@ -190,11 +166,8 @@ class AestheticStore:
         }
 
     def reset_collection(self) -> None:
-        self._client.delete_collection(self.collection_name)
-        self._collection = self._client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
+        from app.memory.library_store import empty_collection
+        self._collection = empty_collection("aesthetics", self._client, self._collection)
 
 
 _store: AestheticStore | None = None

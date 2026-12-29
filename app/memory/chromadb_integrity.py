@@ -113,6 +113,12 @@ def _chroma_root() -> Path:
     return _workspace_root()
 
 
+def is_set_aside(folder: Path) -> bool:
+    """Whether a folder is a quarantined or backup copy, not a live KB."""
+    return any(
+        seg in folder.name for seg in ("corrupt_", "bak_", "_backup", ".backup"))
+
+
 def chromadb_kbs(root: Optional[Path] = None) -> list[Path]:
     """Return every live ``chroma.sqlite3`` path under the chroma root.
 
@@ -124,15 +130,7 @@ def chromadb_kbs(root: Optional[Path] = None) -> list[Path]:
         root = _chroma_root()
     if not root.exists():
         return []
-    found: list[Path] = []
-    for p in root.glob("*/chroma.sqlite3"):
-        if any(
-            seg in p.parent.name
-            for seg in ("corrupt_", "bak_", "_backup", ".backup")
-        ):
-            continue
-        found.append(p)
-    return found
+    return [p for p in root.glob("*/chroma.sqlite3") if not is_set_aside(p.parent)]
 
 
 # ── Runtime-settings gates (failure-isolated) ────────────────────────────
@@ -229,7 +227,7 @@ def kb_integrity_check(kb_name: str, root: Optional[Path] = None) -> str:
     the ``chromadb_integrity_monitor`` quarantine path (PROGRAM §55).
     """
     if root is None:
-        root = _workspace_root()
+        root = _chroma_root()
     return integrity_check(root / kb_name / "chroma.sqlite3")
 
 
@@ -704,7 +702,7 @@ def _store_idempotent(chromadb_manager, collection_name: str, text: str,
             ids=[doc_id],
             documents=[text],
             embeddings=[embedding],
-            metadatas=[metadata or {}],
+            metadatas=[metadata or None],   # {} is refused
         )
         # Bust the manager's count cache so subsequent retrieve calls
         # see the new row.

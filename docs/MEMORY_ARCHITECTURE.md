@@ -253,13 +253,30 @@ with cosine similarity (`hnsw:space="cosine"`).
 prompt-injection patterns are blocked at the storage boundary so they
 never get embedded into team memory in the first place.
 
-### 3.6 Self-healing dimension mismatch
+### 3.6 Dimension mismatch
 
-If a collection holds 384-dim vectors (pre-pinning) and a 768-dim write
-arrives, ChromaDB raises a dimension error. `chromadb_manager.store()`
-catches this, deletes the offending collection, and re-creates it
-empty. Operational data is ephemeral; the source of truth (Mem0,
-trajectory sidecars, wiki, KB v2) survives.
+If a collection holds vectors of another length than the current model
+makes, it is kept as it is. An error is logged, writes to it are refused
+and searches return nothing. Nothing is deleted.
+
+Changing the embedding model is a planned migration
+([`EMBEDDING_MIGRATION.md`](EMBEDDING_MIGRATION.md)). If it was not meant to
+change, set it back. Otherwise rebuild the library from its source ledger,
+which keeps the texts and embeds them with the current model:
+
+1. Check in `GET /api/cp/source-ledger/state` that the library's ledger is
+   there and its chain is intact.
+2. Stop the gateway. Only one process may have ChromaDB open.
+3. Rename the library's folder under `CHROMA_DATA_ROOT` (`/chroma/<kb>`) to
+   `<kb>.corrupt_<date>`. That name is skipped by the checks. Leave
+   `workspace/<kb>/` alone: the ledger is in it. Without
+   `CHROMA_DATA_ROOT` both are the same folder, so move only
+   `chroma.sqlite3` and the folders named with a UUID.
+4. Start the gateway. The ledger daemon finds the library short about five
+   minutes later and fills it again.
+
+`app.memory.chromadb_rebuild` does not help here: it puts the old vectors
+back.
 
 ---
 
@@ -669,17 +686,19 @@ Workflow:
 1.  **Layer 2 novelty check** (decisive): rejects COVERED drafts.
 2.  **classify_kb(draft)** — uses `draft.proposed_kb` if set, otherwise
     invokes a 16-token LLM classifier.
-3.  **Allocate deterministic ID**: `skill_<kb>_<sha256(kb,topic,now)[:16]>`.
+3.  **Allocate an ID**: `skill_<kb>_<16 random hex digits>`.
 4.  **Build provenance** including (when set) trajectory fields:
     * `tip_type` — strategy / recovery / optimization
     * `source_trajectory_id`
     * `agent_role`
 5.  **`_write_to_kb(kb, record)`** — adapter that knows the per-KB
     `add_*` API. Mirrors trajectory-provenance keys into ChromaDB
-    metadata so retrieval can filter on them.
-6.  **Mark supersession** — old records' `status="superseded"`, `superseded_by=new_id`.
-7.  **Persist SkillRecord** to the cross-KB index (`skill_records`
-    collection — the source of truth for enumeration).
+    metadata so retrieval can filter on them. Searches leave the lesson
+    out until it is in the index.
+6.  **Persist SkillRecord** to the cross-KB index (`skill_records`
+    collection — the source of truth for enumeration). If that fails, the
+    passage is removed from the KB again and `integrate` returns None.
+7.  **Mark supersession** — old records' `status="superseded"`, `superseded_by=new_id`.
 8.  **Close the originating gap** with `RESOLVED_NEW` and a notes link
     to the new record.
 
@@ -1225,7 +1244,7 @@ idle-scheduler jobs:
 
 | Job | Direction | Mechanism |
 |---|---|---|
-| `belief-outbox-neo4j` | Postgres → Neo4j | Read every `belief_id` from `beliefs`; query Neo4j for existing `:Belief` nodes; backfill the missing ones via `neo4j_mirror.mirror_belief()`. Idempotent; eventually consistent within the next idle pass. |
+| `belief-outbox-neo4j` | Postgres → Neo4j | Read every `belief_id` from `beliefs`; query Neo4j for existing `:Belief` nodes and their status; write those that are missing or have another status via `neo4j_mirror.mirror_belief()`. A replaced or withdrawn belief never becomes active again there. Idempotent; eventually consistent within the next idle pass. |
 | `belief-outbox-chroma` | Postgres → ChromaDB | Watermark-based incremental: read beliefs whose `last_updated > watermark`; index each into ChromaDB's `beliefs` collection; advance the watermark only on success (crash-safe). |
 
 Subsystem boundary: `app/subia/belief/store.py` is Tier-3 protected
@@ -2570,11 +2589,10 @@ outage; they restart cleanly).
 
 Symptoms: `chromadb` errors mentioning "dimension".
 
-`chromadb_manager` self-heals operational collections (deletes +
-recreates). Reference collections (KB v2, wiki_corpus, Mem0) require
-manual reingestion — but should never see dimension drift unless the
-embedder model is changed (which would require a coordinated migration
-plan, NOT a casual change).
+The collection is kept, but cannot be searched or added to until the
+embedding model is set back or the library is rebuilt: see §3.6. This should
+never happen unless the embedder model is changed (which would require a
+coordinated migration plan, NOT a casual change).
 
 ### 20.5 On gap-store flooding
 

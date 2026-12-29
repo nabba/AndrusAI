@@ -13,14 +13,21 @@ this into two tiers:
                  (~500 tokens each). Smaller index, higher signal,
                  spontaneous-surfacing source.
 
-Significance formula (Amendment C consolidation):
+Significance formula (Amendment C consolidation): the weighted mean of
+the signals this episode has.
 
-  significance = w_salience    × avg_scene_salience
-               + w_pred_error  × |last_prediction_error|
-               + w_homeo       × mean_|deviations|
-               + w_commitment  × min(1.0, n_active * 0.2)
+  weight 0.3   avg_scene_salience
+  weight 0.3   |last_prediction_error|
+  weight 0.2   mean_|deviations|
+  weight 0.2   min(1.0, n_active_commitments * 0.2)
 
-  w defaults: 0.3, 0.3, 0.2, 0.2
+A signal that is missing (nothing entered the scene, no scored prediction,
+no commitments) is left out. Counting it as zero capped the score at the
+0.5 threshold, so nothing ever reached the curated tier.
+
+The last two describe the state the episode happened in, which is the same
+for every episode of that time. So they only count in full next to one of the
+first two; alone, they keep their small share of the whole.
 
 Above `CONSOLIDATION_EPISODE_THRESHOLD` (0.5 by default) → curated.
 Every consolidation still writes a lightweight record to the full
@@ -41,7 +48,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from app.subia.boundary.differential import consolidator_route_for
 from app.subia.config import SUBIA_CONFIG
+from app.subia.memory.episode_store import task_opening
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +88,17 @@ def compute_episode_significance(
     task_result: dict | None = None,
     *,
     weights: dict | None = None,
+    scene_items: list | None = None,
 ) -> float:
     """Compute the 4-signal significance score for a consolidation.
 
     Duck-typed over kernel: we read .scene, .predictions,
-    .homeostasis.deviations, .self_state.active_commitments. None of
-    these are required; missing pieces contribute 0.
+    .homeostasis.deviations, .self_state.active_commitments. Missing
+    pieces are left out of the mean; with none at all the score is 0.
+
+    `scene_items` are the items this episode brought into the scene. Items
+    left over from earlier episodes say nothing about this one, so the loop
+    names its own; without the argument the whole scene counts.
     """
     w = weights or {
         "salience": _W_SALIENCE,
@@ -92,23 +106,23 @@ def compute_episode_significance(
         "homeostatic": _W_HOMEOSTATIC,
         "commitment": _W_COMMITMENT,
     }
-    s = 0.0
+    signals: dict[str, float] = {}
 
     # 1) scene salience — average focal salience
     try:
         focal = [
             float(getattr(i, "salience_score", getattr(i, "salience", 0.0)))
-            for i in (getattr(kernel, "scene", []) or [])[:5]
+            for i in _episode_scene(kernel, scene_items)[:5]
         ]
         if focal:
-            s += w["salience"] * (sum(focal) / len(focal))
+            signals["salience"] = sum(focal) / len(focal)
     except Exception:
         pass
 
     # 2) prediction error — magnitude of this task's prediction error
     error = _episode_prediction_error(kernel, task_result)
     if error is not None:
-        s += w["prediction_error"] * abs(error)
+        signals["prediction_error"] = abs(error)
 
     # 3) homeostatic impact — mean absolute deviation
     try:
@@ -117,7 +131,7 @@ def compute_episode_significance(
             mags = [abs(float(v)) for v in dev.values()
                     if isinstance(v, (int, float))]
             if mags:
-                s += w["homeostatic"] * (sum(mags) / len(mags))
+                signals["homeostatic"] = sum(mags) / len(mags)
     except Exception:
         pass
 
@@ -129,22 +143,36 @@ def compute_episode_significance(
             )
             if getattr(c, "status", "active") == "active"
         ]
-        s += w["commitment"] * min(1.0, len(active) * 0.2)
+        if active:
+            signals["commitment"] = min(1.0, len(active) * 0.2)
     except Exception:
         pass
 
     # (failure / success isn't re-weighted; it's covered by scene
     # salience and homeostatic shifts from the post-task update)
-    return max(0.0, min(1.0, s))
+    of_the_episode = {"salience", "prediction_error"} & signals.keys()
+    total = sum(w[name] for name in (signals if of_the_episode else w))
+    if total <= 0:
+        return 0.0
+    score = sum(w[name] * value for name, value in signals.items()) / total
+    return max(0.0, min(1.0, score))
+
+
+def _episode_scene(kernel, scene_items: list | None) -> list:
+    """The items the episode brought into the scene, or without them the whole
+    scene. By now that can be the one of another task, in another project."""
+    return (getattr(kernel, "scene", []) if scene_items is None else scene_items) or []
 
 
 def build_lightweight_record(
     kernel, task_result: dict, agent_role: str,
     operation_type: str, significance: float,
+    scene_items: list | None = None,
 ) -> dict:
     """Per Amendment C.2 — ~200 tokens full-tier record.
 
     Cheap to write, cheap to store. Every experience gets one.
+    `scene_items` as in compute_episode_significance.
     """
     return {
         "type": "full_record",
@@ -157,11 +185,13 @@ def build_lightweight_record(
         "scene_topics": [
             str(getattr(i, "content",
                         getattr(i, "summary", "")))[:40]
-            for i in (getattr(kernel, "scene", []) or [])[:3]
+            for i in _episode_scene(kernel, scene_items)[:3]
         ],
         "homeostatic_snapshot": _homeostatic_digest(kernel),
         "prediction_error": _episode_prediction_error(kernel, task_result),
         "success": task_result.get("success"),
+        "task": task_opening(task_result.get("task")),
+        "project": str(task_result.get("project") or ""),
         "result_summary": str(task_result.get("summary", ""))[:150],
         "promoted_to_curated": significance > SUBIA_CONFIG[
             "CONSOLIDATION_EPISODE_THRESHOLD"
@@ -172,29 +202,22 @@ def build_lightweight_record(
 def build_enriched_episode(
     kernel, task_result: dict, agent_role: str,
     operation_type: str, significance: float,
+    scene_items: list | None = None,
 ) -> dict:
     """Per Amendment C.2 — ~500 tokens curated-tier record.
 
     Only significant experiences get this. Carries the full context
     needed for spontaneous surfacing and retrospective review.
+    `scene_items` as in compute_episode_significance.
 
     Phase 12 extension: each scene item in the snapshot carries its
     `processing_mode` (Boundary Sense) + its consolidator_route_for
     preference so retrospective inspection can tell introspective
-    from perceptual from imaginative content apart. The per-item
-    route comes from the six_proposals_bridges helper.
+    from perceptual from imaginative content apart.
     """
-    try:
-        from app.subia.connections.six_proposals_bridges import (
-            boundary_route_for_kernel,
-        )
-        routes = boundary_route_for_kernel(kernel) or {}
-    except Exception:
-        routes = {}
-
     scene_snapshot = []
-    for i in (getattr(kernel, "scene", []) or [])[:8]:
-        item_id = getattr(i, "id", "")
+    for i in _episode_scene(kernel, scene_items)[:8]:
+        mode = getattr(i, "processing_mode", None)
         scene_snapshot.append({
             "summary": str(getattr(i, "content",
                                    getattr(i, "summary", "")))[:80],
@@ -204,8 +227,8 @@ def build_enriched_episode(
             ), 2),
             "affect": str(getattr(i, "dominant_affect", "neutral")),
             "ownership": str(getattr(i, "ownership", "self")),
-            "processing_mode": getattr(i, "processing_mode", None),
-            "route": routes.get(item_id),
+            "processing_mode": mode,
+            "route": consolidator_route_for(mode) or None,
         })
 
     return {
@@ -222,6 +245,8 @@ def build_enriched_episode(
         "self_state_snapshot": _self_state_digest(kernel),
         "social_model_snapshot": _social_model_digest(kernel),
         "success": task_result.get("success"),
+        "task": task_opening(task_result.get("task")),
+        "project": str(task_result.get("project") or ""),
         "result_summary": str(task_result.get("summary", ""))[:300],
         "wiki_pages_affected": list(task_result.get("wiki_pages_affected", []))[:20],
     }
@@ -277,6 +302,7 @@ def consolidate(
     neo4j_client: Any = None,
     episode_threshold: float | None = None,
     relation_threshold: float | None = None,
+    scene_items: list | None = None,
 ) -> ConsolidationResult:
     """Amendment C.2 dual-tier consolidation.
 
@@ -288,7 +314,9 @@ def consolidate(
         kernel:           SubjectivityKernel providing scene/pred/homeo
                           /self_state state for the digest.
         task_result:      dict from the agent task outcome; supports
-                          summary, success, wiki_pages_created,
+                          summary, success, task (what was asked, by
+                          which a later similar task is reminded of this
+                          episode), wiki_pages_created,
                           wiki_pages_affected.
         agent_role:       commander/researcher/coder/etc.
         operation_type:   ingest/task_execute/wiki_read/etc.
@@ -297,6 +325,9 @@ def consolidate(
         neo4j_client:     relation client. None = skip.
         episode_threshold: override SUBIA_CONFIG default (0.5).
         relation_threshold: override SUBIA_CONFIG default (0.3).
+        scene_items:      the scene items this episode brought in; only
+                          they are weighed and recorded. None = the whole
+                          scene.
 
     Returns ConsolidationResult with flags for what was written.
     Never raises — individual backend failures are logged and the
@@ -312,14 +343,15 @@ def consolidate(
     )
 
     result = ConsolidationResult()
-    result.significance = compute_episode_significance(kernel, task_result)
+    result.significance = compute_episode_significance(
+        kernel, task_result, scene_items=scene_items)
 
     # ── Always: full-tier lightweight record ──────────────────
     if mem0_full is not None:
         try:
             full = build_lightweight_record(
                 kernel, task_result, agent_role, operation_type,
-                result.significance,
+                result.significance, scene_items,
             )
             full_id = _safe_add(mem0_full, full)
         except Exception:
@@ -339,7 +371,7 @@ def consolidate(
         try:
             enriched = build_enriched_episode(
                 kernel, task_result, agent_role, operation_type,
-                result.significance,
+                result.significance, scene_items,
             )
             cur_id = _safe_add(mem0_curated, enriched)
         except Exception:

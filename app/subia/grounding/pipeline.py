@@ -12,21 +12,23 @@ Two operations the chat handler calls:
       and persists synchronously.
 
 Both operations are safe to call repeatedly, are exception-safe (return
-the unchanged draft / None on failure), and are no-ops when grounding
-is disabled.
+the draft / None on failure), and are no-ops when grounding is disabled.
+When the check fails, the draft says that its figures were not checked.
 """
 from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .belief_adapter import BeliefAdapter, Phase2BeliefAdapter
-from .claims import extract_claims
+from .claims import date_phrase, extract_claims, is_dated, without_marks
 from .correction import CorrectionCapture, DetectedCorrection
 from .evidence import EvidenceCheck, GroundingDecision, decide_for_claim
-from .rewriter import rewrite_response, RewriterResult
+from .notation import CODES, days_written, same_amount
+from .rewriter import not_checked_notice, rewrite_response, RewriterResult
 from .source_registry import SourceRegistry, get_default_registry
 
 logger = logging.getLogger(__name__)
@@ -52,6 +54,13 @@ class GroundingResult:
 
 def _enabled_from_env() -> bool:
     return os.environ.get("SUBIA_GROUNDING_ENABLED", "").strip() in ("1", "true", "True", "yes")
+
+
+def unchecked(draft: str) -> str:
+    """An answer whose check failed. It says so if it has an amount of money."""
+    has_amount = re.search(r"\d", draft) and re.search(
+        rf"[€$£¥]|(?<![^\W\d_])(?:{CODES})\b", draft, re.IGNORECASE)
+    return not_checked_notice() + draft if has_amount else draft
 
 
 class GroundingPipeline:
@@ -85,7 +94,8 @@ class GroundingPipeline:
             return GroundingResult(text=draft, skipped=True,
                                     explanation="grounding disabled")
         try:
-            claims = extract_claims(draft)
+            user_message = without_marks(user_message or "")
+            claims = extract_claims(draft, user_message)
             # Enrich each claim with topic_hint inferred from BOTH the
             # user's question and the draft. Bots routinely paraphrase
             # ("share price" → "target price"), so the user's question
@@ -94,42 +104,54 @@ class GroundingPipeline:
             # gates lookup in the belief store.
             if user_message and claims:
                 from .claims import _topic_hint_for
-                combined_topic = (
-                    _topic_hint_for(user_message)
-                    or _topic_hint_for(draft)
-                    or ""
-                )
-                if combined_topic:
-                    for c in claims:
-                        if not c.topic_hint:
-                            c.topic_hint = combined_topic
+                topic_text = user_message if _topic_hint_for(user_message) else draft
+                for c in claims:
+                    if not c.topic_hint:
+                        c.topic_hint = _topic_hint_for(topic_text)
                 # Same for date — if draft omits it but user mentioned
                 # a date, propagate.
-                from .claims import _DATE_PHRASE
-                if not any(c.attributed_date for c in claims):
-                    m = _DATE_PHRASE.search(user_message)
-                    if m:
-                        for c in claims:
-                            c.attributed_date = m.group(0)
-            if self.config.only_high_stakes:
-                claims = [c for c in claims if c.is_high_stakes()]
-            if not claims:
-                return GroundingResult(text=draft, skipped=True,
-                                        explanation="no high-stakes claims")
-            verdicts = [
-                decide_for_claim(
-                    c, belief_adapter=self.beliefs,
-                    source_registry=self.registry,
-                )
-                for c in claims
-            ]
+                asked = date_phrase(days_written(user_message))
+                if not any(is_dated(c.attributed_date) for c in claims):
+                    for c in claims:
+                        if is_dated(asked) or not c.attributed_date:
+                            c.attributed_date = asked
+            verdicts = []
+            is_unchecked = False
+            decided = [
+                decide_for_claim(c, belief_adapter=self.beliefs, source_registry=self.registry)
+                for c in claims]
+            # An answer that gives the known value can give other amounts, too.
+            # That a ticket is €0.595 does not give the share price.
+            given = [
+                v.backing_belief for v in decided if v.backing_belief and not v.claim.is_aside
+                and same_amount(v.claim.normalized_value, v.backing_belief.value)]
+            for c, verdict in zip(claims, decided):
+                needs_backing = (
+                    c.is_high_stakes() or not self.config.only_high_stakes)
+                # A figure "in 2022", or one that is just given, needs no
+                # backing. It must not go against what the user has said it is.
+                contradicts = (
+                    verdict.may_contradict or verdict.decision == GroundingDecision.BLOCK)
+                if needs_backing or contradicts and not (
+                        c.is_asked and verdict.backing_belief in given):
+                    verdicts.append(verdict)
+                elif verdict.is_unchecked:
+                    is_unchecked = True
+            if not verdicts:
+                return GroundingResult(
+                    text=not_checked_notice() + draft if is_unchecked else draft,
+                    skipped=True, transformed=is_unchecked,
+                    explanation="the beliefs could not be read" if is_unchecked
+                                else "no high-stakes claims")
             check = EvidenceCheck(verdicts=verdicts)
             rewritten: RewriterResult = rewrite_response(draft, check)
+            if is_unchecked and rewritten.decision == GroundingDecision.ALLOW:
+                rewritten.text = not_checked_notice() + rewritten.text
             transformed = rewritten.text != draft
             if self.config.log_decisions:
                 logger.info(
                     "grounding: decision=%s transformed=%s n_claims=%d explanation=%s",
-                    rewritten.decision, transformed, len(claims),
+                    rewritten.decision, transformed, len(verdicts),
                     rewritten.explanation,
                 )
             return GroundingResult(
@@ -144,8 +166,10 @@ class GroundingPipeline:
                 "grounding.check_egress failed; falling through: %s", exc,
                 exc_info=True,
             )
-            return GroundingResult(text=draft, skipped=True,
-                                    explanation=f"pipeline error: {exc!r}")
+            return GroundingResult(
+                text=unchecked(draft), skipped=True,
+                transformed=unchecked(draft) != draft,
+                explanation=f"pipeline error: {exc!r}")
 
     # ── Ingress: observe a user message for corrections ─────────────
     def observe_user_message(

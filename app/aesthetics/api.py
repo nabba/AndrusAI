@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from app.aesthetics import config
+from app.memory.library_store import new_entry_id
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,7 @@ async def upload_pattern(
         pattern_type = "creative_solution"
 
     now = datetime.now(timezone.utc)
-    pattern_id = f"aes_{now.strftime('%Y%m%d_%H%M%S')}_{flagged_by}"
+    pattern_id = new_entry_id("aes", flagged_by)
 
     metadata = {
         "pattern_type": pattern_type,
@@ -111,9 +113,10 @@ async def upload_pattern(
 @aesthetics_router.delete("/patterns/{pattern_id}")
 async def delete_pattern(pattern_id: str):
     from app.aesthetics.vectorstore import get_store
+    from app.memory.library_store import delete_passages
     store = get_store()
     try:
-        store._collection.delete(ids=[pattern_id])
+        await asyncio.to_thread(delete_passages, "aesthetics", store._collection, lambda: [pattern_id])
         _report_async()
         return {"status": "ok", "deleted": pattern_id}
     except Exception as e:

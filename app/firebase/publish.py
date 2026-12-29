@@ -580,13 +580,14 @@ def report_fiction_library() -> None:
             all_meta = collection_obj.get(limit=min(total, 5000), include=["metadatas"])
             for meta in all_meta.get("metadatas", []):
                 title = meta.get("book_title", "Unknown")
-                if title not in books_map:
+                book = meta.get("source_file") or title  # two can have one title
+                if book not in books_map:
                     themes_raw = meta.get("themes", "[]")
                     try:
                         themes = _json.loads(themes_raw)
                     except (ValueError, TypeError):
                         themes = []
-                    books_map[title] = {
+                    books_map[book] = {
                         "title": title,
                         "author": meta.get("author", "Unknown"),
                         "genre": meta.get("genre", ""),
@@ -594,7 +595,7 @@ def report_fiction_library() -> None:
                         "filename": meta.get("source_file", ""),
                         "chunks": 0,
                     }
-                books_map[title]["chunks"] += 1
+                books_map[book]["chunks"] += 1
 
         all_authors = list(set(b["author"] for b in books_map.values()))
         all_themes = list(set(t for b in books_map.values() for t in b["themes"]))

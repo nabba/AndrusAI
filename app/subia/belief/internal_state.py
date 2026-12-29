@@ -178,7 +178,8 @@ class MetacognitiveStateVector:
         Args:
             certainty: Current CertaintyVector for the step.
             somatic: Current SomaticMarker for the step.
-            mem0_hit_rate: Fraction of Mem0 queries that returned results [0, 1].
+            mem0_hit_rate: How well memory matches the task [0, 1]; the
+                live value is live_integration.get_experience_match().
             token_depth_ratio: (tokens_used / max_tokens) clamped to [0, 1].
         """
         return cls(

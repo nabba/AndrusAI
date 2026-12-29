@@ -39,7 +39,11 @@ import logging
 import os
 import threading
 import time
-from typing import Optional
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
 import psycopg2
 from psycopg2 import pool as pg_pool
@@ -48,6 +52,28 @@ logger = logging.getLogger(__name__)
 
 _pool: pg_pool.ThreadedConnectionPool | None = None
 _pool_lock = threading.Lock()
+
+
+@dataclass
+class _Transaction:
+    """The ``transaction()`` that the caller is in."""
+    connection: Any
+    failed: bool = False
+    after_commit: list[Callable[[], None]] = field(default_factory=list)
+
+    @contextmanager
+    def noting_failures(self) -> Iterator[None]:
+        """The caller may swallow the error, and PostgreSQL does not know of a
+        query that failed before it was sent."""
+        try:
+            yield
+        except BaseException:
+            self.failed = True
+            raise
+
+
+_in_transaction: ContextVar[Optional[_Transaction]] = ContextVar(
+    "control_plane_transaction", default=None)
 
 
 class DBUnavailable(Exception):
@@ -263,6 +289,14 @@ def _reset_pool() -> None:
                 pass
             _pool = None
 
+def _reset_pool_if_lost(conn: Any) -> None:
+    """Reset the pool, unless the connection is still good: waiting too long for
+    a lock is an ``OperationalError``, too, and others are using the pool."""
+    if conn is None or conn.closed:
+        _diag_record_failure("connection_error")
+        _reset_pool()
+
+
 # ── Private execution helpers ────────────────────────────────────────
 
 
@@ -339,6 +373,9 @@ def execute_required(
             (pool is reset as a side effect)
         psycopg2.Error: SQL error (missing table/column, syntax, etc.)
     """
+    if (within := _in_transaction.get()) is not None:
+        with within.noting_failures():
+            return _run_query(within.connection, query, params, fetch)
     p = get_pool()
     if not p:
         _diag_record_failure("pool_unavailable")
@@ -348,8 +385,7 @@ def execute_required(
         conn = _checkout(p)
         return _run_query(conn, query, params, fetch)
     except (psycopg2.InterfaceError, psycopg2.OperationalError):
-        _diag_record_failure("connection_error")
-        _reset_pool()
+        _reset_pool_if_lost(conn)
         raise
     finally:
         if conn:
@@ -358,6 +394,68 @@ def execute_required(
                 _diag_record_release()
             except Exception:
                 pass
+
+
+@contextmanager
+def transaction() -> Iterator[None]:
+    """Run all queries of the block as one: either every one of them counts,
+    or none does. Raises like ``execute_required``, and also when a query of the
+    block failed and only its error was swallowed.
+    """
+    if (within := _in_transaction.get()) is not None:
+        with within.noting_failures():
+            yield       # part of the one around it
+        return
+    p = get_pool()
+    if not p:
+        _diag_record_failure("pool_unavailable")
+        raise DBUnavailable("control_plane pool is not available")
+    conn, done = None, False
+    try:
+        conn = _checkout(p)
+        conn.autocommit = False
+        within = _Transaction(conn)
+        token = _in_transaction.set(within)
+        try:
+            yield
+        finally:
+            _in_transaction.reset(token)
+        if within.failed:
+            raise psycopg2.InternalError("a query of the transaction failed")
+        conn.commit()
+        done = True
+    except (psycopg2.InterfaceError, psycopg2.OperationalError):
+        _reset_pool_if_lost(conn)
+        raise
+    finally:
+        if conn is not None:
+            try:
+                # Closing it takes back what was not committed. A rollback would
+                # wait for an answer, for minutes if the network is down.
+                p.putconn(conn, close=not done)
+                _diag_record_release()
+            except Exception:
+                pass
+    for action in within.after_commit:
+        _do_after_commit(action)
+
+
+def after_commit(action: Callable[[], None]) -> None:
+    """Do what depends on the ``transaction()`` that the caller is in once all of
+    it is stored, or at once when there is none. When it is taken back, the
+    action is never done. For copies that are kept elsewhere: an error of the
+    action is only logged, because what it follows is stored."""
+    if (within := _in_transaction.get()) is not None:
+        within.after_commit.append(action)
+    else:
+        _do_after_commit(action)
+
+
+def _do_after_commit(action: Callable[[], None]) -> None:
+    try:
+        action()
+    except Exception:
+        logger.warning("control_plane: what follows a transaction failed", exc_info=True)
 
 
 def execute_one_required(query: str, params: tuple = ()) -> dict | None:

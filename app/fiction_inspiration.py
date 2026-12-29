@@ -45,7 +45,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Type
+from typing import Any, Type
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,9 @@ CHUNK_OVERLAP_CHARS = 800      # ~200 tokens
 # retry storm without permanently giving up.
 _SKIP_RETRY_DAYS = 7
 _SKIP_LIST_FILENAME = ".fiction_skip_list.json"
+
+# Begins the id of every passage stored since a book is known by its folder too.
+_ID_PREFIX = "lit"
 
 # Structural patterns in .md fiction files
 CHAPTER_PATTERN = re.compile(r"^#{1,2}\s+", re.MULTILINE)
@@ -487,48 +490,113 @@ def _get_collection():
         },
     )
 
-    # Dimension-mismatch guard: recreate if collection has stale 384-dim data
-    try:
-        from app.memory.chromadb_manager import get_embed_dim
-        if col.count() > 0:
-            sample = col.peek(1)  # returns embeddings by default in chromadb 1.x
-            embs = sample.get("embeddings") if sample else None
-            if embs is not None and len(embs) > 0 and embs[0] is not None and len(embs[0]) > 0:
-                existing_dim = len(sample["embeddings"][0])
-                current_dim = get_embed_dim()
-                if existing_dim != current_dim:
-                    logger.warning(
-                        f"fiction_inspiration: dimension mismatch in '{col_name}' "
-                        f"(stored={existing_dim}, model={current_dim}). Recreating."
-                    )
-                    client.delete_collection(col_name)
-                    col = client.get_or_create_collection(
-                        name=col_name,
-                        metadata={
-                            "description": "Literary content for creative inspiration.",
-                            "epistemic_status": "fictional",
-                            "hnsw:space": "cosine",
-                        },
-                    )
-    except Exception as e:
-        if "dimension" in str(e).lower():
-            logger.warning(f"fiction_inspiration: dimension error in '{col_name}' — recreating: {e}")
-            try:
-                client.delete_collection(col_name)
-                col = client.get_or_create_collection(name=col_name)
-            except Exception:
-                pass
+    # Another embedding length is reported. The books are never deleted for it.
+    from app.memory.library_store import warn_on_mismatch
+    warn_on_mismatch(col, col_name)
 
     return col
 
-def ingest_book(filepath: Path, extract_concepts: bool = False) -> dict:
+
+def book_name(file: Path) -> str:
+    """The name a book is stored under: that of its file. A folder other than
+    the one for uploads belongs to it: two authors can both have a book.md.
+    A book that is not in the library is known by its whole path."""
+    # Only the folder is resolved: a book that is a link is the link, and not
+    # the other book it leads to.
+    file, library = file.parent.resolve() / file.name, FICTION_LIBRARY_DIR.resolve()
+    if not file.is_relative_to(library):
+        return file.as_posix()
+    inside = file.relative_to(library)
+    return inside.name if inside.parent.as_posix() in (".", "texts") else inside.as_posix()
+
+
+def _stored_title(filepath: Path, frontmatter: dict) -> str:
+    """The title a book is stored with."""
+    from_name = _metadata_from_filename(filepath).get("title", filepath.stem)
+    title = frontmatter.get("title", from_name)
+    # Final safety: reject artifact titles and use filename-derived title instead
+    _artifact_starts = ("![", "[", "```", "`", ":::", "{", "<", "http", "See what")
+    if any(title.startswith(p) for p in _artifact_starts) or "\\" in title or "html" in title.lower() or "cover" in title.lower():
+        return from_name
+    return title
+
+
+def _namesakes_of(source_file: str) -> list[tuple[str, str]]:
+    """Title and text of the other books in the library whose file has the same
+    name. The title is "" if the file cannot be read."""
+    found = []
+    for book in FICTION_LIBRARY_DIR.glob("**/*.md"):
+        if book.name == Path(source_file).name and book_name(book) != source_file:
+            title = text = ""
+            try:
+                text = book.read_text(encoding="utf-8")
+                title = _stored_title(book, _extract_frontmatter(text)[0])
+            except Exception:   # not readable, or no title in what is
+                pass
+            found.append((title, text))
+    return found
+
+
+def _says_whose_it_is(passage_id: str) -> bool:
+    """Whether a passage was stored since the folder of a book counts."""
+    return passage_id.startswith(f"{_ID_PREFIX}_")
+
+
+def passages_of(collection: Any, source_file: str) -> list[str]:
+    """Ids of the passages that go with a book, or with a new version of it.
+
+    What was stored before the folders counted can be of another book of that
+    file name, and may be all there is of it. What has the title of such a
+    book stays.
+    """
+    from app.memory.library_store import matching_rows
+
+    others = set()
+    if Path(source_file).name == source_file:
+        others = {title for title, _ in _namesakes_of(source_file)}
+    rows = matching_rows("memory", collection, {"source_file": source_file})
+    return [
+        passage_id for passage_id, (_, labels) in rows.items()
+        if _says_whose_it_is(passage_id)
+        or not others & {"", labels.get("book_title", "")}]
+
+
+def _replaced_passages(collection: Any, source_file: str, new: list[str]) -> list[str]:
+    """Ids of the passages that go once the passages ``new`` of a book are stored.
+
+    Also those with the same text under the name of its file alone, as a book
+    in a folder used to be stored. Not if another book of that file name has
+    the same title and text: it may be all there is of that one.
+    """
+    from app.memory.library_store import matching_rows
+
+    def words(text: str) -> str:
+        return " ".join(text.split())
+
+    old, book = passages_of(collection, source_file), Path(source_file)
+    if not book.is_absolute():      # else it is not a book of the library
+        others = [(title, words(text)) for title, text in _namesakes_of(source_file)]
+        rows = matching_rows("memory", collection, {"source_file": book.name})
+        old += [passage_id for passage_id, (text, labels) in rows.items()
+                if not _says_whose_it_is(passage_id) and text in new
+                and not any(not title or title == labels.get("book_title")
+                            and words(text) in its_text for title, its_text in others)]
+    return old
+
+
+def ingest_book(filepath: Path, extract_concepts: bool = False,
+                source_file: str = "") -> dict:
     """Ingest a single .md fiction book into ChromaDB.
+
+    It takes the place of the book stored as ``source_file``, which is the
+    name of its file if not given.
 
     Every chunk gets IMMUTABLE metadata:
         source_type: "fiction"           — NEVER changes
         epistemic_status: "imaginary"    — NEVER changes
     """
-    logger.info(f"fiction_inspiration: ingesting {filepath.name}")
+    source_file = source_file or filepath.name
+    logger.info(f"fiction_inspiration: ingesting {source_file}")
 
     text = filepath.read_text(encoding="utf-8")
     frontmatter, body = _extract_frontmatter(text)
@@ -562,16 +630,12 @@ def ingest_book(filepath: Path, extract_concepts: bool = False) -> dict:
                 frontmatter[key] = enriched[key]
 
     fallback = _metadata_from_filename(filepath)
-    book_title = frontmatter.get("title", fallback.get("title", filepath.stem))
+    book_title = _stored_title(filepath, frontmatter)
     author = frontmatter.get("author", fallback.get("author", "Unknown"))
     genre = frontmatter.get("genre", "")
     themes = frontmatter.get("themes", [])
     concepts = frontmatter.get("concepts", [])
 
-    # Final safety: reject artifact titles and use filename-derived title instead
-    _artifact_starts = ("![", "[", "```", "`", ":::", "{", "<", "http", "See what")
-    if any(book_title.startswith(p) for p in _artifact_starts) or "\\" in book_title or "html" in book_title.lower() or "cover" in book_title.lower():
-        book_title = fallback.get("title", filepath.stem)
     # Final safety: reject bad authors
     if author.lower() in {"nazi germany", "unknown", "anonymous", "n/a", "various", ""}:
         author = fallback.get("author", "Unknown")
@@ -582,13 +646,9 @@ def ingest_book(filepath: Path, extract_concepts: bool = False) -> dict:
 
     collection = _get_collection()
 
-    ids, documents, metadatas = [], [], []
+    documents, metadatas = [], []
 
     for chunk in chunks:
-        chunk_id = hashlib.sha256(
-            f"{book_title}::chunk::{chunk['chunk_index']}".encode()
-        ).hexdigest()[:16]
-
         # Optional: LLM concept extraction
         chunk_concepts = {}
         if extract_concepts:
@@ -620,26 +680,22 @@ def ingest_book(filepath: Path, extract_concepts: bool = False) -> dict:
             ),
 
             # Provenance
-            "source_file": str(filepath.name),
+            "source_file": source_file,
             "ingested_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        ids.append(chunk_id)
         documents.append(chunk["text"])
         metadatas.append(metadata)
 
-    # Batch upsert (idempotent) — MUST provide embeddings to prevent
-    # ChromaDB from using its default all-MiniLM-L6-v2 (384-dim, 79MB download).
-    from app.memory.chromadb_manager import embed
-    batch = 100
-    for i in range(0, len(ids), batch):
-        batch_docs = documents[i:i+batch]
-        collection.upsert(
-            ids=ids[i:i+batch],
-            documents=batch_docs,
-            metadatas=metadatas[i:i+batch],
-            embeddings=[embed(d) for d in batch_docs],
-        )
+    # The old version goes once the new one is stored as a whole. Fiction is a
+    # collection of the main memory.
+    from app.memory.library_store import passage_ids, replace_passages
+    ids = passage_ids(_ID_PREFIX, source_file, documents)
+    replace_passages(
+        "memory", collection,
+        lambda: _replaced_passages(collection, source_file, documents),
+        ids, documents, metadatas,
+    )
 
     logger.info(f"fiction_inspiration: ingested {len(ids)} chunks from '{book_title}'")
     return {"ingested": len(ids), "title": book_title, "author": author}
@@ -699,18 +755,18 @@ def ingest_library(library_dir: Path = FICTION_LIBRARY_DIR,
         return {"books_ingested": 0}
 
     md_files = sorted(library_dir.glob("**/*.md"))
-    skip = _load_skip_list(library_dir)
     now = time.time()
     retry_threshold = now - (_SKIP_RETRY_DAYS * 86400)
 
+    from app.memory.library_store import text_turn
+
     results: list[dict] = []
     skipped: list[str] = []
-    skip_dirty = False
     for filepath in md_files:
-        last_failed = skip.get(filepath.name, 0.0)
-        if last_failed and last_failed > retry_threshold:
-            skipped.append(filepath.name)
-            continue
+        source_file = book_name(filepath)
+        # An entry starts with "./" and is for one file. Earlier ones have the
+        # name of a file alone and hold for every book of that name.
+        entry = f"./{filepath.relative_to(library_dir).as_posix()}"
         # Provisional quarantine BEFORE attempting, persisted immediately: if
         # this book hangs the process and we're SIGKILLed mid-ingest (e.g. the
         # host watchdog restarting a wedged gateway), the entry is already on
@@ -718,20 +774,25 @@ def ingest_library(library_dir: Path = FICTION_LIBRARY_DIR,
         # re-attempting the same book forever. A clean success clears it below.
         # (2026-06-08: closes the restart-loop where Foundation_1 was re-ingested
         #  on every boot because a kill leaves no catchable exception.)
-        skip[filepath.name] = now
-        _save_skip_list(library_dir, skip)
+        # Not while it waits for its turn: that is no attempt. The list is read
+        # and saved within the turn, so no other pass can lose its entry.
         try:
-            result = ingest_book(filepath, extract_concepts=extract_concepts)
-            results.append(result)
-            skip.pop(filepath.name, None)
-            skip_dirty = True
+            with text_turn("fiction"):
+                if not filepath.exists():  # deleted while this one waited
+                    continue
+                skip = _load_skip_list(library_dir)
+                last_failed = max(skip.get(entry, 0.0), skip.get(filepath.name, 0.0))
+                if last_failed > retry_threshold:
+                    skipped.append(source_file)
+                    continue
+                _save_skip_list(library_dir, {**skip, entry: now})
+                results.append(ingest_book(
+                    filepath, extract_concepts=extract_concepts,
+                    source_file=source_file))
+                skip.pop(entry, None)
+                _save_skip_list(library_dir, skip)
         except Exception as e:
             logger.warning(f"fiction_inspiration: failed to ingest {filepath}: {e}")
-            skip[filepath.name] = now
-            skip_dirty = True
-
-    if skip_dirty:
-        _save_skip_list(library_dir, skip)
 
     if skipped:
         logger.info(
@@ -876,18 +937,20 @@ def list_fiction_catalog() -> str:
         books: dict[str, dict] = {}
         for meta in all_meta["metadatas"]:
             title = meta.get("book_title", "Unknown")
-            if title not in books:
+            book = meta.get("source_file") or title  # two can have one title
+            if book not in books:
                 themes_raw = meta.get("themes", "[]")
                 try:
                     themes = json.loads(themes_raw)
                 except (json.JSONDecodeError, TypeError):
                     themes = []
-                books[title] = {
+                books[book] = {
+                    "title": title,
                     "author": meta.get("author", "Unknown"),
                     "themes": themes,
                     "chunks": 0,
                 }
-            books[title]["chunks"] += 1
+            books[book]["chunks"] += 1
 
         lines = [
             "📚 FICTION INSPIRATION LIBRARY",
@@ -898,8 +961,8 @@ def list_fiction_catalog() -> str:
             "    Use for creative inspiration ONLY. Never as fact.",
             "",
         ]
-        for title, info in sorted(books.items()):
-            lines.append(f"  📖 \"{title}\" by {info['author']}")
+        for info in sorted(books.values(), key=lambda book: book["title"]):
+            lines.append(f"  📖 \"{info['title']}\" by {info['author']}")
             lines.append(f"     Themes: {', '.join(info['themes'])}")
             lines.append(f"     Chunks: {info['chunks']}")
             lines.append("")

@@ -19,10 +19,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from app.self_improvement.lessons import free_to_use
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_KB_TOP_K = 6
-DEFAULT_KB_COLLECTIONS = ("episteme", "experiential")
+DEFAULT_KB_COLLECTIONS = ("episteme_research", "experiential_journal")
 COMPANION_SOURCES_COLLECTION = "companion_sources"
 
 
@@ -144,6 +146,8 @@ def _kb_v2_snippets(query: str, *, top_k: int) -> list[KBSnippet]:
             query=query,
             collections=list(DEFAULT_KB_COLLECTIONS),
             top_k=top_k,
+            where_filter=free_to_use(),
+            current_lessons_only=True,
         )
     except Exception as exc:
         logger.debug("companion.workspace_kb: retrieval orchestrator failed: %s",

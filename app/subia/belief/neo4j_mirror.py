@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Collection
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +96,15 @@ def is_available() -> bool:
     return _get_driver() is not None
 
 
+# What a belief that was replaced or withdrawn stays, whatever is written later.
+# It is copied here after its transaction, so what was true before can come last.
+STAYS: dict[str, tuple[str, ...]] = {
+    "ACTIVE": ("SUPERSEDED", "RETRACTED"),
+    "SUSPENDED": ("SUPERSEDED", "RETRACTED"),
+    "SUPERSEDED": ("RETRACTED",),
+}
+
+
 def mirror_belief(
     belief_id: str,
     *,
@@ -103,13 +112,19 @@ def mirror_belief(
     confidence: float | None = None,
     belief_status: str | None = None,
     formed_at: datetime | None = None,
+    seen: Collection[tuple[str | None, str | None]] | None = None,
 ) -> bool:
     """Upsert a :Belief node with the supplied fields. Best-effort.
 
     Only fields explicitly passed are written. `belief_id` is the MERGE
     key; everything else is optional. This lets callers issue partial
     updates (e.g., status-only after retract) without overwriting fields
-    they don't have loaded.
+    they don't have loaded. A belief that was replaced or withdrawn does not
+    become active again, see ``STAYS``.
+
+    ``seen`` is for who corrects what is here: when the node was last written,
+    and the status it had, as they saw it. More than one if there are several
+    nodes. Then all is written, but only where nobody has written since.
 
     Returns True on success, False if Neo4j is unavailable or the write
     failed. Callers should not branch on the return value — it's for
@@ -130,9 +145,21 @@ def mirror_belief(
     if confidence is not None:
         set_clauses.append("b.confidence = $confidence")
         params["confidence"] = float(confidence)
+    # A write locks the node. So each comparison comes after one, and nobody can
+    # change what is compared before the next write.
+    unless_changed = status_clause = ""
+    if seen is not None:
+        unless_changed = ("SET b.belief_id = $belief_id\n    "
+                          "WITH b WHERE (coalesce(toString(b.last_synced_at), '') + ' ' + "
+                          "coalesce(b.belief_status, '')) IN $seen")
+        params["seen"] = [f"{written_at or ''} {status or ''}" for written_at, status in seen]
     if belief_status is not None:
-        set_clauses.append("b.belief_status = $belief_status")
+        status_clause = "SET b.belief_status = $belief_status"
         params["belief_status"] = belief_status
+        if seen is None and belief_status in STAYS:
+            status_clause = (
+                "WITH b WHERE NOT coalesce(b.belief_status, '') IN $stays\n    " + status_clause)
+            params["stays"] = list(STAYS[belief_status])
 
     on_create_clause = ""
     if formed_at is not None:
@@ -145,7 +172,9 @@ def mirror_belief(
     cypher = f"""
     MERGE (b:Belief {{belief_id: $belief_id}})
     {on_create_clause}
+    {unless_changed}
     SET {", ".join(set_clauses)}
+    {status_clause}
     """
     try:
         with driver.session() as session:

@@ -13,9 +13,10 @@ graph as more sparse than it really is.
 This module ships a periodic reconciler that:
 
   1. Fetches every belief_id from Postgres.
-  2. Asks Neo4j which ``:Belief`` nodes exist.
-  3. For the missing ones, calls ``neo4j_mirror.mirror_belief(...)``
-     with the canonical fields read from Postgres.
+  2. Asks Neo4j which ``:Belief`` nodes exist, and with which status.
+  3. For those that are missing or have another status, calls
+     ``neo4j_mirror.mirror_belief(...)`` with the canonical fields read
+     from Postgres.
   4. Logs counts (``synced``, ``already_mirrored``, ``failed``).
 
 It is read-only against Postgres and additive against Neo4j (MERGE-only;
@@ -111,8 +112,11 @@ def _is_neo4j_auth_error(exc: BaseException) -> bool:
     return any(frag in s for frag in _NEO4J_AUTH_ERROR_FRAGMENTS)
 
 
-def _fetch_existing_neo4j_belief_ids() -> set[str] | None:
-    """Return every ``:Belief`` node's ``belief_id`` from Neo4j.
+def _fetch_existing_neo4j_belief_ids() -> dict[str, set[tuple[str | None, str | None]]] | None:
+    """Return the ``belief_id`` of every ``:Belief`` node in Neo4j, with when it
+    was last written and its status. Both are None for a node that only stands
+    for an edge so far. There is more than one entry when two writers created
+    the node at the same moment.
 
     Returns None when Neo4j is unavailable (caller should skip the run).
 
@@ -150,8 +154,15 @@ def _fetch_existing_neo4j_belief_ids() -> set[str] | None:
 
     try:
         with driver.session() as session:
-            result = session.run("MATCH (b:Belief) RETURN b.belief_id AS id")
-            return {record["id"] for record in result if record["id"]}
+            result = session.run(
+                "MATCH (b:Belief) RETURN b.belief_id AS id, b.belief_status AS status, "
+                "toString(b.last_synced_at) AS written_at")
+            found: dict[str, set[tuple[str | None, str | None]]] = {}
+            for record in result:
+                if record["id"]:
+                    found.setdefault(record["id"], set()).add(
+                        (record["written_at"], record["status"]))
+            return found
     except Exception as exc:
         if _is_neo4j_auth_error(exc):
             # Trip the operator-action breaker once.  Future calls in
@@ -194,32 +205,37 @@ def reconcile_belief_outbox() -> dict[str, int]:
         "skipped": 0,
     }
 
+    # Neo4j first: a status is copied there after it is stored in Postgres. So
+    # what Postgres says after this is newer, and right where the two differ,
+    # unless somebody writes the belief in Neo4j before it is corrected.
+    in_neo4j = _fetch_existing_neo4j_belief_ids()
     pg_rows = _fetch_all_postgres_beliefs()
     counts["postgres_total"] = len(pg_rows)
     if not pg_rows:
         return counts
 
-    neo4j_ids = _fetch_existing_neo4j_belief_ids()
-    if neo4j_ids is None:
+    if in_neo4j is None:
         # Neo4j down — skip rather than error. Next idle pass will retry.
         counts["skipped"] = len(pg_rows)
         logger.info("belief_outbox: neo4j unavailable; deferred %d beliefs", len(pg_rows))
         return counts
 
-    counts["neo4j_existing"] = len(neo4j_ids)
+    counts["neo4j_existing"] = len(in_neo4j)
 
     from app.subia.belief import neo4j_mirror
 
     for row in pg_rows:
-        bid = row["belief_id"]
-        if bid in neo4j_ids:
+        bid, status = row["belief_id"], row.get("belief_status")
+        there = in_neo4j.get(bid, set())
+        if {its_status for _, its_status in there} == {status}:
             continue
         ok = neo4j_mirror.mirror_belief(
             bid,
             domain=row.get("domain"),
             confidence=row.get("confidence"),
-            belief_status=row.get("belief_status"),
+            belief_status=status,
             formed_at=row.get("formed_at"),
+            seen=there or {(None, None)},
         )
         if ok:
             counts["synced"] += 1
@@ -250,10 +266,14 @@ def reconcile_belief_outbox() -> dict[str, int]:
 # idempotent against the chosen ID.
 
 import json
+import time
 from pathlib import Path
 
 _WATERMARK_PATH = Path("/app/workspace/memory/belief_chroma_watermark.json")
 _BELIEF_COLLECTION = "beliefs"
+# The clock of the database can be set back a little. A belief of that time must
+# not be older than the watermark, so the newest are left for the next run.
+_SECONDS_TO_SETTLE = 60.0
 
 
 def _load_watermark() -> float:
@@ -299,6 +319,12 @@ def _fetch_unsynced_beliefs(since_ts: float) -> list[dict[str, Any]]:
 
     try:
         with conn.cursor() as cur:
+            # A belief gets its ``last_updated`` before others can see it, so a
+            # newer one could be seen first and the older be passed over. Who
+            # changes beliefs holds a lock on the table that this one excludes,
+            # from before that time until all can see it. Without waiting: when
+            # some are being saved, the next run reads them.
+            cur.execute("LOCK TABLE beliefs IN SHARE MODE NOWAIT")
             # ``EXTRACT(EPOCH FROM last_updated)`` gives a float we can
             # compare against the watermark and store back as float.
             cur.execute(
@@ -311,7 +337,9 @@ def _fetch_unsynced_beliefs(since_ts: float) -> list[dict[str, Any]]:
             )
             rows = cur.fetchall()
     except Exception as exc:
-        logger.warning("belief_outbox(chroma): belief read failed: %s", exc)
+        is_in_use = getattr(exc, "pgcode", None) == "55P03"      # lock_not_available
+        logger.log(logging.DEBUG if is_in_use else logging.WARNING,
+                   "belief_outbox(chroma): belief read failed: %s", exc)
         rows = []
     finally:
         try:
@@ -344,7 +372,9 @@ def sync_new_beliefs_to_chromadb() -> dict[str, int]:
     """
     counts: dict[str, int] = {"scanned": 0, "indexed": 0, "skipped_empty": 0}
     since = _load_watermark()
-    rows = _fetch_unsynced_beliefs(since)
+    settled = time.time() - _SECONDS_TO_SETTLE      # before the read, not after
+    rows = [row for row in _fetch_unsynced_beliefs(since)
+            if row["last_updated_ts"] < settled]
     counts["scanned"] = len(rows)
     if not rows:
         counts["watermark"] = since  # type: ignore[assignment]

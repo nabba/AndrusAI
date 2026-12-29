@@ -139,9 +139,8 @@ classes:
   still verifies whatever did make it across.
 * **Query error** — collection restored but ChromaDB can't query
   it. Most common cause: embedding dimension mismatch (you imported
-  a 384-dim collection into a 768-dim runtime). Run
-  `python -m app.memory.chromadb_rebuild --kb <kb> --collection <name>`
-  on the live workspace to remediate.
+  a 384-dim collection into a 768-dim runtime). See
+  `MEMORY_ARCHITECTURE.md` §3.6 for the ways out.
 
 ## Auditing a tarball before restore
 

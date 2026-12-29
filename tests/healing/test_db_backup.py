@@ -8,9 +8,12 @@ detection in the monitor are also exercised.
 from __future__ import annotations
 
 import json
+import os
+import sys
 import tarfile
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -80,23 +83,116 @@ def test_neo4j_handles_missing_docker(isolated, monkeypatch):
     assert "docker" in result["error"].lower()
 
 
-def test_purge_old_backups(isolated):
-    from app.healing import db_backup
+def _old_copies(folder, count):
+    """Copies made 200, 201, 202 ... days ago, newest first."""
     import os
 
-    archive_dir = isolated / "backups" / "postgres"
-    archive_dir.mkdir(parents=True)
-    fresh = archive_dir / "fresh.sql.gz"
-    stale = archive_dir / "stale.sql.gz"
-    fresh.write_text("fresh")
-    stale.write_text("stale")
-    old = time.time() - 200 * 86400
-    os.utime(stale, (old, old))
+    folder.mkdir(parents=True)
+    copies = []
+    for n in range(count):
+        copy = folder / f"copy-{n:02d}.gz"
+        copy.write_text("old")
+        made = time.time() - (200 + n) * 86400
+        os.utime(copy, (made, made))
+        copies.append(copy)
+    return copies
 
-    summary = db_backup._purge_old_archives(retention_days=30)
-    assert summary["deleted"] == 1
-    assert fresh.exists()
-    assert not stale.exists()
+
+def test_purge_keeps_the_newest_copies_however_old(isolated):
+    from app.healing import db_backup
+
+    copies = _old_copies(isolated / "backups" / "postgres", 10)
+    summary = db_backup._purge_old_archives(30, ["postgres"])
+
+    assert summary["deleted"] == 3
+    assert [c.exists() for c in copies] == [True] * 7 + [False] * 3
+
+
+def test_an_unfinished_copy_does_not_count_as_one(isolated):
+    """It can still fail, and then there would be fewer than seven."""
+    from app.healing import db_backup
+
+    folder = isolated / "backups" / "postgres"
+    _old_copies(folder, 12)
+    (folder / "of-another-run.sql.gz.part").write_bytes(b"x")
+    left_behind = folder / "stopped.sql.gz.part"
+    left_behind.write_bytes(b"x")
+    os.utime(left_behind, (time.time() - 40 * 24 * 3600,) * 2)
+
+    db_backup._purge_old_archives(30, ["postgres"])
+
+    names = [path.name for path in folder.iterdir()]
+    assert "of-another-run.sql.gz.part" in names and left_behind.name not in names
+    assert len([name for name in names if not name.endswith(".part")]) == 7
+
+
+@pytest.mark.parametrize("component, ending", [
+    ("postgres", ".sql.gz"), ("neo4j", ".dump"), ("chromadb", ".tar.gz")])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_copy_gets_its_name_once_it_is_whole(
+        isolated, monkeypatch, component, ending, fails):
+    from app.healing import db_backup
+
+    folder, seen = isolated / "backups" / component, []
+
+    def data():
+        seen.extend(path.name for path in folder.iterdir())
+        if fails:
+            raise OSError("connection lost")
+        yield b"data"
+
+    if component == "chromadb":
+        (isolated / "memory").mkdir()
+        monkeypatch.setattr(tarfile.TarFile, "add", lambda *_a, **_k: list(data()))
+    else:
+        api = SimpleNamespace(
+            exec_create=lambda *_a, **_k: "id", exec_start=lambda *_a, **_k: data(),
+            exec_inspect=lambda _id: {"ExitCode": 0})
+        monkeypatch.setitem(sys.modules, "docker", SimpleNamespace(
+            from_env=lambda **_k: SimpleNamespace(api=api)))
+        monkeypatch.setattr(db_backup, "_container_by_name_or_label",
+                            lambda *_a: SimpleNamespace(id="container"))
+
+    result = getattr(db_backup, f"_backup_{component}")("now")
+
+    [name] = seen
+    assert name.startswith(f"{component}-now{ending}.") and name.endswith(".part")
+    assert result["ok"] is not fails
+    assert [path.name for path in folder.iterdir()] == (
+        [] if fails else [f"{component}-now{ending}"])
+
+
+def test_a_failed_backup_deletes_no_old_copies(isolated, monkeypatch):
+    """2026-12: backups had failed for a month, and one more failed run would
+    have deleted every copy of the main database there was."""
+    import sys
+
+    from app.healing import db_backup
+
+    monkeypatch.setitem(sys.modules, "docker", None)
+    copies = {
+        name: _old_copies(isolated / "backups" / name, 10)
+        for name in ("postgres", "neo4j", "chromadb")
+    }
+    chroma = isolated / "memory"
+    chroma.mkdir()
+    (chroma / "data.bin").write_bytes(b"x")
+
+    entry = db_backup.run_backup()
+
+    assert entry["postgres"]["ok"] is False
+    assert all(c.exists() for c in copies["postgres"] + copies["neo4j"])
+    # ChromaDB has a new copy, so its oldest may go: 1 new + 6 old stay.
+    assert sum(c.exists() for c in copies["chromadb"]) == 6
+
+
+def test_a_skipped_component_keeps_its_copies(isolated, monkeypatch):
+    from app.healing import db_backup
+
+    monkeypatch.setenv("DB_BACKUP_HOST_MANAGED", "1")
+    copies = _old_copies(isolated / "backups" / "postgres", 10)
+    db_backup.run_backup()
+    assert all(c.exists() for c in copies)
 
 
 def test_run_backup_writes_manifest(isolated):

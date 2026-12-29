@@ -29,10 +29,14 @@ class DocumentChunk:
 
     @property
     def chunk_id(self) -> str:
-        """Deterministic ID based on source + chunk index."""
+        """Deterministic ID based on source, chunk index and text.
+
+        With the text in it, a new version of a document does not overwrite
+        the old one passage by passage while it is being stored.
+        """
         source = self.metadata.get("source_path", "unknown")
         idx = self.metadata.get("chunk_index", 0)
-        raw = f"{source}::chunk::{idx}"
+        raw = f"{source}::chunk::{idx}::{self.text}"
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 @dataclass
@@ -290,6 +294,8 @@ def ingest_document(
 
         # Chunk
         text_chunks = chunk_text(raw_text, chunk_size, chunk_overlap)
+        if not text_chunks:
+            raise ValueError("Text too short to produce meaningful chunks.")
 
         # Build metadata-enriched chunks
         doc_id = hashlib.sha256(source.encode()).hexdigest()[:12]

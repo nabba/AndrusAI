@@ -3,11 +3,13 @@ subia.memory.episode_store — file-backed store for SubIA episodes.
 
 One append-only JSONL file per memory tier. It offers the client interface
 the consolidator and DualTierMemoryAccess expect (add / get / update /
-search), returns the record unchanged, and raises when a write fails, so a
-lost memory is visible to the caller.
+search), plus a search by likeness for the reminders of Step 1. It returns
+the record unchanged, and raises when a write fails, so a lost memory is
+visible to the caller.
 
 An update appends a newer row with the same id; the newest row wins. Reads
-scan the file, which suits inspection and idle jobs, not per-request lookups.
+scan the file. That suits inspection, idle jobs and the small curated tier;
+the full tier must not be searched on every request.
 
 Infrastructure-level. Not agent-modifiable.
 """
@@ -18,7 +20,9 @@ import json
 import logging
 import re
 import threading
+import time
 import uuid
+from concurrent.futures import Future
 from pathlib import Path
 
 from app.safe_io import safe_append
@@ -30,6 +34,30 @@ _WORD_RE = re.compile(r"\w{3,}")
 # Words DualTierMemoryAccess uses to ask for episodes in general. Episodes do
 # not contain them, so treating them as a topic would find nothing.
 _GENERAL_WORDS = frozenset({"recent", "experiences", "around", "days"})
+
+
+# How many of the newest episodes a search by likeness compares.
+_SIMILAR_WINDOW = 200
+
+# A search by likeness runs while a user waits, so it may take this long. When
+# it was too slow, the next ones give up at once for a while.
+_PATIENCE_SECONDS = 1.0
+_REST_SECONDS = 60.0
+
+# A task is compared, and stored, by its opening characters.
+_TASK_CHARS = 200
+
+
+def task_opening(task: object) -> str:
+    """The part of a task that is stored and compared, on one line."""
+    return " ".join(str(task or "").split())[:_TASK_CHARS]
+
+
+def current_project() -> str:
+    """The id of the project that is being worked on, or "" when not known."""
+    from app.project_context import resolve_current_project_id
+
+    return str(resolve_current_project_id() or "")
 
 
 def append_jsonl(path: Path, record: dict) -> None:
@@ -57,6 +85,8 @@ class EpisodeStore:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._rest_until = 0.0
+        self._late: list[threading.Thread] = []   # what took too long to embed
 
     def add(self, record: dict) -> str:
         """Store a record and return its id. Raises OSError on failure."""
@@ -90,6 +120,70 @@ class EpisodeStore:
             scored = [entry for entry in scored if entry[0] > 0]
         scored.sort(key=lambda entry: entry[:2], reverse=True)
         return [record for _, _, record in scored[:max(0, int(limit))]]
+
+    def search_similar(self, task: str, limit: int = 10) -> list[dict]:
+        """Return the episodes whose task means most nearly the same as
+        `task`, closest first, each with its `similarity_score` (cosine).
+
+        Only those of the current project: what was learned for one venture
+        must not reach the agents of another. So none are returned when the
+        project is not known, and those without a project are skipped, like
+        those without a task.
+
+        Raises when the texts cannot be embedded in time, so that "nothing
+        similar" and "could not look" stay apart.
+        """
+        project = current_project()
+        if not project:
+            logger.warning("episode_store: current project unknown, no episodes offered")
+            return []
+        task = task_opening(task)
+        episodes = [
+            record for record in self._load().values()
+            if task_opening(record.get("task")) and record.get("project") == project
+        ][-_SIMILAR_WINDOW:]
+        if not task or not episodes:
+            return []
+
+        from app.utils.hash_embedding import cosine
+
+        wanted, *known = self._embed(
+            [task, *(task_opening(record["task"]) for record in episodes)])
+        scored = [
+            {**record, "similarity_score": round(cosine(wanted, vector), 4)}
+            for record, vector in zip(episodes, known)
+        ]
+        scored.sort(key=lambda record: record["similarity_score"], reverse=True)
+        return scored[:max(0, int(limit))]
+
+    def _embed(self, texts: list[str]) -> list[list[float]]:
+        """Embed texts, or raise TimeoutError when that takes too long.
+
+        The model may hang, or have hundreds of texts to do when its cache is
+        lost. The work goes on in the background and fills that cache, so a
+        later search finds it done.
+        """
+        from app.memory.chromadb_manager import embed
+
+        self._late = [thread for thread in self._late if thread.is_alive()]
+        if self._late or time.monotonic() < self._rest_until:
+            raise TimeoutError("embedding was too slow a moment ago")
+        vectors: Future = Future()
+
+        def work() -> None:
+            try:
+                vectors.set_result([embed(text) for text in texts])
+            except Exception as exc:
+                vectors.set_exception(exc)
+
+        thread = threading.Thread(target=work, name="episode-embed", daemon=True)
+        thread.start()
+        try:
+            return vectors.result(timeout=_PATIENCE_SECONDS)
+        except TimeoutError:
+            self._late.append(thread)
+            self._rest_until = time.monotonic() + _REST_SECONDS
+            raise
 
     def count(self) -> int:
         """Return how many distinct records are stored."""

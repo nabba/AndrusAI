@@ -42,20 +42,25 @@ class TestBlackboard:
 
     @patch("app.memory.scoped_memory.retrieve_with_metadata")
     def test_retrieve_findings_calls_correct_scope(self, mock_retrieve):
-        mock_retrieve.return_value = [{"text": "finding1", "metadata": {"confidence": "high"}}]
+        mock_retrieve.return_value = [{"document": "finding1", "metadata": {"confidence": "high"}}]
         from app.memory.scoped_memory import retrieve_findings
         results = retrieve_findings("task99", "Helsinki")
         mock_retrieve.assert_called_once()
         scope_arg = mock_retrieve.call_args[0][0]
         assert "task99" in scope_arg
+        assert results[0]["text"] == "finding1"
 
-    @patch("app.memory.scoped_memory.retrieve_filtered")
-    def test_retrieve_findings_with_confidence_filter(self, mock_filtered):
-        mock_filtered.return_value = [{"text": "f1", "metadata": {"confidence": "high"}}]
+    @patch("app.memory.scoped_memory.retrieve_with_metadata")
+    def test_retrieve_findings_with_confidence_filter(self, mock_retrieve):
+        labels = {"confidence": "high", "verification_status": "verified"}
+        mock_retrieve.return_value = [{"document": "f1", "metadata": labels}]
         from app.memory.scoped_memory import retrieve_findings
         results = retrieve_findings("t1", "query", confidence_filter="high")
-        mock_filtered.assert_called_once()
-        assert mock_filtered.call_args[1]["where"] == {"confidence": "high"}
+        mock_retrieve.assert_called_once()
+        assert mock_retrieve.call_args[1]["where"] == {"confidence": "high"}
+        # The promotion to the knowledge base reads the verification status.
+        assert results[0]["text"] == "f1"
+        assert results[0]["metadata"] == labels
 
     @patch("app.memory.scoped_memory.store_project_memory")
     @patch("app.memory.scoped_memory.retrieve_findings")

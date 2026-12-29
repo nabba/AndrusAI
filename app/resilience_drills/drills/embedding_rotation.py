@@ -105,15 +105,15 @@ def _scratch_root() -> Path:
 
 
 def _pick_kb() -> str | None:
-    """Pick a KB with ≥_MIN_LEDGER_ROWS ledger rows."""
+    """Pick a KB whose ledger holds ≥_MIN_LEDGER_ROWS documents."""
     try:
-        from app.memory.source_ledger import list_kbs, count_rows
+        from app.memory.source_ledger import count_surviving, list_kbs
     except Exception:
         return None
     candidates: list[str] = []
     for kb in list_kbs():
         try:
-            if count_rows(kb) >= _MIN_LEDGER_ROWS:
+            if count_surviving(kb) >= _MIN_LEDGER_ROWS:
                 candidates.append(kb)
         except Exception:
             continue
@@ -186,7 +186,7 @@ def _replay_with_default_chroma_embedder(kb_name: str, scratch_dir: Path,
         try:
             ids = [r[0] for r in rows]
             docs = [r[1] for r in rows]
-            metas = [r[2] for r in rows]
+            metas = [r[2] or None for r in rows]   # {} is refused
             col.upsert(ids=ids, documents=docs, metadatas=metas)
             out["rows_upserted"] += len(rows)
         except Exception:

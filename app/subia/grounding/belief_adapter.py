@@ -7,21 +7,50 @@ pipeline be unit-tested without ChromaDB / pgvector.
 """
 from __future__ import annotations
 
+import logging
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
+
+from .claims import full_form, name_and_form
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
 class GroundedBelief:
     """Lightweight projection of a Phase 2 Belief, exposed to grounding."""
     belief_id: str
-    topic_key: str                      # canonical key, e.g. "share_price:TAL1T:2022-04-14"
+    topic_key: str                      # canonical key, e.g. "share_price@tallink::2022-04-14"
+                                        # or "share_price@porsche::2022-04-14::ag"
     value: str                          # normalized value, e.g. "0.595 EUR"
     evidence_sources: list = field(default_factory=list)
     confidence: float = 0.5
     status: str = "ACTIVE"              # mirrors Belief.belief_status
     formed_at: str = ""
+
+    @property
+    def about(self) -> str:
+        """Which figure, and whose: "share_price@porsche"."""
+        figure, at, whose = self.topic_key.partition("::")[0].partition("@")
+        return f"{figure}{at}{name_and_form(whose)[0]}"
+
+    @property
+    def day(self) -> str:
+        """Of which day it is, or ""."""
+        return [*self.topic_key.split("::"), ""][1]
+
+    @property
+    def form(self) -> str:
+        """Which company of that name, e.g. "ag". "" when that was not said."""
+        about, _, form = [*self.topic_key.split("::"), "", ""][:3]
+        return full_form([form, name_and_form(about.partition("@")[2])[1]])
+
+    def is_of(self, subject: str) -> bool:
+        """Whether it is about a company of that name."""
+        return self.about.partition("@")[2] == subject
 
     def is_verified(self, *, min_confidence: float = 0.5) -> bool:
         return (
@@ -31,17 +60,18 @@ class GroundedBelief:
         )
 
 
+# Gets the beliefs about a company, newest first. Returns the topic key of the
+# new one and the ids of those that it replaces.
+Choose = Callable[[list[GroundedBelief]], tuple[str, list[str]]]
+
+
 class BeliefAdapter(Protocol):
     def find(self, topic_key: str) -> Optional[GroundedBelief]: ...
-    def find_by_prefix(self, topic_prefix: str) -> Optional[GroundedBelief]:
-        """Best-effort lookup by topic prefix.
-
-        Useful when the draft response omits a date that the verified
-        belief was stored with: ``find_by_prefix("share_price")`` will
-        surface ``share_price::april_14_2022`` so the contradiction
-        detector can compare values across drift in date specificity.
-        """
+    def find_all_of(self, subject: str) -> list[GroundedBelief]:
+        """The active beliefs about every figure of a company, of any day,
+        newest first."""
         ...
+
     def upsert(
         self,
         topic_key: str,
@@ -52,6 +82,12 @@ class BeliefAdapter(Protocol):
     ) -> GroundedBelief: ...
     def retract(self, belief_id: str, reason: str) -> bool: ...
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int: ...
+    def replace(self, subject: str, choose: Choose, value: str,
+                evidence_sources: list, *, confidence: float = 0.7) -> int:
+        """Save a belief about a company in place of others, while nobody else
+        does. Returns how many it replaced. Raises, and changes nothing, when
+        it was not stored or ``choose`` raises."""
+        ...
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -64,6 +100,7 @@ class InMemoryBeliefAdapter:
     def __init__(self) -> None:
         self._by_id: dict[str, GroundedBelief] = {}
         self._by_key: dict[str, list[str]] = {}    # topic_key → [belief_id]
+        self._replacing = threading.Lock()
 
     def find(self, topic_key: str) -> Optional[GroundedBelief]:
         for bid in self._by_key.get(topic_key, []):
@@ -72,23 +109,12 @@ class InMemoryBeliefAdapter:
                 return b
         return None
 
-    def find_by_prefix(self, topic_prefix: str) -> Optional[GroundedBelief]:
-        if not topic_prefix:
-            return None
-        # Most-recent ACTIVE belief whose key starts with topic_prefix
-        candidates: list[GroundedBelief] = []
-        for key, bids in self._by_key.items():
-            if not (key == topic_prefix or key.startswith(f"{topic_prefix}::")):
-                continue
-            for bid in bids:
-                b = self._by_id.get(bid)
-                if b and b.status == "ACTIVE":
-                    candidates.append(b)
-        if not candidates:
-            return None
-        # Newest first
-        candidates.sort(key=lambda b: b.formed_at or "", reverse=True)
-        return candidates[0]
+    def find_all_of(self, subject: str) -> list[GroundedBelief]:
+        return sorted(
+            # A copy: others may add beliefs meanwhile.
+            (b for b in list(self._by_id.values()) if b.status == "ACTIVE" and b.is_of(subject)),
+            key=lambda b: b.formed_at or "", reverse=True,
+        )
 
     def upsert(
         self,
@@ -131,6 +157,15 @@ class InMemoryBeliefAdapter:
                 n += 1
         return n
 
+    def replace(self, subject: str, choose: Choose, value: str,
+                evidence_sources: list, *, confidence: float = 0.7) -> int:
+        with self._replacing:
+            topic_key, replaced = choose(self.find_all_of(subject))
+            self.upsert(topic_key, value, evidence_sources, confidence=confidence)
+            for belief_id in replaced:
+                self._by_id[belief_id].status = "SUPERSEDED"
+        return len(replaced)
+
 
 # ─────────────────────────────────────────────────────────────────────
 # Production adapter (delegates to Phase 2 BeliefStore)
@@ -139,62 +174,47 @@ class InMemoryBeliefAdapter:
 class Phase2BeliefAdapter:
     """Delegates to `app.subia.belief.store.get_belief_store()`.
 
-    The Phase 2 store is content-addressable by free text; this
-    adapter wraps it with a topic-key naming scheme so the grounding
-    pipeline can do deterministic lookup/upsert.
+    Beliefs are stored and found by their exact topic key. A failed lookup and
+    a failed save raise: "not found" and "saved" would both be wrong.
     """
 
-    def __init__(self, store=None) -> None:
+    def __init__(self, store: Any = None) -> None:
         if store is None:
             try:
                 from app.subia.belief.store import get_belief_store
                 store = get_belief_store()
             except Exception:
-                store = None
+                logger.warning("grounding: no belief store", exc_info=True)
         self._store = store
 
-    def _project(self, b) -> Optional[GroundedBelief]:
-        if b is None:
-            return None
+    @staticmethod
+    def _project(b: Any) -> GroundedBelief:
+        topic_key, _, value = b.content.partition(" = ")
         return GroundedBelief(
-            belief_id=getattr(b, "belief_id", ""),
-            topic_key=getattr(b, "domain", "") or "",
-            value=(getattr(b, "content", "") or "")[:200],
-            evidence_sources=list(getattr(b, "evidence_sources", []) or []),
-            confidence=float(getattr(b, "confidence", 0.5) or 0.5),
-            status=getattr(b, "belief_status", "ACTIVE"),
-            formed_at=str(getattr(b, "formed_at", "") or ""),
+            belief_id=b.belief_id,
+            topic_key=topic_key,
+            value=value,
+            evidence_sources=list(b.evidence_sources),
+            confidence=b.confidence,
+            status=b.belief_status,
+            formed_at=str(b.formed_at),
         )
 
-    def find(self, topic_key: str) -> Optional[GroundedBelief]:
+    def _found(self, search: str, what: str) -> list[GroundedBelief]:
+        if not what:
+            return []
         if self._store is None:
-            return None
-        try:
-            results = self._store.query_relevant(
-                query=topic_key, domain=topic_key, n=1, min_confidence=0.0,
-            ) or []
-            return self._project(results[0]) if results else None
-        except Exception:
-            return None
+            raise RuntimeError("no belief store")
+        return [self._project(belief) for belief in getattr(self._store, search)(what)]
 
-    def find_by_prefix(self, topic_prefix: str) -> Optional[GroundedBelief]:
-        if self._store is None or not topic_prefix:
-            return None
-        try:
-            # Phase 2 store domain field carries the topic_key; query
-            # by domain prefix (best-effort — Phase 2 query_relevant does
-            # substring matching on free text)
-            results = self._store.query_relevant(
-                query=topic_prefix, domain=None, n=10, min_confidence=0.0,
-            ) or []
-            for r in results:
-                dom = getattr(r, "domain", "") or ""
-                if dom == topic_prefix or dom.startswith(f"{topic_prefix}::"):
-                    if getattr(r, "belief_status", "") == "ACTIVE":
-                        return self._project(r)
-            return None
-        except Exception:
-            return None
+    def find(self, topic_key: str) -> Optional[GroundedBelief]:
+        """The newest active belief under exactly this key."""
+        return next(iter(self._found("find_facts", topic_key)), None)
+
+    def find_all_of(self, subject: str) -> list[GroundedBelief]:
+        """The active beliefs about every figure of a company, of any day,
+        newest first."""
+        return [belief for belief in self._found("find_facts_of", subject) if belief.is_of(subject)]
 
     def upsert(
         self,
@@ -204,25 +224,15 @@ class Phase2BeliefAdapter:
         *,
         confidence: float = 0.7,
     ) -> GroundedBelief:
+        """Save a belief. Raises when it was not stored."""
         if self._store is None:
-            # Fallback to in-memory if Phase 2 store unavailable
-            tmp = InMemoryBeliefAdapter()
-            return tmp.upsert(topic_key, value, evidence_sources,
-                              confidence=confidence)
-        try:
-            b = self._store.add_belief(
-                content=f"{topic_key} = {value}",
-                domain=topic_key,
-                confidence=confidence,
-                evidence_sources=evidence_sources,
-            )
-            return self._project(b)
-        except Exception:
-            tmp = InMemoryBeliefAdapter()
-            return tmp.upsert(topic_key, value, evidence_sources,
-                              confidence=confidence)
+            raise RuntimeError("no belief store")
+        return self._project(self._store.save_fact(
+            topic_key, value, evidence_sources, confidence,
+        ))
 
     def retract(self, belief_id: str, reason: str) -> bool:
+        """Withdraw a belief."""
         if self._store is None:
             return False
         try:
@@ -231,18 +241,19 @@ class Phase2BeliefAdapter:
             return False
 
     def supersede_others(self, topic_key: str, surviving_id: str, reason: str) -> int:
+        """Mark all beliefs under this key but the newest as replaced. That is
+        the surviving one, unless a later one was stored in the meantime."""
         if self._store is None:
             return 0
-        try:
-            results = self._store.query_relevant(
-                query=topic_key, domain=topic_key, n=20, min_confidence=0.0,
-            ) or []
-            n = 0
-            for b in results:
-                bid = getattr(b, "belief_id", "")
-                if bid and bid != surviving_id and getattr(b, "belief_status", "") == "ACTIVE":
-                    if self._store.suspend_belief(bid, reason):
-                        n += 1
-            return n
-        except Exception:
-            return 0
+        return self._store.supersede_facts(topic_key)
+
+    def replace(self, subject: str, choose: Choose, value: str,
+                evidence_sources: list, *, confidence: float = 0.7) -> int:
+        """Save a belief about a company in place of others, while nobody else
+        does. Raises, and changes nothing, when that did not work."""
+        if self._store is None:
+            raise RuntimeError("no belief store")
+        return self._store.replace_facts(
+            subject, lambda facts: choose([
+                belief for belief in map(self._project, facts) if belief.is_of(subject)]),
+            value, evidence_sources, confidence)

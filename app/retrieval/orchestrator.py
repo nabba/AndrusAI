@@ -15,7 +15,7 @@ Usage:
     orch = RetrievalOrchestrator(RetrievalConfig(temporal_enabled=True))
     results = orch.retrieve(
         query="ethics of autonomous AI with Stoic principles",
-        collections=["enterprise_knowledge", "philosophy_humanist"],
+        collections=["episteme_research", "philosophy_humanist"],
         top_k=5,
     )
     for r in results:
@@ -74,6 +74,7 @@ class RetrievalOrchestrator:
         where_filter: dict | None = None,
         min_score: float = 0.25,
         task_id: str | None = None,
+        current_lessons_only: bool = False,
     ) -> list[RetrievalResult]:
         """Retrieve from one or more ChromaDB collections with full pipeline.
 
@@ -95,6 +96,9 @@ class RetrievalOrchestrator:
             threshold) emits a `RETRIEVAL_MISS` LearningGap.  Internal
             callers (Novelty Gate, etc.) should leave this None to avoid
             self-referential emission.
+        current_lessons_only : bool
+            Leave out lessons that were replaced or withdrawn. For what goes
+            into a prompt.
         """
         if not query or not collections:
             if task_id is not None:
@@ -116,7 +120,8 @@ class RetrievalOrchestrator:
             self.config.rerank_top_k_input if self.config.rerank_enabled else top_k
         )
         raw_results = self._parallel_retrieve(
-            sub_queries, collections, n_first_stage, where_filter, min_score
+            sub_queries, collections, n_first_stage, where_filter, min_score,
+            current_lessons_only,
         )
 
         if not raw_results:
@@ -292,6 +297,7 @@ class RetrievalOrchestrator:
             where_filter=(where or None),
             min_score=min_score,
             task_id=task_id,
+            current_lessons_only=True,
         )
 
     # ── Internals ───────────────────────────────────────────────────────
@@ -303,6 +309,7 @@ class RetrievalOrchestrator:
         n: int,
         where_filter: dict | None,
         min_score: float,
+        current_lessons_only: bool = False,
     ) -> list[dict]:
         """Fetch candidates from all (sub_query, collection) pairs in parallel.
 
@@ -316,7 +323,8 @@ class RetrievalOrchestrator:
         for sq in sub_queries:
             for col_name in collections:
                 fut = self._pool.submit(
-                    self._retrieve_one, sq, col_name, n, where_filter, min_score
+                    self._retrieve_one, sq, col_name, n, where_filter, min_score,
+                    current_lessons_only,
                 )
                 futures[fut] = (sq, col_name)
 
@@ -356,15 +364,36 @@ class RetrievalOrchestrator:
         n: int,
         where_filter: dict | None,
         min_score: float,
+        current_lessons_only: bool = False,
     ) -> list[dict]:
-        """Retrieve from a single ChromaDB collection."""
-        try:
+        """Retrieve from a single ChromaDB collection.
+
+        The filter is applied in the search itself, in the library that holds
+        the collection.
+        """
+        from app.memory.library_store import store_for_collection
+
+        def search(n: int) -> list[dict]:
+            library = store_for_collection(collection_name)
+            if library is not None:
+                return [
+                    {
+                        "text": hit["text"],
+                        "score": hit["score"],
+                        "metadata": hit.get("metadata") or {},
+                        "provenance": {"semantic_score": hit["score"]},
+                    }
+                    for hit in getattr(library, "search_all", library.query)(
+                        query, n,
+                        where_filter=where_filter, min_score=min_score,
+                    )
+                ]
+
             from app.memory.chromadb_manager import retrieve_with_metadata
 
-            raw = retrieve_with_metadata(collection_name, query, n=n)
-            if not raw:
-                return []
-
+            raw = retrieve_with_metadata(
+                collection_name, query, n=n, where=where_filter,
+            )
             results = []
             for item in raw:
                 distance = item.get("distance", 1.0)
@@ -378,8 +407,14 @@ class RetrievalOrchestrator:
                     "provenance": {"semantic_score": round(score, 4)},
                 })
             return results
+
+        try:
+            if current_lessons_only:
+                from app.self_improvement.lessons import best_current
+                return best_current(search, n)
+            return search(n)
         except Exception as exc:
-            logger.debug(
+            logger.warning(
                 "retrieval.orchestrator._retrieve_one(%s): %s", collection_name, exc
             )
             return []

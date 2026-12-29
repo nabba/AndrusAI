@@ -60,6 +60,7 @@ async def _process_one_upload(
         existing_files_dir=texts_dir,
         collection=col,
         filename_meta_key="source_file",
+        kb="episteme",
     )
     if dup and not overwrite:
         return {
@@ -68,17 +69,7 @@ async def _process_one_upload(
             "duplicate": dup.as_detail(),
             "chunks_created": 0,
         }
-    if dup and overwrite:
-        try:
-            (texts_dir / dup.existing_filename).unlink(missing_ok=True)
-            if col is not None and hasattr(_get_episteme_store(), "remove_by_source"):
-                await _asyncio_dup.to_thread(
-                    _get_episteme_store().remove_by_source, dup.existing_filename,
-                )
-        except Exception:
-            logger.debug("episteme: pre-overwrite cleanup failed", exc_info=True)
 
-    dest = texts_dir / safe_name
     text = content.decode("utf-8", errors="replace")
 
     if not text.startswith("---"):
@@ -90,10 +81,8 @@ async def _process_one_upload(
         )
         text = frontmatter + text
 
-    dest.write_text(text, encoding="utf-8")
-
     try:
-        # 2026-04-26: ingest_file is a SYNC operation (chunk + embed +
+        # 2026-04-26: ingest_content is a SYNC operation (chunk + embed +
         # ChromaDB write) that for a large research PDF takes 30-90s.
         # Calling it directly from an `async def` handler freezes the
         # asyncio event loop for the whole duration — every OTHER
@@ -102,12 +91,25 @@ async def _process_one_upload(
         # timeout" + cascading "Failed to load" cards across all KBs.
         # Philosophy + fiction handlers already use asyncio.to_thread;
         # this fix brings episteme into line.
-        from app.episteme.ingestion import ingest_file
+        from app.episteme.ingestion import remove_text, save_text
         import asyncio as _asyncio
-        chunks = await _asyncio.to_thread(ingest_file, dest)
+        chunks = await _asyncio.to_thread(save_text, text, safe_name)
     except Exception as e:
         logger.error("Ingestion failed for %s: %s", safe_name, e)
         return {"filename": safe_name, "error": str(e)[:200], "chunks_created": 0}
+
+    # Ingesting replaced the passages of a text with the same name. A copy
+    # under another name goes only now that the new one is stored.
+    if dup and dup.existing_filename != safe_name:
+        try:
+            await _asyncio.to_thread(remove_text, dup.existing_filename)
+        except Exception as e:
+            logger.error("Old copy %s not removed: %s", dup.existing_filename, e)
+            return {
+                "filename": safe_name,
+                "error": f"Stored, but the old copy '{dup.existing_filename}' is still there",
+                "chunks_created": chunks,
+            }
 
     return {
         "filename": safe_name,
@@ -135,13 +137,14 @@ async def upload_texts(
     paper_type, etc.) apply as defaults — files with YAML frontmatter
     override them per-file. Duplicates are refused unless ``overwrite=true``.
     """
+    from app.api.kb_dedup import in_turn
     results = []
     for f in file:
-        result = await _process_one_upload(
+        results.append(await in_turn(
+            "episteme", _process_one_upload,
             f, author, paper_type, domain, epistemic_status, date, title,
             overwrite=overwrite,
-        )
-        results.append(result)
+        ))
 
     total_chunks = sum(r.get("chunks_created", 0) for r in results)
     errors = [r for r in results if "error" in r]
@@ -219,6 +222,7 @@ async def list_texts():
 
 @episteme_router.post("/reingest")
 async def reingest():
+    from app.api.kb_dedup import read_again
     from app.episteme.ingestion import ingest_directory
-    total = ingest_directory()
+    total = await read_again(ingest_directory)
     return {"status": "ok", "total_chunks": total}

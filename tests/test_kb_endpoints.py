@@ -73,17 +73,17 @@ class TestUploadHandlersDoNotBlockLoop:
     Done by static analysis: walk the upload-handler files, find every
     call to a blocking ingestion API (ingest_file, store.add_pattern,
     etc.) inside an async function, and assert the call is wrapped in
-    ``asyncio.to_thread``.
+    ``asyncio.to_thread`` or ``kb_dedup.read_again``, which has threads of
+    its own.
     """
 
     @pytest.mark.parametrize("path,blocking_calls", [
-        ("app/episteme/api.py",      ["ingest_file"]),
+        ("app/episteme/api.py",      ["save_text", "remove_text"]),
         ("app/aesthetics/api.py",    ["add_pattern"]),
         ("app/tensions/api.py",      ["add_tension"]),
         ("app/experiential/api.py",  ["add_entry"]),
-        ("app/api/fiction.py",       ["ingest_book", "ingest_library"]),
-        ("app/philosophy/api.py",    [],  # philosophy uses async wrappers throughout
-                                     ),
+        ("app/api/fiction.py",       ["save_book", "ingest_library"]),
+        ("app/philosophy/api.py",    ["save_text", "remove_text"]),
     ])
     def test_blocking_calls_use_to_thread(self, path, blocking_calls):
         text = (REPO / path).read_text()
@@ -102,8 +102,8 @@ class TestUploadHandlersDoNotBlockLoop:
                                         "logger.")):
                     continue
                 # The actual invocation (e.g. ingest_file(dest)) — must
-                # be wrapped in asyncio.to_thread on the same line.
-                if "(" in stripped and "to_thread" not in stripped:
+                # be wrapped on the same line.
+                if "(" in stripped and not re.search(r"\b(to_thread|read_again)\b", stripped):
                     pytest.fail(
                         f"{path}: blocking call {call_name!r} on line:\n"
                         f"  {stripped}\n"
@@ -116,9 +116,9 @@ class TestUploadHandlersDoNotBlockLoop:
     def test_episteme_upload_uses_to_thread_explicitly(self):
         """The exact line that caused the regression — pin it specifically."""
         text = (REPO / "app" / "episteme" / "api.py").read_text()
-        assert "await _asyncio.to_thread(ingest_file" in text or \
-               "await asyncio.to_thread(ingest_file" in text, (
-            "episteme/api.py:_process_one_upload must wrap ingest_file "
+        assert "await _asyncio.to_thread(save_text" in text or \
+               "await asyncio.to_thread(save_text" in text, (
+            "episteme/api.py:_process_one_upload must wrap save_text "
             "in asyncio.to_thread. Direct sync call freezes the event "
             "loop for the whole 30-90s embed+store and triggers 504s."
         )

@@ -221,11 +221,17 @@ def _promote(record: Any) -> bool:
     Best-effort — partial promotion (index only) is logged but treated
     as failure so the operator can re-trigger manually.
     """
-    record.status = "active"
-    try:
-        from app.self_improvement.integrator import update_record
-        if not update_record(record):
+    def activate(current: Any) -> bool:
+        if current.status not in ("shadow", "active"):    # withdrawn meanwhile
             return False
+        current.status = "active"
+        return True
+
+    try:
+        from app.self_improvement.integrator import change_record
+        if not change_record(record.id, activate):
+            return False
+        record.status = "active"
     except Exception:
         return False
 
@@ -259,29 +265,8 @@ def _set_kb_status(kb: str, record_id: str, new_status: str) -> bool:
         col = getattr(store, "_collection", None)
         if col is None:
             return False
-        existing = col.get(ids=[record_id])
-        if not existing.get("ids"):
-            return False
-        metas = existing.get("metadatas") or [{}]
-        meta = dict(metas[0] or {})
-        meta["status"] = new_status
-        col.update(ids=[record_id], metadatas=[meta])
-        # PROGRAM §56 iter-2 — ledger update so replay preserves the
-        # status change (not just the original add).
-        try:
-            from app.memory.source_ledger import hook_collection_update
-            # ``kb`` here is the canonical KB name passed in by the
-            # caller; collection name is just the record's home.
-            collection_name = getattr(col, "name", "transfer_memory")
-            hook_collection_update(
-                kb, collection_name, [record_id], metadatas=[meta],
-            )
-        except Exception:
-            logger.debug(
-                "transfer_memory.promotion: ledger update hook failed",
-                exc_info=True,
-            )
-        return True
+        from app.memory.library_store import update_labels
+        return bool(update_labels(kb, col, [record_id], {"status": new_status}))
     except Exception:
         logger.debug(
             "transfer_memory.promotion: _set_kb_status(%s, %s) failed",

@@ -764,10 +764,16 @@ def try_command(user_input: str, sender: str, commander) -> str | None:
         except Exception as exc:
             return f"Ingestion error: {str(exc)[:200]}"
 
-    if lower == "kb reset":
+    if lower in ("kb reset", "kb reset confirm"):
         try:
             from app.knowledge_base.vectorstore import KnowledgeStore
             store = KnowledgeStore()
+            if lower == "kb reset":
+                return (
+                    f"This deletes all {len(store.list_documents())} documents "
+                    "from the knowledge base and cannot be undone. "
+                    "Send 'kb reset confirm' to do it."
+                )
             store.reset()
             return "Knowledge base has been reset."
         except Exception as exc:

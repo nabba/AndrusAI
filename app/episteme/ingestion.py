@@ -91,7 +91,12 @@ def chunk_text(
         if chunk:
             chunks.append((chunk, start))
 
-        start = max(start + 1, end - overlap_chars)
+        if end >= len(text):
+            break
+        # Step back for the overlap, but not to where this passage began: that
+        # would cut nearly the same passage again.
+        overlap_start = end - overlap_chars
+        start = overlap_start if overlap_start > start else end
 
     return chunks
 
@@ -112,35 +117,42 @@ def ingest_file(
     store: EpistemeStore | None = None,
 ) -> int:
     """Ingest a single .md file into the episteme vector store."""
+    return ingest_content(
+        filepath.read_text(encoding="utf-8"), filepath.name, store)
+
+
+def ingest_content(
+    content: str,
+    filename: str,
+    store: EpistemeStore | None = None,
+) -> int:
+    """Ingest the content of a .md file, with its frontmatter if it has any."""
     if store is None:
         store = get_store()
 
-    logger.info("Episteme ingestion: processing %s", filepath.name)
+    logger.info("Episteme ingestion: processing %s", filename)
 
-    content = filepath.read_text(encoding="utf-8")
     if not content.strip():
-        logger.warning("Skipping empty file: %s", filepath.name)
+        logger.warning("Skipping empty file: %s", filename)
         return 0
 
     metadata, body = extract_frontmatter(content)
 
     base_meta = {
-        "source_file": filepath.name,
+        "source_file": filename,
         "author": str(metadata.get("author", "Unknown")),
         "paper_type": str(metadata.get("paper_type", "unknown")),
         "domain": str(metadata.get("domain", "general")),
         "epistemic_status": str(metadata.get("epistemic_status", "theoretical")),
         "date": str(metadata.get("date", "")),
         "title": str(metadata.get("title",
-                     filepath.stem.replace("_", " ").replace("-", " ").title())),
+                     Path(filename).stem.replace("_", " ").replace("-", " ").title())),
     }
 
     raw_chunks = chunk_text(body)
     if not raw_chunks:
-        logger.warning("No chunks produced from: %s", filepath.name)
+        logger.warning("No chunks produced from: %s", filename)
         return 0
-
-    store.remove_by_source(filepath.name)
 
     chunks = []
     metadatas = []
@@ -150,10 +162,12 @@ def ingest_file(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    added = store.add_documents(chunks=chunks, metadatas=metadatas)
+    added = store.replace_source(
+        filename, chunks=chunks, metadatas=metadatas,
+    )
     logger.info(
         "  -> %d chunks from %s (%s, %s)",
-        added, filepath.name, base_meta["author"], base_meta["paper_type"],
+        added, filename, base_meta["author"], base_meta["paper_type"],
     )
     return added
 
@@ -190,8 +204,6 @@ def ingest_text(
     if not raw_chunks:
         return 0
 
-    store.remove_by_source(filename)
-
     chunks = []
     metadatas = []
     for chunk_content, char_position in raw_chunks:
@@ -200,7 +212,33 @@ def ingest_text(
         chunks.append(chunk_content)
         metadatas.append(chunk_meta)
 
-    return store.add_documents(chunks=chunks, metadatas=metadatas)
+    return store.replace_source(filename, chunks=chunks, metadatas=metadatas)
+
+
+def save_text(text: str, filename: str) -> int:
+    """Store a text's passages and its file. Call it in ``text_turn``.
+
+    Raises ``NothingToStore`` if there is no passage to store.
+    """
+    from app.memory.library_store import NothingToStore, saved_file
+
+    with saved_file(Path(config.TEXTS_DIR) / filename, text):
+        added = ingest_content(text, filename)
+        if not added:
+            raise NothingToStore
+    return added
+
+
+def remove_text(filename: str) -> int:
+    """Remove a text's passages and then its file. Call it in ``text_turn``.
+
+    A file left behind would bring the text back when the folder is read again.
+    """
+    from app.memory.library_store import remove_file
+
+    removed = get_store().remove_by_source(filename)
+    remove_file(Path(config.TEXTS_DIR), filename)
+    return removed
 
 
 def ingest_directory(
@@ -215,10 +253,14 @@ def ingest_directory(
 
     directory.mkdir(parents=True, exist_ok=True)
 
+    from app.memory.library_store import text_turn
+
     total = 0
     for filepath in sorted(directory.glob("*.md")):
         try:
-            total += ingest_file(filepath, store)
+            with text_turn("episteme"):
+                if filepath.exists():  # not deleted while this one waited
+                    total += ingest_file(filepath, store)
         except Exception as e:
             logger.error("Failed to ingest %s: %s", filepath.name, e)
 

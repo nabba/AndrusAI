@@ -32,12 +32,16 @@ checks work even when filenames change.
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import hashlib
 import logging
+from collections.abc import Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +90,68 @@ class DuplicateMatch:
         }
 
 
+# ── One upload at a time ──────────────────────────────────────────────────
+
+_T = TypeVar("_T")
+# One for each library that takes uploads, so none of them waits for a thread.
+_WRITERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="kb-write")
+
+
+async def in_turn(
+    library: str, work: Callable[..., Coroutine[Any, Any, _T]], *args: Any, **kwargs: Any,
+) -> _T:
+    """Do ``work`` in the library's ``library_store.text_turn``, which the queue
+    pollers and re-reading a folder take too. Waits without blocking others.
+
+    A request that is cancelled while it waits does nothing. Once begun, the
+    work is finished: a thread that is storing a text cannot be stopped, and
+    must not go on in the turn of the next one. So it has an event loop of its
+    own, which goes on when the request, or the whole gateway, is stopped.
+    """
+    from app.memory.library_store import text_turn
+
+    turn = text_turn(library)
+    # Asked for again and again, not waited for in a thread: that thread would
+    # still take the turn after its request was cancelled, and never return it.
+    while not turn.acquire(blocking=False):
+        await asyncio.sleep(0.05)
+
+    context = contextvars.copy_context()
+    try:
+        done = _WRITERS.submit(
+            context.run, lambda: asyncio.run(work(*args, **kwargs)))
+    except BaseException:     # the program is ending
+        turn.release()
+        raise
+    done.add_done_callback(lambda _: turn.release())
+    return await asyncio.wrap_future(done)
+
+
+_READERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="kb-read-again")
+
+
+async def read_again(work: Callable[..., _T], *args: Any) -> _T:
+    """Read a folder again with ``work``, which waits for its turn for each text.
+
+    It waits in threads of its own. In the usual ones, enough of them waiting
+    would leave none for the upload whose turn it is.
+    """
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _READERS, lambda: context.run(work, *args))
+
+
 # ── Duplicate lookup ──────────────────────────────────────────────────────
+
+def _labels_of_one(collection: Any, kb: str, where: dict) -> dict | None:
+    """The labels of a passage that matches ``where``. None if there is none."""
+    if kb:
+        from app.memory.library_store import matching_rows
+        rows = matching_rows(kb, collection, where)
+        return next((labels for _, labels in rows.values()), None)
+    found = collection.get(where=where, limit=1, include=["metadatas"])
+    return (found["metadatas"][0] or {}) if found.get("metadatas") else None
+
 
 def find_duplicate(
     *,
@@ -95,6 +160,7 @@ def find_duplicate(
     existing_files_dir: Path | None = None,
     collection: Any = None,
     filename_meta_key: str = "source_file",
+    kb: str = "",
 ) -> DuplicateMatch | None:
     """Look for an existing document that matches the upload.
 
@@ -112,6 +178,9 @@ def find_duplicate(
         filename_meta_key: which metadata key holds the source filename
             in this collection's chunks. KB store uses "source",
             most others use "source_file".
+        kb: the library that the collection belongs to. With it, the documents
+            are those that there are once the library has what a worker process
+            has changed.
 
     Returns a DuplicateMatch when an existing copy is found, else None.
     Errors during lookup are caught and treated as "no duplicate" —
@@ -153,13 +222,8 @@ def find_duplicate(
     if collection is not None:
         try:
             # Filename match — first lookup
-            res = collection.get(
-                where={filename_meta_key: new_filename},
-                limit=1, include=["metadatas"],
-            )
-            metas = res.get("metadatas") or []
-            if metas:
-                m = metas[0] or {}
+            m = _labels_of_one(collection, kb, {filename_meta_key: new_filename})
+            if m is not None:
                 return DuplicateMatch(
                     matched_by="filename",
                     existing_filename=str(m.get(filename_meta_key, new_filename)),
@@ -179,13 +243,8 @@ def find_duplicate(
             # Content-hash match — catches renames (only works for
             # documents ingested after this module landed; older
             # chunks don't have content_hash in metadata).
-            res = collection.get(
-                where={"content_hash": new_hash},
-                limit=1, include=["metadatas"],
-            )
-            metas = res.get("metadatas") or []
-            if metas:
-                m = metas[0] or {}
+            m = _labels_of_one(collection, kb, {"content_hash": new_hash})
+            if m is not None:
                 return DuplicateMatch(
                     matched_by="content_hash",
                     existing_filename=str(

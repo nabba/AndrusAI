@@ -415,12 +415,13 @@ class TestMetadataEnrichment:
 
     def test_artifact_title_rejection(self):
         """Titles starting with ![], ```, ::: etc must be rejected."""
-        src = inspect.getsource(
-            __import__("app.fiction_inspiration", fromlist=["ingest_book"]).ingest_book
-        )
-        assert "_artifact_starts" in src
-        assert "![" in src
-        assert "```" in src or "`" in src
+        from app.fiction_inspiration import _stored_title
+        book = Path("Foundation_Edge_-_Isaac_Asimov.md")
+        for artifact in ("![](a.jpg)", "[Contents]", "```{=html}", "::: {.cover}",
+                         "<div>", "http://example.org", "Cover", "a\\b"):
+            assert _stored_title(book, {"title": artifact}) == "Foundation Edge"
+        assert _stored_title(book, {"title": "Foundation's Edge"}) == "Foundation's Edge"
+        assert _stored_title(book, {}) == "Foundation Edge"
 
     def test_filename_fallback_for_bad_title(self):
         """When title is an artifact, filename-derived title should be used."""

@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
+from app.memory.library_store import new_entry_id
+
 logger = logging.getLogger(__name__)
 
 _DETECTION_PROMPT = """You are analyzing two text passages for genuine intellectual tension or contradiction.
@@ -125,7 +127,7 @@ def detect_and_store(
     try:
         from app.tensions.vectorstore import get_store
         store = get_store()
-        tension_id = f"ten_{now.strftime('%Y%m%d_%H%M%S')}_{detected_by}"
+        tension_id = new_entry_id("ten", detected_by)
         return store.add_tension(full_text, metadata, tension_id)
     except Exception as exc:
         logger.debug("tension storage failed: %s", exc)

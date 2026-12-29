@@ -30,14 +30,14 @@ IMMUTABLE — infrastructure-level module.
 
 from __future__ import annotations
 
-import hashlib
+import importlib
 import json
 import logging
 import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from app.self_improvement.types import (
     SkillDraft, SkillRecord, NoveltyDecision,
@@ -219,6 +219,19 @@ def _write_to_kb(kb: str, record: SkillRecord) -> bool:
         return False
 
 
+def _remove_from_kb(kb: str, record_id: str) -> None:
+    """Remove the passage of a lesson that did not get into the index. No search
+    shows it, but the novelty check would take the lesson for known."""
+    from app.memory.library_store import delete_passages
+
+    try:
+        store = importlib.import_module(f"app.{kb}.vectorstore").get_store()
+        delete_passages(kb, store._collection, lambda: [record_id])
+    except Exception:
+        logger.warning("integrate: the passage of %s stays in %s without its entry "
+                       "in the index", record_id, kb, exc_info=True)
+
+
 # ── Provenance store ─────────────────────────────────────────────────────────
 
 # Lightweight SkillRecord index kept in ChromaDB so we can enumerate all
@@ -261,9 +274,8 @@ def _persist_record(record: SkillRecord) -> bool:
             "kb": record.kb, "status": record.status,
             "topic": record.topic[:200], "created_at": record.created_at,
         }
-        from app.memory.chromadb_manager import embed
-        col.upsert(ids=[record.id], documents=[doc], metadatas=[meta],
-                    embeddings=[embed(doc)])
+        from app.memory.library_store import put_entry
+        put_entry("memory", col, record.id, doc, meta)
         return True
     except Exception:
         logger.debug("_persist_record failed", exc_info=True)
@@ -271,25 +283,50 @@ def _persist_record(record: SkillRecord) -> bool:
 
 
 def load_record(record_id: str) -> Optional[SkillRecord]:
+    """The lesson as it is now, also if the last change to it is the work of a
+    worker process and still on the way to the index."""
+    from app.memory.library_store import rows_now
+
     col = _get_records_collection()
     if col is None:
         return None
     try:
-        r = col.get(ids=[record_id])
-        if not r.get("ids"):
-            return None
-        d = json.loads(r["documents"][0])
-        return SkillRecord(
-            id=d["id"], topic=d["topic"], content_markdown="",
-            kb=d["kb"], status=d["status"],
-            superseded_by=d.get("superseded_by", ""),
-            usage_count=int(d.get("usage_count", 0)),
-            last_used_at=d.get("last_used_at", ""),
-            provenance=d.get("provenance", {}),
-            created_at=d.get("created_at", ""),
-        )
+        rows = rows_now("memory", col, [record_id])
     except Exception:
+        logger.debug("load_record failed", exc_info=True)
         return None
+    return _record_from_doc(rows[record_id][0]) if record_id in rows else None
+
+
+def change_record(record_id: str, change: Callable[[SkillRecord], Optional[bool]]) -> bool:
+    """Load a lesson, change it and save it, with no other change in between.
+
+    That would be lost: a count of its uses must not make a lesson active again
+    that was withdrawn meanwhile. ``change`` can return False to leave it.
+    """
+    from app.memory.library_store import library_lock
+
+    with library_lock("memory"):
+        record = load_record(record_id)
+        if record is None or change(record) is False:
+            return False
+        return _persist_record(record)
+
+
+def lesson_statuses(record_ids: list[str]) -> dict[str, str]:
+    """The status of each lesson that the index has.
+
+    It is the one that counts. The passage of a lesson keeps the status it was
+    stored with when the lesson is replaced or withdrawn. That can be the work
+    of a worker process, and still be on the way to the index.
+    """
+    from app.memory.library_store import rows_now
+
+    col = _get_records_collection()
+    if col is None or not record_ids:
+        return {}
+    return {record_id: labels.get("status", "") for record_id, (_, labels)
+            in rows_now("memory", col, record_ids).items()}
 
 
 def list_records(
@@ -301,33 +338,25 @@ def list_records(
     col = _get_records_collection()
     if col is None:
         return []
+    from app.memory.library_store import matching_ids, rows_now
+
     try:
         where: dict = {"status": status}
         if kb:
             where = {"$and": [{"status": status}, {"kb": kb}]}
-        r = col.get(where=where, limit=limit)
-        out: list[SkillRecord] = []
-        for doc in r.get("documents", []):
-            try:
-                d = json.loads(doc)
-                out.append(SkillRecord(
-                    id=d["id"], topic=d["topic"], content_markdown=d.get("content_markdown", ""),
-                    kb=d["kb"], status=d["status"],
-                    superseded_by=d.get("superseded_by", ""),
-                    usage_count=int(d.get("usage_count", 0)),
-                    last_used_at=d.get("last_used_at", ""),
-                    provenance=d.get("provenance", {}),
-                    created_at=d.get("created_at", ""),
-                    requires_mode=d.get("requires_mode", ""),
-                    requires_tier=d.get("requires_tier", ""),
-                    fallback_for_mode=d.get("fallback_for_mode", ""),
-                    requires_tools=d.get("requires_tools", []),
-                ))
-            except Exception:
-                continue
-        return out
+        ids = matching_ids("memory", col, where)[:limit]
+        return [record for text, _ in rows_now("memory", col, ids).values()
+                if (record := _record_from_doc(text)) is not None]
     except Exception:
         return []
+
+
+def _supersede(record: SkillRecord, by: str) -> bool:
+    """Mark a lesson that is in use as replaced. For `change_record`."""
+    if record.status != "active":
+        return False
+    record.status, record.superseded_by = "superseded", by
+    return True
 
 
 def _record_from_doc(doc: str) -> Optional[SkillRecord]:
@@ -362,6 +391,9 @@ def search_skills_scored(query: str, n: int = 6) -> list[tuple[SkillRecord, floa
     nearest skills regardless of how irrelevant they actually are
     (the May 2026 weather-vs-forest contamination incident).
 
+    Only lessons that may be used in an answer: the active ones, without those
+    of transfer memory (see `app.self_improvement.lessons`).
+
     Falls back to `list_records()` (with distance 0.0) when the collection
     is a stub without `.query()` support, matching the prior `search_skills`
     behaviour during unit tests.
@@ -369,29 +401,39 @@ def search_skills_scored(query: str, n: int = 6) -> list[tuple[SkillRecord, floa
     col = _get_records_collection()
     if col is None:
         return []
+
+    def usable(found: list[tuple[SkillRecord, float]]) -> list[tuple[SkillRecord, float]]:
+        # What a worker process changed can still be on the way to the index.
+        statuses = lesson_statuses([rec.id for rec, _ in found])
+        return [(rec, distance) for rec, distance in found
+                if statuses.get(rec.id) == "active"
+                and not rec.provenance.get("transfer_scope")]
+
     try:
         if hasattr(col, "query"):
             from app.memory.chromadb_manager import embed
-            res = col.query(
-                query_embeddings=[embed(query)],
-                n_results=n,
-                include=["documents", "distances"],
-            )
-            docs = res.get("documents", [[]])[0]
-            dists = res.get("distances", [[]])[0]
-            if not dists:
-                dists = [0.0] * len(docs)
-        else:
-            return [(r, 0.0) for r in list_records(limit=n)]
+            vector, asked = embed(query), n
+            while True:
+                res = col.query(
+                    query_embeddings=[vector],
+                    n_results=asked,
+                    where={"status": "active"},
+                    include=["documents", "distances"],
+                )
+                docs = res.get("documents", [[]])[0]
+                dists = res.get("distances", [[]])[0] or [0.0] * len(docs)
+                kept = usable([(rec, float(dist)) for doc, dist in zip(docs, dists)
+                               if (rec := _record_from_doc(doc)) is not None])
+                if len(kept) >= n or len(docs) < asked:
+                    return kept[:n]
+                asked *= 2      # those that are not for use took the places
     except Exception:
-        return [(r, 0.0) for r in list_records(limit=n)]
-
-    out: list[tuple[SkillRecord, float]] = []
-    for doc, dist in zip(docs, dists):
-        rec = _record_from_doc(doc)
-        if rec is not None:
-            out.append((rec, float(dist)))
-    return out
+        logger.debug("search_skills_scored failed", exc_info=True)
+    try:
+        return usable([(rec, 0.0) for rec in list_records()])[:n]
+    except Exception:
+        logger.warning("Lessons are left out, their index cannot be read", exc_info=True)
+        return []
 
 
 def search_skills(query: str, n: int = 6) -> list[SkillRecord]:
@@ -420,10 +462,10 @@ def integrate(
     Workflow:
         1. Novelty check on content — reject if COVERED.
         2. Classify destination KB (honors draft.proposed_kb if valid).
-        3. Allocate a stable ID from (kb, topic, created_at).
-        4. Write content to the chosen KB.
-        5. Mark supersession on any old records the draft replaces.
-        6. Persist SkillRecord to the index.
+        3. Allocate an ID of its own.
+        4. Write content to the chosen KB. No search shows it yet.
+        5. Persist SkillRecord to the index. From here on it is found.
+        6. Mark supersession on any old records the draft replaces.
         7. Mark the originating gap as RESOLVED_NEW.
 
     Args:
@@ -479,12 +521,9 @@ def integrate(
     # 2. Classify KB destination
     kb = classify_kb(draft)
 
-    # 3. Allocate deterministic ID
+    # 3. Allocate an ID. Two lessons on one topic can come in the same second.
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    digest = hashlib.sha256(
-        f"{kb}::{draft.topic.lower().strip()}::{now}".encode()
-    ).hexdigest()[:16]
-    record_id = f"skill_{kb}_{digest}"
+    record_id = f"skill_{kb}_{uuid.uuid4().hex[:16]}"
 
     provenance: dict = {
         "gap_id": draft.created_from_gap,
@@ -516,19 +555,18 @@ def integrate(
         logger.warning(f"integrate: write_to_kb[{kb}] failed for '{draft.topic}'")
         return None
 
-    # 5. Mark supersession on old records
+    # 5. Persist to index
+    if not _persist_record(record):
+        logger.warning(f"integrate: '{draft.topic}' could not be added to the index")
+        _remove_from_kb(kb, record_id)
+        return None
+
+    # 6. Mark supersession on old records
     for old_id in draft.supersedes:
         try:
-            old = load_record(old_id)
-            if old and old.status == "active":
-                old.status = "superseded"
-                old.superseded_by = record_id
-                _persist_record(old)
+            change_record(old_id, lambda old: _supersede(old, record_id))
         except Exception:
             logger.debug(f"integrate: supersede({old_id}) failed", exc_info=True)
-
-    # 6. Persist to index
-    _persist_record(record)
 
     # 7. Close the originating gap
     if draft.created_from_gap:

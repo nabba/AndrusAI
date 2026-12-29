@@ -302,7 +302,8 @@ def run_consolidation_cycle(
         {kbs: [per-kb summary], total_proposals, auto_merged}
     """
     try:
-        from app.self_improvement.integrator import list_records, update_record, KB_CHOICES
+        from app.self_improvement.integrator import (
+            KB_CHOICES, _supersede, change_record, list_records)
     except Exception:
         return {"error": "integrator unavailable"}
 
@@ -372,10 +373,8 @@ def run_consolidation_cycle(
                     merged = 0
                     for r in others:
                         try:
-                            r.status = "superseded"
-                            r.superseded_by = canonical.id
-                            update_record(r)
-                            merged += 1
+                            merged += change_record(
+                                r.id, lambda old: _supersede(old, canonical.id))
                         except Exception:
                             logger.debug(f"consolidate: supersede {r.id} failed",
                                          exc_info=True)

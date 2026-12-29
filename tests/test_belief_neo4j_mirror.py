@@ -9,8 +9,12 @@ so the SQL path is exercised in-memory.
 
 from __future__ import annotations
 
+import itertools
+import re
 import sys
+import time
 from unittest.mock import MagicMock, patch
+from collections.abc import Callable
 from contextlib import contextmanager
 
 import pytest
@@ -127,6 +131,193 @@ class TestMirrorBelief:
 
 
 # ═════════════════════════════════════════════════════════════════════════
+# A status that comes late
+# ═════════════════════════════════════════════════════════════════════════
+
+class _Graph:
+    """The beliefs in Neo4j, for the few queries that are sent to it. A second
+    node of ``b-1`` is ``b-1 again``."""
+
+    def __init__(self) -> None:
+        self.nodes: dict[str, dict] = {}
+        self.written_at: dict[str, str] = {}
+        self.clock: Callable[[], str] = lambda: str(time.perf_counter_ns())
+
+    def __enter__(self) -> "_Graph":
+        return self
+
+    def __exit__(self, *_: object) -> bool:
+        return False
+
+    def session(self) -> "_Graph":
+        return self
+
+    def run(self, cypher: str, params: dict | None = None) -> list[dict]:
+        if cypher.startswith("MATCH"):
+            return [{"id": name.split()[0], "status": node.get("belief_status"),
+                     "written_at": self.written_at.get(name)}
+                    for name, node in self.nodes.items()]
+        if "old_id" in params:
+            for key in params.values():
+                self.nodes.setdefault(key, {})
+            return []
+        self.nodes.setdefault(params["belief_id"], {})
+        now = self.clock()
+        for name in self.nodes:
+            if name.split()[0] == params["belief_id"]:
+                self._write(name, cypher, params, now)
+        return []
+
+    def _write(self, name: str, cypher: str, params: dict, now: str) -> None:
+        node = self.nodes[name]
+        if "seen" in params:
+            locked, _, rest = cypher.partition(
+                "WITH b WHERE (coalesce(toString(b.last_synced_at), '') + ' ' + "
+                "coalesce(b.belief_status, '')) IN $seen")
+            assert "SET b.belief_id = $belief_id" in locked and "b.last_synced_at =" in rest
+            state = f"{self.written_at.get(name, '')} {node.get('belief_status', '')}"
+            if state not in params["seen"]:
+                return
+            cypher = rest
+        self.written_at[name] = now
+        always, _, unless = cypher.partition("WITH b WHERE")
+        if unless:
+            assert "NOT coalesce(b.belief_status, '') IN $stays" in unless
+            assert "b.last_synced_at = datetime()" in always       # locks the node first
+            if node.get("belief_status", "") in params["stays"]:
+                cypher = always
+        for field in re.findall(r"(?:SET |, )b\.(\w+) = \$\1\b", cypher):
+            node[field] = params[field]
+
+
+@pytest.fixture
+def graph() -> _Graph:
+    from app.subia.belief import neo4j_mirror
+
+    neo4j_mirror._reset_for_tests()
+    beliefs = _Graph()
+    with patch.object(neo4j_mirror, "_get_driver", return_value=beliefs), \
+         patch.object(neo4j_mirror, "is_available", return_value=True):
+        yield beliefs
+    neo4j_mirror._reset_for_tests()
+
+
+class TestAStatusThatComesLate:
+    @pytest.mark.parametrize("statuses,last", [
+        (("ACTIVE", "SUPERSEDED"), "SUPERSEDED"),
+        (("ACTIVE", "RETRACTED"), "RETRACTED"),
+        (("SUSPENDED", "SUPERSEDED"), "SUPERSEDED"),
+        (("ACTIVE", "SUPERSEDED", "RETRACTED"), "RETRACTED"),
+        (("ACTIVE", "SUSPENDED", "RETRACTED"), "RETRACTED"),
+    ])
+    def test_a_replaced_belief_never_becomes_active_again(self, graph, statuses, last):
+        from app.subia.belief import neo4j_mirror
+
+        for order in itertools.permutations(statuses):
+            graph.nodes.clear()
+            for status in order:
+                assert neo4j_mirror.mirror_belief("b-1", domain="d", belief_status=status)
+            assert graph.nodes["b-1"]["belief_status"] == last, order
+
+    def test_a_suspended_belief_can_become_active_again(self, graph):
+        from app.subia.belief import neo4j_mirror
+
+        for status in ("ACTIVE", "SUSPENDED", "ACTIVE"):
+            neo4j_mirror.mirror_belief("b-1", belief_status=status)
+            assert graph.nodes["b-1"]["belief_status"] == status
+
+    def test_what_is_written_late_is_only_kept_from_the_status(self, graph):
+        from app.subia.belief import neo4j_mirror
+
+        neo4j_mirror.mirror_belief("b-1", belief_status="SUPERSEDED")
+        neo4j_mirror.mirror_belief("b-1", domain="d", confidence=0.9, belief_status="ACTIVE")
+        assert graph.nodes["b-1"] == {
+            "belief_status": "SUPERSEDED", "domain": "d", "confidence": 0.9}
+
+    def _reconcile(self, in_postgres: dict[str, str]) -> dict[str, int]:
+        from app.memory import belief_outbox
+
+        rows = [{"belief_id": key, "domain": "d", "confidence": 0.9, "belief_status": status,
+                 "formed_at": None} for key, status in in_postgres.items()]
+        with patch.object(belief_outbox, "_fetch_all_postgres_beliefs", return_value=rows):
+            return belief_outbox.reconcile_belief_outbox()
+
+    def test_the_reconciler_corrects_a_status(self, graph):
+        """The write of a status failed, or the node only stands for an edge."""
+        from app.subia.belief import neo4j_mirror
+
+        for key in ("replaced", "same", "suspended"):
+            neo4j_mirror.mirror_belief(key, domain="d", belief_status="ACTIVE")
+        neo4j_mirror.mirror_supersession("replaced", "stub")
+        in_postgres = {"replaced": "SUPERSEDED", "same": "ACTIVE", "suspended": "SUSPENDED",
+                       "stub": "ACTIVE", "missing": "RETRACTED"}
+
+        assert self._reconcile(in_postgres)["synced"] == 4
+        assert {key: node["belief_status"] for key, node in graph.nodes.items()} == in_postgres
+        assert self._reconcile(in_postgres)["synced"] == 0
+
+    @pytest.mark.parametrize("wrong", ["RETRACTED", "SUPERSEDED"])
+    def test_the_reconciler_goes_by_postgres(self, graph, wrong):
+        """Neo4j says that it was withdrawn, and in Postgres that never happened."""
+        from app.subia.belief import neo4j_mirror
+
+        neo4j_mirror.mirror_belief("b-1", belief_status=wrong)
+        assert self._reconcile({"b-1": "ACTIVE"})["synced"] == 1
+        assert graph.nodes["b-1"]["belief_status"] == "ACTIVE"
+        assert self._reconcile({"b-1": "ACTIVE"})["synced"] == 0
+
+    @pytest.mark.parametrize("again", ["ACTIVE", "SUPERSEDED", None])
+    @pytest.mark.parametrize("status", ["ACTIVE", "SUPERSEDED", "RETRACTED"])
+    @pytest.mark.parametrize("first", ["b-1", "b-1 again"])
+    def test_the_reconciler_corrects_each_node_of_a_belief(self, graph, status, again, first):
+        """Two writers made one each, and both were last written in the same moment."""
+        twins = {"b-1": {"belief_status": status}, "b-1 again": {"belief_status": again} if again else {}}
+        graph.nodes = dict(sorted(twins.items(), key=lambda twin: twin[0] != first))
+        graph.written_at = dict.fromkeys(twins, "now")
+        self._reconcile({"b-1": status})
+        assert {node["belief_status"] for node in graph.nodes.values()} == {status}
+        assert self._reconcile({"b-1": status})["synced"] == 0
+
+    def test_the_reconciler_leaves_a_change_in_the_moment_of_the_last_one(self, graph):
+        from app.memory import belief_outbox
+        from app.subia.belief import neo4j_mirror
+
+        def read_before_a_change() -> list[dict]:
+            neo4j_mirror.mirror_belief("b-1", belief_status="RETRACTED")
+            return [{"belief_id": "b-1", "belief_status": "ACTIVE"}]
+
+        graph.clock = lambda: "now"
+        neo4j_mirror.mirror_belief("b-1", belief_status="SUSPENDED")
+        with patch.object(belief_outbox, "_fetch_all_postgres_beliefs",
+                          side_effect=read_before_a_change):
+            assert belief_outbox.reconcile_belief_outbox()["failed"] == 0
+        assert graph.nodes["b-1"]["belief_status"] == "RETRACTED"
+
+    @pytest.mark.parametrize("before,read,then", [
+        (before, read, then) for before in (None, "ACTIVE", "SUSPENDED", "SUPERSEDED", "RETRACTED")
+        for read, then in (("ACTIVE", "SUSPENDED"), ("SUSPENDED", "ACTIVE"), ("ACTIVE", "SUPERSEDED"),
+                           ("ACTIVE", "RETRACTED"), ("SUPERSEDED", "RETRACTED"))])
+    def test_the_reconciler_leaves_what_was_written_since_it_read(self, graph, before, read, then):
+        """Whatever Neo4j said before, a change that comes in between stays."""
+        from app.memory import belief_outbox
+        from app.subia.belief import neo4j_mirror
+
+        def read_before_a_change() -> list[dict]:
+            neo4j_mirror.mirror_belief("b-1", belief_status=then)
+            return [{"belief_id": "b-1", "belief_status": read}]
+
+        if before:
+            neo4j_mirror.mirror_belief("b-1", belief_status=before)
+        with patch.object(belief_outbox, "_fetch_all_postgres_beliefs",
+                          side_effect=read_before_a_change):
+            assert belief_outbox.reconcile_belief_outbox()["failed"] == 0
+        after = graph.nodes["b-1"]["belief_status"]
+        assert after == then or after == before     # never what was read too early
+        self._reconcile({"b-1": then})
+        assert graph.nodes["b-1"]["belief_status"] == then
+
+
+# ═════════════════════════════════════════════════════════════════════════
 # mirror_supersession
 # ═════════════════════════════════════════════════════════════════════════
 
@@ -219,7 +410,9 @@ class TestBeliefStoreMirrorWiring:
 
         store = BeliefStore()
         belief = Belief(content="x", domain="world_model", confidence=0.6)
-        with patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as m:
+        with patch("app.control_plane.db.execute",
+                   return_value=[{"belief_id": belief.belief_id}]), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as m:
             store._persist_belief(belief)
         m.assert_called_once()
         kwargs = m.call_args.kwargs
@@ -233,15 +426,30 @@ class TestBeliefStoreMirrorWiring:
 
         store = BeliefStore()
         belief = Belief(content="x", domain="world_model", confidence=0.6)
-        with patch("app.subia.belief.neo4j_mirror.mirror_belief",
-                   side_effect=RuntimeError("neo4j down")):
+        with patch("app.control_plane.db.execute",
+                   return_value=[{"belief_id": belief.belief_id}]), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief",
+                   side_effect=RuntimeError("neo4j down")) as m:
             store._persist_belief(belief)  # must not raise
+        m.assert_called_once()
+
+    @pytest.mark.parametrize("answer", [None, []])
+    def test_a_belief_that_was_not_stored_is_not_mirrored(self, answer):
+        """The database did not answer, or it refused the belief."""
+        from app.subia.belief.store import BeliefStore, Belief
+
+        with patch("app.control_plane.db.execute", return_value=answer), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief") as m:
+            BeliefStore()._persist_belief(
+                Belief(content="x", domain="world_model", confidence=0.6))
+        m.assert_not_called()
 
     def test_retract_belief_writes_status_and_supersession(self):
         from app.subia.belief.store import BeliefStore
 
         store = BeliefStore()
-        with patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as mb, \
+        with patch("app.control_plane.db.execute", return_value=[{"belief_id": "old"}]), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as mb, \
              patch("app.subia.belief.neo4j_mirror.mirror_supersession", return_value=True) as ms:
             update = store.retract_belief("old", "stale", replacement_id="new")
 
@@ -253,10 +461,23 @@ class TestBeliefStoreMirrorWiring:
         from app.subia.belief.store import BeliefStore
 
         store = BeliefStore()
-        with patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as mb, \
+        with patch("app.control_plane.db.execute", return_value=[{"belief_id": "old"}]), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief", return_value=True) as mb, \
              patch("app.subia.belief.neo4j_mirror.mirror_supersession", return_value=True) as ms:
             store.retract_belief("old", "stale")
         mb.assert_called_once()
+        ms.assert_not_called()
+
+    @pytest.mark.parametrize("answer", [None, []])
+    def test_a_retraction_that_was_not_stored_is_not_mirrored(self, answer):
+        """The database did not answer, or there is no such belief."""
+        from app.subia.belief.store import BeliefStore
+
+        with patch("app.control_plane.db.execute", return_value=answer), \
+             patch("app.subia.belief.neo4j_mirror.mirror_belief") as mb, \
+             patch("app.subia.belief.neo4j_mirror.mirror_supersession") as ms:
+            assert BeliefStore().retract_belief("old", "stale", replacement_id="new") is None
+        mb.assert_not_called()
         ms.assert_not_called()
 
     def test_get_supersession_chain_delegates_to_mirror(self):

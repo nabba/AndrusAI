@@ -144,27 +144,45 @@ def _walk_neo4j(start_id: str, steps: int) -> list:
 
 
 def _fiction_search(query: str) -> list:
-    return _chromadb_query("fiction_inspiration", query, n=3)
+    """Search the fiction library in the collection it uses."""
+    try:
+        from app.fiction_inspiration import (
+            FICTION_COLLECTION_NAME,
+            LITERATURE_COLLECTION_NAME,
+        )
+        from app.memory.chromadb_manager import get_client
+        stored = {collection.name for collection in get_client().list_collections()}
+    except Exception:
+        logger.warning("reverie: fiction search failed", exc_info=True)
+        return []
+    # The library prefers the new name and falls back on the old one.
+    for name in (LITERATURE_COLLECTION_NAME, FICTION_COLLECTION_NAME):
+        if name in stored:
+            return _chromadb_query(name, query, n=3)
+    return []
 
 
 def _philosophical_search(query: str) -> list:
-    return _chromadb_query("philosophy_texts", query, n=3)
-
-
-def _chromadb_query(collection: str, query: str, *, n: int) -> list:
     if not query:
         return []
     try:
-        from app.memory.chromadb_manager import get_client
-        client = get_client()
-        if client is None:
-            return []
-        coll = client.get_or_create_collection(collection)
-        res = coll.query(query_texts=[query[:500]], n_results=n) or {}
-        docs = (res.get("documents") or [[]])[0]
-        return [{"text": d} for d in docs if d]
+        from app.philosophy.vectorstore import get_store
+        return [{"text": hit["text"]} for hit in get_store().query(query[:500], n_results=3)]
     except Exception:
-        logger.debug("reverie: chroma query %s failed", collection, exc_info=True)
+        logger.warning("reverie: philosophy search failed", exc_info=True)
+        return []
+
+
+def _chromadb_query(collection: str, query: str, *, n: int) -> list:
+    """Search a collection of the main memory store, embedding the query with
+    the same model the stored texts were embedded with."""
+    if not query:
+        return []
+    try:
+        from app.memory.chromadb_manager import retrieve
+        return [{"text": text} for text in retrieve(collection, query[:500], n) if text]
+    except Exception:
+        logger.warning("reverie: chroma query %s failed", collection, exc_info=True)
         return []
 
 
