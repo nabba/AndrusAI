@@ -429,7 +429,8 @@ def figures_of(
         return [(amount, replace(figure, is_sure=is_sure))
                 for amount, figure in zip(amounts_in(text), figures)]
     asked_about = [asked_for.figure] if asked_for else [
-        figure for sentence in sentences_of(question or "") for _, figure in _figures_inside(sentence)]
+        replace(figure, day="".join(sentence.days[:1]))
+        for sentence in sentences_of(question or "") for _, figure in _figures_inside(sentence)]
     return _glimpses(text, asked_about[0] if len(asked_about) == 1 else None, question or "")
 
 
@@ -456,9 +457,8 @@ def _with_question(
 
 
 def _figures_inside(sentence: Sentence) -> list[tuple[re.Match, Figure]]:
-    """The figures that a sentence names, however it goes on: "€5 million in 2023,
-    up from the year before" is of 2023."""
-    found = [(match, figure_said(match, sentence.days[:1]))
+    """The figures that a sentence names, however it goes on. Of which day is not said."""
+    found = [(match, figure_said(match, []))
              for match in _FIGURE_INSIDE.finditer(sentence.outline)]
     return [(match, said.figure) for match, said in found if said and said.figure.subject]
 
@@ -483,7 +483,12 @@ def _glimpses(
             beside = ([place for place in values if match.end() <= place < stop]
                       or [place for place in values if start <= place < match.start()][::-1])
             if beside:
-                seen[beside[0]] = replace(figure, day=figure.day or day_asked or now, is_sure=False)
+                # "€5 million in 2023, after €4 million the year before": of 2023.
+                before, after = (sentence.outline.count("~", 0, end) for end in (
+                    max([0, *(place for place in places if place < beside[0])]),
+                    min([len(sentence.outline), *(place for place in places if place > beside[0])])))
+                days = sentence.days[before:after][:1] or sentence.days[:before][-1:]
+                seen[beside[0]] = replace(figure, day="".join(days) or day_asked or now, is_sure=False)
             start = match.end()
         found += [(amount, seen.get(place) or (guess if place in values else None))
                   for amount, place in zip(sentence.amounts, places)]

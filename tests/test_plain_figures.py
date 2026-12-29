@@ -320,7 +320,8 @@ def test_a_wrong_figure_in_other_words_ends_in_a_question(pipeline, draft, quest
 
 
 @pytest.mark.parametrize("rest", [
-    ", up 3% from the year before", ", compared with €9 a year earlier", " because of weak demand"])
+    ", up 3% from the year before", ", compared with €9 a year earlier", " because of weak demand",
+    " and €9 in 2022"])
 def test_a_comparison_with_another_year_does_not_hide_a_wrong_figure(pipeline, rest):
     pipeline.observe_user_message("Actually, the revenue of Tallink in 2023 was €771 million.")
 
@@ -343,10 +344,32 @@ def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
 
 
 @pytest.mark.parametrize("draft", [
+    "It is €0.65. Nordea share price is €0.595.", "It is €0.65, not €0.595.",
+    "It is €0.65. The Tallink net profit was €0.595 in Q3 2024."])
+def test_the_known_amount_as_another_figure_does_not_excuse_a_wrong_one(pipeline, draft):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+
+    asks = pipeline.check_egress(draft, user_message="What is the Tallink share price today?")
+    assert asks.decision == ASK
+
+
+@pytest.mark.parametrize("said, value_of", [
+    ("the Porsche share price was €85", {}), ("the Porsche AG share price was €85", {"ag": "€85"}),
+    ("the share price of Porsche SE was €60", {"se": "€60"})])
+def test_a_name_that_the_answer_gives_to_two_companies_is_unclear(pipeline, said, value_of):
+    before = f"The Porsche AG share price was €80 on {DAY}. The Porsche SE share price was €65 on {DAY}."
+    learned = pipeline.observe_user_message(f"Actually, {said} on {DAY}.", prior_response=before)
+
+    assert bool(learned.not_saved) == (not value_of)
+    assert {key.split("::")[-1]: value for key, value in _verified(pipeline).items()} == value_of
+
+
+@pytest.mark.parametrize("draft", [
     "The Tallink share price fell by €0.02 today.", "The Tallink share price is up €0.02.",
     "The Tallink share price rose from €0.58 to €0.595.", "The Tallink share price is €0.595, not €0.65.",
     "The Tallink share price isn't €0.65 but €0.595.", "The Tallink share price of €0.65 I gave was wrong.",
-    "The Tallink share price is €0.595. It also pays a dividend of €0.06."])
+    "The Tallink share price is €0.595. It also pays a dividend of €0.06.",
+    "The Tallink share price is €0.595, after €0.65 last year."])
 @pytest.mark.parametrize("question", ["", "What is the Tallink share price today?"])
 def test_a_change_or_a_withdrawn_figure_is_no_claim(pipeline, draft, question):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")

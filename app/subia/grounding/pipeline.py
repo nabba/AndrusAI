@@ -117,21 +117,22 @@ class GroundingPipeline:
                             c.attributed_date = asked
             verdicts = []
             is_unchecked = False
-            for c in claims:
+            decided = [
+                decide_for_claim(c, belief_adapter=self.beliefs, source_registry=self.registry)
+                for c in claims]
+            given = [
+                v.backing_belief for v in decided if v.backing_belief
+                and same_amount(v.claim.normalized_value, v.backing_belief.value)]
+            for c, verdict in zip(claims, decided):
                 needs_backing = (
                     c.is_high_stakes() or not self.config.only_high_stakes)
-                verdict = decide_for_claim(
-                    c, belief_adapter=self.beliefs,
-                    source_registry=self.registry,
-                )
                 # A figure "in 2022", or one that is just given, needs no
                 # backing. It must not go against what the user has said it is.
                 contradicts = (
                     verdict.may_contradict or verdict.decision == GroundingDecision.BLOCK)
-                if contradicts and c.is_asked:
+                if c.is_asked and verdict.backing_belief in given:
                     # An answer that gives the known value can give others, too.
-                    contradicts = not any(
-                        same_amount(other.normalized_value, verdict.backing_belief.value) for other in claims)
+                    contradicts = False
                 if needs_backing or contradicts:
                     verdicts.append(verdict)
                 elif verdict.is_unchecked:

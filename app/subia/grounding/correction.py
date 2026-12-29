@@ -22,8 +22,8 @@ from typing import Optional
 from .belief_adapter import BeliefAdapter, GroundedBelief
 from .claims import (
     AMOUNT, DOT_IN_A_SENTENCE, HARMLESS, IS, SAID_BY, SOURCE, SOURCE_URLS, SUBJECT, ClaimKind,
-    FactualClaim, Figure, Said, date_phrase, figure_said, figures_of, sentences_of,
-    without_marks, _DAY, _NAME, _NO_NAME, _topic_hint_for)
+    FactualClaim, Figure, Said, date_phrase, figure_said, figures_of, is_one_company,
+    sentences_of, without_marks, _DAY, _NAME, _NO_NAME, _topic_hint_for)
 from .notation import (
     CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written, far_apart,
     is_negative, split_days, today, whole_amount)
@@ -187,6 +187,8 @@ def _figure_corrected(message: str, prior_response: str) -> Optional[Figure]:
     fits = [one for one in before if figure.can_be(one[1])]
     if len(fits) > 1:
         fits = [one for one in fits if one[1].day == figure.day]
+    if not is_one_company(one.form for _, one in fits):
+        return None         # "Porsche", after an answer about the AG and the SE
     if len(fits) == 1:
         given, other = fits[0]
         # "Tallink's share price is €0.595", after one of 2022. And two values of
