@@ -118,19 +118,19 @@ class Figure:
     is_sure: bool = True    # False for "€0.65 adjusted": it may be another figure
 
 
-# "Core" and "organic" with a capital are names: "Core Scientific".
-_LESS_COMMON = (r"projected|budgeted|preliminary|provisional|restated|pro[\s-]forma|recurring|annuali[sz]ed"
-                r"|like-for-like|statutory|standalone|non-gaap|implied|indicative|theoretical|trailing"
-                r"|(?-i:planned|core|organic)")
+# With a capital these can be part of a name: "Core Scientific".
+_LESS_COMMON = (r"(?:projected|planned|budgeted|preliminary|provisional|restated|recurring|organic"
+                r"|annuali[sz]ed|statutory|core|standalone|implied|indicative|theoretical|trailing"
+                r"|pro[\s-]forma|non-gaap|like-for-like|weighted|median|minimum|maximum|diluted"
+                r"|underlying|comparable|normali[sz]ed|attributable)")
 # With what is joined to them: "split-adjusted", "non-operating".
 _QUALIFIER = (r"(?:[^\W\d_]+-)*"
               r"(?:net|gross|operating|adjusted|unadjusted|(?:pre|post|before|after)-tax|average|highest|lowest"
-              r"|weighted|median|minimum|maximum|intraday|pre-market|after-hours|diluted"
-              r"|underlying|comparable|normali[sz]ed|attributable"
-              r"|record|opening|target|estimated|expected|forecast|consensus"
-              rf"|quarterly|annual|yearly|monthly|{_LESS_COMMON})")
+              r"|intraday|pre-market|after-hours|record|opening|target|estimated|expected|forecast|consensus"
+              rf"|quarterly|annual|yearly|monthly|(?-i:{_LESS_COMMON}))")
 _IS_QUALIFIER = re.compile(_QUALIFIER, re.IGNORECASE)
-_KIND_IN_BRACKETS = re.compile(rf"\(\s*({_QUALIFIER})\s*\)", re.IGNORECASE)
+_WITH_A_CAPITAL = re.compile(rf"\b(?!(?-i:[a-z])){_LESS_COMMON}\b", re.IGNORECASE)
+_KIND_IN_BRACKETS = re.compile(rf"\(\s*({_QUALIFIER}|{_LESS_COMMON})\s*\)", re.IGNORECASE)
 # Between a qualifier and its figure these change nothing: "adjusted closing price".
 _PASSED_OVER = frozenset("closing current latest last historical real actual correct"
                          " right old new consolidated total reported final recorded"
@@ -326,35 +326,39 @@ def _just_after(text: str, position: int) -> str:
 def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
     """Topic and measure of every topic word, and the text around it. Twice, with
     another measure, where a qualifier can stand further back than is read."""
-    text = re.sub(r"\([^()]*\)", " ", _KIND_IN_BRACKETS.sub(r" \1 ", text or ""))
+    text = re.sub(r"\([^()]*\)", " ", _KIND_IN_BRACKETS.sub(
+        lambda kind: f" {kind[1].lower()} ", text or ""))
     for pattern, topic in _TOPIC_HINTS:
         for match in pattern.finditer(text):
             before = _just_before(text, match.start())
             detail = _QUALIFIER_AFTER.match(text, match.end())
-            qualifiers, all_read = _qualifiers_before(before)
+            after = _just_after(text, (detail or match).end())
+            whose = _name(before, after, False) if _WITH_A_CAPITAL.search(before) else ""
+            qualifiers, all_read = _qualifiers_before(before, whose.split("_"))
             for unread in [""] if all_read else ["", "unread"]:
                 measure = " ".join((
                     unread, *qualifiers,
                     "" if topic == "share_price" else match[0],
                     detail[1] if detail else ""))
-                yield (topic, "_".join(measure.lower().split()),
-                       before, _just_after(text, (detail or match).end()))
+                yield topic, "_".join(measure.lower().split()), before, after
 
 
-def _qualifiers_before(before: str) -> tuple[list[str], bool]:
+def _qualifiers_before(before: str, whose: list[str]) -> tuple[list[str], bool]:
     """The qualifiers of the figure that follows, also with a company or a word
     like "closing" in between: "adjusted Tallink closing share price". And
-    whether that is all of them."""
+    whether that is all of them. The words of ``whose`` name the company."""
     found: list[str] = []
     typed_small = 0     # a company can be, but not two words: "annual report shows"
     before = re.sub(r"\bpro\s+forma\b", "pro-forma", before, flags=re.IGNORECASE)
     *earlier, clause = re.split(r"[.,;:!?()]\s|\n", before)
     for word in reversed(re.findall(r"[^\s/]+", clause)):
         word = re.sub(r"^\W+(?=\w)|(?<=\w)\W+$", "", word)      # "(adjusted)"
-        plain = re.sub(r"['’]s?$", "", word).lower()
+        plain = re.sub(r"['’]s?$", "", word)
+        if plain.lower() not in whose or not _WITH_A_CAPITAL.fullmatch(plain):
+            plain = plain.lower()
         if _IS_QUALIFIER.fullmatch(plain):
             found.insert(0, plain)
-        elif plain in _PASSED_OVER or plain in _COMPANY_WORDS:
+        elif plain.lower() in _PASSED_OVER or plain.lower() in _COMPANY_WORDS:
             continue
         elif _NOT_A_NAME.fullmatch(plain) or typed_small and not word[0].isupper():
             break
@@ -416,6 +420,8 @@ def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str
             break
         name += [*joining, word]
         joining = []
+    if all(_WITH_A_CAPITAL.fullmatch(word) for word in name):
+        name = []       # "Preliminary net profit"
     if not name and loose:
         typed = [word for word in words if word.lower() not in _COMPANY_WORDS][:1]
         name = [word for word in typed if not _NOT_A_NAME.fullmatch(word)]
@@ -1036,7 +1042,7 @@ def _before_the_next_figure(text: str) -> str:
     """The text up to "average share price of Nordea"."""
     words = text[:min((found.start() for pattern in (*(hint for hint, _ in _TOPIC_HINTS), _FIGURES)
                        if (found := pattern.search(text))), default=None)].split()
-    while words and _IS_QUALIFIER.fullmatch(words[-1]):
+    while words and _IS_QUALIFIER.fullmatch(words[-1].lower()):
         words.pop()
     return " ".join(words)
 

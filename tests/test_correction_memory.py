@@ -550,6 +550,32 @@ def test_a_profit_that_leaves_something_out_is_another(beliefs, pipeline, kind, 
     assert pipeline().check_egress(form.format(kind)).decision == GroundingDecision.ESCALATE
 
 
+@pytest.mark.parametrize("name", ["Core Scientific", "Organic Valley", "Planned Systems", "Acme Core"])
+def test_a_company_named_like_a_kind_has_one_key(beliefs, pipeline, name):
+    said = f"{name} share price was €80 on April 14, 2022."
+    _teach(pipeline, said, "actually it's €90")
+    for same in (said, f"The share price of {name} was €80 on April 14, 2022.",
+                 f"{name}'s share price was €80 on April 14, 2022."):
+        assert pipeline().check_egress(same).decision == GroundingDecision.BLOCK, same
+
+
+@pytest.mark.parametrize("kind", ["Core", "Preliminary", "Underlying", "Pro forma", "Adjusted"])
+def test_a_kind_at_the_start_of_a_sentence_is_no_name(beliefs, pipeline, kind):
+    _teach(pipeline, "Tallink net profit was €10 million in Q3 2024.", "actually it was €12 million")
+    said = f"{kind} net profit of Tallink was €10 million in Q3 2024."
+    assert pipeline().check_egress(said).decision == GroundingDecision.ESCALATE
+
+    _teach(pipeline, said, "actually it was €9 million")
+    assert pipeline().check_egress(
+        "Tallink net profit was €12 million in Q3 2024.").decision == GroundingDecision.ALLOW
+    assert pipeline().check_egress(said).decision == GroundingDecision.BLOCK
+
+
+def test_a_kind_alone_names_no_company(beliefs, pipeline):
+    _teach(pipeline, "Preliminary net profit was €10 million in Q3 2024.", "actually it was €12 million")
+    assert _values(beliefs) == []
+
+
 @pytest.mark.parametrize("rest", [
     "and is expected to rise", "as expected", "better than expected", "in line with consensus",
     "opening the way for growth", "and underlying demand was strong",
