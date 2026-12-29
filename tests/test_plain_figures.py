@@ -667,9 +667,25 @@ def test_a_fuller_form_is_of_the_company_when_a_shorter_one_is_unclear(pipeline)
     "Tallink goes for", "Tallink shares change hands at", "Tallink shares are selling for", "Shares hover at",
     "Yahoo Finance has it at", "You can buy it for", "Buyers pay", "The quote reads"])
 def test_a_second_present_price_is_asked_about_whatever_its_verb(pipeline, said):
+    _check_second_price(pipeline, said)
+
+
+@pytest.mark.parametrize("said", [
+    "It is certainly", "It is in fact", "In fact, it is", "Clearly it is", "It is, of course,", "It is as expected",
+    "It is by now", "It is once again", "The price is no doubt", "Tallink shares also trade at", "The stock again costs",
+    "Tallink's certainly at", "That's", "I can confirm it is", "On Nasdaq Baltic it is", "The exact price is",
+    "The company's share price is", "Correction: it is", "That makes it", "The shares rose. They cost"])
+def test_a_second_present_price_is_asked_about_whatever_stands_around_it(pipeline, said):
+    _check_second_price(pipeline, said)
+
+
+def _check_second_price(pipeline, said):
     question = "What is the Tallink share price today?"
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
     for draft in f"{said} €0.65. Tallink shares trade at €0.595.", f"It is €0.595. {said} €0.65.":
+        assert pipeline.check_egress(draft, user_message=question).decision == ASK, draft
+    for joined in "; ", ", and ", " but ", " – ":
+        draft = f"It is €0.595{joined}the price is certainly €0.65."
         assert pipeline.check_egress(draft, user_message=question).decision == ASK, draft
     assert pipeline.check_egress(
         f"{said} €0.595. Tallink shares trade at €0.595.", user_message=question).skipped
@@ -679,7 +695,11 @@ def test_a_second_present_price_is_asked_about_whatever_its_verb(pipeline, said)
     "It opens at €0.58.", "It peaks at €0.61.", "It was priced at €0.58 before.", "It is projected at €0.80.",
     "It is aiming for €0.80.", "It has a low of €0.57.", "It pays €0.06 a year.", "It asks for €5 million.",
     "Its bonds trade at €98.", "Tallink is known for €45 cruises.", "Support sits at €0.57.",
-    "Viking Line is priced at €19.", "A cabin goes for €45."])
+    "Viking Line is priced at €19.", "A cabin goes for €45.", "It is worth €450 million.", "It is €0.02 up.",
+    "It is certainly paying €0.06.", "It is €0.595 instead of €0.65.", "It is €0.02 cheaper than last week.",
+    "Tallink's dividend is €0.06 per share.", "Its tickets are popular. They cost €45.", "With tax it is €0.72.",
+    "Tallink cruises are €45.", "The dividend is certainly €0.06.", "That is €5.95 in total.",
+    "Tallink's rival is at €19.", "This is due to €5 million in costs.", "Analysts say it is worth €0.80."])
 def test_another_amount_beside_the_right_price_is_left_alone(pipeline, other):
     pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
     for draft in f"It is €0.595. {other}", f"{other} Tallink shares trade at €0.595.":
