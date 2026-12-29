@@ -681,7 +681,7 @@ _AVERAGE = (r"(?:^|[^\w\s]\s*|\d\s+|\b(?:on|as|at|in|is|was|are|were|being|using
 _NOT_OF_A_NOUN = (
     r"\b(?!\s+(?!(?:for|on|of|in|at|by|as|per|to|from|during|over|since|after|before|until"
     r"|and|or|but|while|when|with|basis|terms|(?:(?!(?:and|or|but)\b)[\w’'-]+\s+){0,2}"
-    r"(?:figure|price|value|one|quote)s?|clos(?:e|ing)"
+    r"(?:(?:figure|price|value|one|quote)s?|data|numbers)|clos(?:e|ing)"
     r"|it|this|them|these|those|the\s+(?:price|figure|value)s?"
     r"|(?:up|down)(?:wards?)?|\w+ly)\b)\w)")
 _SAID_ALONE = (r"\b(?:[^\W\d_]+-){0,3}(?:(?:un)?adjusted|(?:pre|post|before|after)-tax"
@@ -734,6 +734,10 @@ _CHANGED_IT = re.compile(
 _FIGURES = re.compile(
     r"\b(?:(?:share|stock)\s+)?(?:prices|price|figures?|numbers|values?|results?|data|quotes?|shares)\b",
     re.IGNORECASE)
+# "According to Nordea's data" says where the figure is from.
+_AS_A_SOURCE = re.compile(
+    r"\b(?:according\s+to|from|per|by|via|based\s+on|using|citing|sources?:?|in|with|on|at)\s+"
+    r"(?:[^\s,;:()]+\s+){0,4}$", re.IGNORECASE)
 # At the start of a sentence these are no company: "Quoted prices are adjusted".
 _NO_COMPANY = re.compile(
     r"(?:\w+(?:ed|ly)|both|such|most|many|some|any|several|other|earlier|previous|prior|past|older"
@@ -761,8 +765,9 @@ def _names_the_figure(figure: Figure, form: str, text: str) -> Optional[bool]:
 
 def _whose_figures(text: str) -> set[str]:
     """The companies of "Nordea's figures" and "the prices of Nordea"."""
-    return {_whose(_just_before(text, figures.start()), _just_after(text, figures.end()))
-            for figures in _FIGURES.finditer(text)} - {""}
+    return {_whose(before, _just_after(text, figures.end()))
+            for figures in _FIGURES.finditer(text)
+            if not _AS_A_SOURCE.search(before := _just_before(text, figures.start()))} - {""}
 
 
 def _whose(before: str, after: str) -> str:
@@ -832,8 +837,8 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
 
 def _before_the_next_figure(text: str) -> str:
     """The text up to "average share price of Nordea"."""
-    words = text[:min(found.start() for pattern, _ in _TOPIC_HINTS
-                      if (found := pattern.search(text)))].split()
+    words = text[:min((found.start() for pattern in (*(hint for hint, _ in _TOPIC_HINTS), _FIGURES)
+                       if (found := pattern.search(text))), default=None)].split()
     while words and _IS_QUALIFIER.fullmatch(words[-1]):
         words.pop()
     return " ".join(words)
@@ -877,7 +882,7 @@ def _is_said_of_another_kind(figure: Figure, _form: str, sentence: str) -> bool:
 def _is_of_another_kind(figure: Figure, text: str) -> bool:
     """Whether what a text says of a figure makes it another one: "adjusted"."""
     denied = [_A_KIND.search(kind[0])[0].lower() for kind in _NOT_THAT_KIND.finditer(text)]
-    if any(kind in re.split("[_ -]", kind_of) for kind in denied for kind_of in _kinds(figure.measure)):
+    if any(_is_called(figure, kind) for kind in denied):
         return True
     text = _NOT_THAT_KIND.sub(" ", text)
     said = {(kind["alone"] or kind["named"]).lower() for kind in _CALLED_THAT.finditer(text)}
@@ -888,16 +893,17 @@ def _is_of_another_kind(figure: Figure, text: str) -> bool:
     # "Which is the adjusted share price".
     said |= {kind for topic, measure, _, _ in _mentions(text) if topic == figure.topic
              for kind in _kinds(measure) if _A_KIND.fullmatch(kind)}
-    return any(f"_{kind}_" not in f"_{figure.measure}_"
-               and not any(_is_same_kind(kind, known) for known in _kinds(figure.measure))
-               for kind in said)
+    return not all(_is_called(figure, kind) for kind in said)
 
 
-def _is_same_kind(one: str, other: str) -> bool:
-    """Whether "adjusted" can repeat "split-adjusted"; "dividend-adjusted" can not."""
-    *first, one = one.split("-")
-    *second, other = other.split("-")
-    return one == other and (not first or not second or first == second)
+def _is_called(figure: Figure, kind: str) -> bool:
+    """Whether a figure is of that kind by its name. "Adjusted" can repeat
+    "split-adjusted"; "dividend-adjusted" can not."""
+    if f"_{'_'.join(kind.split())}_" in f"_{figure.measure}_":
+        return True
+    *before, last = kind.split("-")
+    return any(last == known[-1] and (not before or not known[:-1] or before == known[:-1])
+               for known in (word.split("-") for word in _kinds(figure.measure)))
 
 
 @lru_cache(maxsize=16)

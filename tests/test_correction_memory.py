@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import random
 import sqlite3
 import threading
 import time
@@ -257,8 +258,11 @@ def test_what_is_said_twice_or_of_the_next_figure_does_not_matter(beliefs, pipel
         _teach(pipeline, said.format("€0.65"), "actually it's €0.595")
         assert pipeline().check_egress(said.format("€0.65")).decision == GroundingDecision.BLOCK
         assert pipeline().check_egress(said.format("€0.595")).decision == GroundingDecision.ALLOW
-    other = "Tallink split-adjusted share price was €0.65 (dividend-adjusted) on April 14, 2022."
-    assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE
+    split = "Tallink split-adjusted share price was €0.65{} on April 14, 2022.{}"
+    for other in (split.format(" (dividend-adjusted)", ""), split.format(" (not adjusted)", ""),
+                  split.format("", " The prices are not split-adjusted.")):
+        assert pipeline().check_egress(other).decision == GroundingDecision.ESCALATE
+        assert "NOT SAVED" in _teach(pipeline, other, "actually it's €0.60")[0]
 
     pipeline().observe_user_message(CORRECTION, prior_response=SAID)
     both = SAID + " Tallink net profit was €10 million in Q3 2024."
@@ -290,6 +294,34 @@ def test_another_sentence_can_say_what_kind_of_price_it_is(beliefs, pipeline, no
 
     for said in SAID, CORRECT:
         assert pipeline().check_egress(note.format(said)).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("source, same", [
+    ("according to Nordea's data", True), ("from Nordea's figures", True),
+    ("based on Nordea's adjusted data", False), ("in Nordea's split-adjusted figures", False),
+])
+def test_where_a_price_is_from_does_not_make_it_another_companys(beliefs, pipeline, source, same):
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+    said = f"Tallink share price was €0.65 {source} on April 14, 2022."
+
+    decision = pipeline().check_egress(said).decision
+
+    assert decision == (GroundingDecision.BLOCK if same else GroundingDecision.ESCALATE)
+    assert ("NOT SAVED" in _teach(pipeline, said, "actually it's €0.60")[0]) != same
+
+
+def test_no_answer_makes_the_check_fail(beliefs, pipeline):
+    """A check that fails lets the answer through."""
+    words = ("Tallink's Nordea Nordea's the it is are not adjusted split-adjusted average net opening"
+             " estimated price prices figures data profit according to from of by and which if"
+             " ( ) , ; . – 5% Co. AS").split() + ["share price", "based on", "on average"]
+    chosen = random.Random(5)
+    pipeline().observe_user_message(CORRECTION, prior_response=SAID)
+    checks = pipeline()
+    for _ in range(600):
+        said = " ".join([SAID.rstrip("."), *chosen.choices(words, k=chosen.randint(1, 8))])
+        result = checks.check_egress(said)
+        assert result.decision in (GroundingDecision.BLOCK, GroundingDecision.ESCALATE), said
 
 
 @pytest.mark.parametrize("note", [
