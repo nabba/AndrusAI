@@ -1616,7 +1616,9 @@ the next turn).
 
 - `claims.py` — deterministic extractor for high-stakes facts
   (numeric+date OR numeric+source), and which figure each amount is:
-  topic, measure, company and day.
+  topic, measure, company and day. That is read from plain sentences
+  only: a few shapes with one company, one figure, one amount and at
+  most one day. Any other sentence makes the claim unclear.
 - `notation.py` — reads days and amounts however they are written
   ("14.04.2022", "€787 million").
 - `source_registry.py` — authoritative URL map by topic
@@ -1636,8 +1638,8 @@ the next turn).
   that price was X", "use Tallinn Stock Exchange". Synchronously
   upserts ACTIVE belief with confidence=0.9, supersedes contradicting
   beliefs, registers source URLs, appends to narrative audit. When it
-  is unclear which figure is corrected, nothing is stored and the audit
-  says "NOT SAVED".
+  is unclear which figure is corrected, nothing is stored. The audit
+  and the reply to the user say so.
 - `pipeline.py` — public orchestrator with feature flag + adapter
   injection + topic enrichment from user_message.
 
@@ -1650,8 +1652,9 @@ the next turn).
 
 Single-line bridge: `app/subia/connections/grounding_chat_bridge.py`.
 Off by default; activation via `SUBIA_GROUNDING_ENABLED=1`. Failure
-mode: any pipeline error falls through to original draft with logged
-warning — chat path keeps working unchanged.
+mode: any pipeline error falls through to the original draft with a
+logged warning. If it gives an amount of money, a line before it says
+that its figures were not checked.
 
 **Downstream consumer — Transfer Insight Layer (memory Layer 12).**
 Whenever `correction.persist()` upserts a belief or registers a
@@ -1843,8 +1846,10 @@ handler:
 - `ground_response(response, *, user_message="")` — re-checks the
   draft response against verified beliefs, rewrites if necessary.
 
-Both are defensive wrappers that never raise. Failure → original
-text passes through with a debug log.
+Both are defensive wrappers that never raise, and both have to be
+called in the task that handles the message. The reply says so when a
+correction was not saved, or when the check of its figures failed
+("Not saved: …", "Not checked: …"). A failure is logged as a warning.
 
 ### Introspection chat bridge (self-knowledge at the chat surface)
 

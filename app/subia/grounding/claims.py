@@ -279,12 +279,13 @@ class Figure:
 
     def completed(self, other: Figure) -> Figure:
         """With what the other says, where this one says nothing."""
+        is_fuller = self.subject == other.subject and len(other.form) > len(self.form)
         return replace(
             self, topic=self.topic or other.topic,
             measure=self.measure if self.topic else other.measure,
             subject=self.subject or other.subject, day=self.day or other.day,
             form=full_form([self.form, other.form]) if self.subject in ("", other.subject) else self.form,
-            called=self.called or other.called)
+            called=other.called if is_fuller else self.called or other.called)
 
 
 class Said(NamedTuple):
@@ -420,7 +421,8 @@ def _with_question(
     """What a sentence says, completed from the question that it answers."""
     figure, is_now = said.figure, said.is_now
     if asked and alone and figure.can_be(asked.figure):
-        if said.per_share and not asked.figure.measure.endswith("per_share"):
+        if (said.per_share and asked.figure.topic != "share_price"
+                and not asked.figure.measure.endswith("per_share")):
             return None
         figure, is_now = figure.completed(asked.figure), is_now or asked.is_now
     elif not figure.day and question and days_in(question):

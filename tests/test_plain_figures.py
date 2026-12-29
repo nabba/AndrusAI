@@ -98,6 +98,31 @@ def test_a_plain_answer_to_a_plain_question_is_decided(pipeline, question, answe
         assert pipeline.check_egress(answer.format(value), user_message=question).decision == decision
 
 
+def test_a_price_per_share_is_a_share_price(pipeline):
+    pipeline.observe_user_message("Actually, it was €0.595.", prior_response=SAID)
+    question = "What was the share price of Tallink on April 14, 2022?"
+
+    for value, decision in ("€0.65", BLOCK), ("€0.595", ALLOW):
+        assert pipeline.check_egress(
+            f"It was {value} per share.", user_message=question).decision == decision
+    assert pipeline.check_egress(
+        "It was €0.595 per share.", user_message="What was Tallink's net profit in Q3 2024?").decision == ASK
+
+
+def test_a_reply_names_the_company_that_the_question_means(pipeline):
+    price = "{} share price was {} on April 14, 2022."
+    for name, value in ("Porsche AG", "€85"), ("Porsche SE", "€65"):
+        pipeline.observe_user_message(
+            f"Actually, it was {value}.", prior_response=price.format(name, "€70"))
+
+    refused = pipeline.check_egress(
+        price.format("Porsche", "€65"), user_message="What was the Porsche AG share price on April 14, 2022?")
+    assert refused.decision == BLOCK and "Porsche AG's share price" in refused.text
+
+    assert not pipeline.observe_user_message("Actually it was €90.", prior_response=refused.text).not_saved
+    assert sorted(_verified(pipeline).values()) == ["€65", "€90"]
+
+
 # ── Everything else is unclear, however it is worded ─────────────────
 
 def _verified_figures() -> list[tuple[str, str, str]]:

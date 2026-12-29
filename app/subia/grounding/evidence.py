@@ -48,6 +48,9 @@ def topic_key_for(claim: FactualClaim) -> str:
     ``share_price@tallink::2022-04-14``. Parts that are not known are left
     out. Falls back to ``general_fact::<hash-of-text>`` if no topic hint.
     However the day is written, the same day gives the same key.
+
+    There are no beliefs under older keys: before these, saving a correction
+    called a method that the belief store did not have, so none was ever kept.
     """
     if claim.topic_hint:
         day = day_of(claim)
