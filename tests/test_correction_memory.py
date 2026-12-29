@@ -513,6 +513,62 @@ def test_a_company_can_be_known_from_another_figure(either_pipeline, known):
         GroundingDecision.BLOCK if saved else GroundingDecision.ALLOW)
 
 
+def test_a_price_keeps_the_company_known_from_another_figure(either_pipeline):
+    profit = "Porsche {} net profit was €10 million in Q3 2024."
+    _teach(either_pipeline, profit.format("AG"), "actually it was €12 million")
+    _teach(either_pipeline, PRICE.format("Porsche", "€80"), "actually it's €85")
+    _teach(either_pipeline, profit.format("SE"), "actually it was €14 million")
+
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche AG", "€85")).decision == GroundingDecision.ALLOW
+    assert either_pipeline().check_egress(
+        PRICE.format("Porsche SE", "€85")).decision == GroundingDecision.ESCALATE
+
+
+@pytest.mark.parametrize("known", [["AG"], ["", "AG"]])
+@pytest.mark.parametrize("before", ["find_all_of", "upsert", "move", "supersede_others"])
+@pytest.mark.parametrize("time", [1, 2, 3])
+def test_what_turns_unclear_while_it_is_saved_replaces_nothing(
+        either_pipeline, monkeypatch, known, before, time):
+    """Another session stores "Porsche SE" before one of the steps."""
+    for form in known:
+        _teach(either_pipeline, PRICE.format(f"Porsche {form}".strip(), "€80"),
+               "actually it's €85")
+    audit: list = []
+    one, calls = either_pipeline(audit), []
+    step = getattr(one.beliefs, before)
+
+    def interrupted(*what: Any, **how: Any) -> Any:
+        calls.append(what)
+        if len(calls) == time:
+            _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
+        return step(*what, **how)
+
+    monkeypatch.setattr(one.beliefs, before, interrupted)
+    one.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
+
+    refused = "NOT SAVED" in audit[0][0]
+    of_ag = [belief.value for belief in either_pipeline().beliefs.find_all_of("porsche")
+             if belief.form == "ag"]
+    assert of_ag == (["€85"] if refused else ["€71"])
+    assert len(calls) < time or either_pipeline().check_egress(
+        PRICE.format("Porsche SE", "€65")).decision == GroundingDecision.ALLOW
+
+
+def test_what_was_replaced_by_a_value_that_is_taken_back_counts_again(either_pipeline):
+    beliefs, key = either_pipeline().beliefs, "share_price@porsche::2022-04-14::ag"
+    for value in "€80", "€85", "€90":
+        newest = beliefs.upsert(key, value, [], confidence=0.9)
+        beliefs.supersede_others(key, newest.belief_id, reason="user_correction")
+
+    assert beliefs.take_back(newest.belief_id)
+    assert [belief.value for belief in beliefs.find_all_of("porsche")] == ["€85"]
+    assert not beliefs.take_back(newest.belief_id)
+    assert not beliefs.move(newest, key.replace("ag", "se"))
+    assert not beliefs.retract(newest.belief_id, "user_correction", replaced_by="x")
+    assert [belief.value for belief in beliefs.find_all_of("porsche")] == ["€85"]
+
+
 def test_only_what_is_known_of_the_company_itself_counts(either_pipeline):
     """In a search, "_" and "%" stand for any letters."""
     beliefs = either_pipeline().beliefs

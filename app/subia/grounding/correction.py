@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
-from .belief_adapter import BeliefAdapter
+from .belief_adapter import BeliefAdapter, GroundedBelief
 from .claims import (
     ClaimKind, FactualClaim, Figure, full_form, names_someone, plain_words, same_company,
     without_dots_in_names, without_topics)
@@ -570,46 +570,52 @@ class CorrectionCapture:
         """Store a value, and leave a single one for its company and day: the
         newest, under all that is known of the name of the company.
 
-        While "Porsche" is being stored, another session, perhaps on another
-        server, can store "Porsche AG" or "Porsche SE". Each looks after it has
-        stored, so at least one of them sees both. Until then the value stands
-        under the name that was said, where it replaces no other company's."""
-        from .evidence import beliefs_about, topic_key_for
+        While "Porsche" is being stored as "Porsche AG", another session,
+        perhaps on another server, can store "Porsche SE". So nothing older is
+        replaced before a look after storing tells that it still is one company.
+        If it is not, what was stored is taken back."""
+        from .evidence import topic_key_for, what_is_known
         unclear = _UnclearCompany("there are corrections for several companies of that name")
-        if beliefs_about(claim, self._beliefs) is None:
+        known = what_is_known(claim, self._beliefs)
+        if known is None:
             raise unclear
-        forms = [claim.form, claim.form_elsewhere]
-        newest = self._beliefs.upsert(
-            topic_key_for(replace(claim, form=full_form(forms))),
+        stored = self._beliefs.upsert(
+            topic_key_for(replace(claim, form=known.form)),
             claim.normalized_value, evidence, confidence=0.9)
         report["belief_upserted"] = True
-        for look in range(_LOOKS):
-            known = beliefs_about(claim, self._beliefs)
-            if known is None and look:
-                return      # it was clear when the value got its name
+        for _look in range(_LOOKS):
+            known = what_is_known(claim, self._beliefs)
             if known is None:
-                self._beliefs.retract(newest.belief_id, "unclear_company")
-                report["belief_upserted"] = False
-                raise unclear
-            # "Porsche" is "Porsche AG", if that is the only one known.
-            key = topic_key_for(replace(
-                claim, form=full_form([*forms, *(belief.form for belief in known)])))
-            of_the_day = [belief for belief in known if belief.day == newest.day]
-            newest = next(iter(of_the_day), newest)
-            has_its_name = newest.topic_key == key
-            if not has_its_name:
-                newest = self._beliefs.upsert(
-                    key, newest.value, newest.evidence_sources,
-                    confidence=newest.confidence, formed_at=newest.formed_at)
+                if self._take_back(stored, claim):
+                    report["belief_upserted"] = False
+                    raise unclear
+                return      # a newer one has replaced it, so it was clear then
+            of_the_day = [belief for belief in known.beliefs if belief.day == stored.day]
+            key = topic_key_for(replace(claim, form=known.form))
+            if not of_the_day:
+                return      # replaced, or the store cannot be read
+            newest, *older = of_the_day
+            if newest.topic_key != key:
+                self._beliefs.move(newest, key)
+                continue
             # Asymmetric confirmation: supersede prior beliefs on same topic
             report["beliefs_superseded"] += self._beliefs.supersede_others(
                 key, newest.belief_id, reason="user_correction")
             report["beliefs_superseded"] += sum(
-                self._beliefs.retract(older.belief_id, "user_correction",
+                self._beliefs.retract(belief.belief_id, "user_correction",
                                       replaced_by=newest.belief_id)
-                for older in of_the_day if older.topic_key != key)
-            if has_its_name:
-                return
+                for belief in older if belief.topic_key != key)
+            return
+
+    def _take_back(self, stored: GroundedBelief, claim: FactualClaim) -> bool:
+        """Withdraw a value. What it had replaced counts again, but only the
+        newest under each name. False when it had been replaced itself."""
+        if not self._beliefs.take_back(stored.belief_id):
+            return False
+        for belief in self._beliefs.find_all_of(claim.subject):
+            self._beliefs.supersede_others(
+                belief.topic_key, belief.belief_id, reason="user_correction")
+        return True
 
     def persist(
         self,

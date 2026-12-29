@@ -8,10 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from .belief_adapter import BeliefAdapter, GroundedBelief
-from .claims import FactualClaim, is_one_company, same_company
+from .claims import FactualClaim, full_form, is_one_company, same_company
 from .notation import ABOUT, days_in, same_amount
 from .source_registry import SourceRegistry
 
@@ -68,26 +68,32 @@ def _about(claim: FactualClaim) -> str:
     return about
 
 
-def beliefs_about(
-    claim: FactualClaim, belief_adapter: BeliefAdapter,
-) -> Optional[list[GroundedBelief]]:
-    """The beliefs about this figure of this company, of any day, newest first.
+class Known(NamedTuple):
+    """What is known about one figure of one company."""
+    beliefs: list[GroundedBelief]    # of any day, newest first
+    form: str                        # the full one of the company: "group_as"
+
+
+def what_is_known(claim: FactualClaim, belief_adapter: BeliefAdapter) -> Optional[Known]:
+    """The beliefs about this figure of this company. None if the claim can be
+    about several companies.
 
     Most companies are called with and without "Group" or "AG". But once there
     are beliefs about "Porsche AG" and "Porsche SE", whichever figures they are
-    about, "Porsche" can be either: None for a claim about it, and what is
-    stored about it is left out for both.
-    Also when another sentence speaks of "Porsche SE", and what is known is not
-    about that one.
+    about, "Porsche" can be either, and what is stored about it is left out for
+    both. It can also be "Porsche SE" when another sentence speaks of that one.
     """
     known = belief_adapter.find_all_of(claim.subject)
     forms = {belief.form for belief in known}
     others = [form for form in forms if not same_company(claim.form, form)]
-    if not is_one_company([claim.form_elsewhere, *forms.difference(others)]):
+    its_forms = [form for form in forms
+                 if not any(same_company(form, other) for other in others)]
+    if not is_one_company([claim.form_elsewhere, *its_forms]):
         return None
-    return [belief for belief in known
-            if belief.about == _about(claim) and same_company(claim.form, belief.form)
-            and not any(same_company(belief.form, other) for other in others)]
+    return Known(
+        [belief for belief in known
+         if belief.about == _about(claim) and belief.form in its_forms],
+        full_form([claim.form, claim.form_elsewhere, *its_forms]))
 
 
 def _belief_for(
@@ -100,7 +106,8 @@ def _belief_for(
     """
     if not (claim.topic_hint and claim.subject):
         return None
-    beliefs = beliefs_about(claim, belief_adapter) or []
+    known = what_is_known(claim, belief_adapter)
+    beliefs = known.beliefs if known else []
     if not claim.day.startswith(ABOUT):
         return next((belief for belief in beliefs if belief.day == _day_of(claim)), None)
     # "4 years ago": the belief of the nearest day, if there is one near it.

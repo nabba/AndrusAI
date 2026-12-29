@@ -181,9 +181,8 @@ class BeliefStore:
         return belief
 
     def save_fact(self, key: str, value: str, evidence: list[dict],
-                  confidence: float, formed_at: str = "") -> Belief:
-        """Store one fact under an exact key, formed now or at the time given.
-        Raises when it was not stored."""
+                  confidence: float) -> Belief:
+        """Store one fact under an exact key. Raises when it was not stored."""
         from app.control_plane.db import execute_required
 
         belief = Belief(
@@ -192,14 +191,7 @@ class BeliefStore:
             confidence=max(0.0, min(1.0, confidence)),
             evidence_sources=list(evidence),
         )
-        if formed_at:
-            belief.formed_at = datetime.fromisoformat(formed_at)
-        try:
-            from app.memory.chromadb_manager import embed
-            belief.content_embedding = embed(belief.content[:500])
-        except Exception:
-            # Only searches by meaning need it. The fact is found by its key.
-            logger.warning("belief_store: fact saved without embedding", exc_info=True)
+        belief.content_embedding = self._embedding_of(belief.content)
 
         rows = execute_required(
             """
@@ -222,6 +214,34 @@ class BeliefStore:
             raise RuntimeError("the database did not confirm the new belief")
         self._mirror(belief)
         return belief
+
+    @staticmethod
+    def _embedding_of(content: str) -> list[float] | None:
+        try:
+            from app.memory.chromadb_manager import embed
+            return embed(content[:500])
+        except Exception:
+            # Only searches by meaning need it. The fact is found by its key.
+            logger.warning("belief_store: fact saved without embedding", exc_info=True)
+            return None
+
+    def move_fact(self, belief_id: str, key: str, value: str) -> bool:
+        """Put an active fact under another key. False when it is not active."""
+        from app.control_plane.db import execute_required
+
+        content = f"{key}{_FACT_SEPARATOR}{value}"
+        moved = execute_required(
+            """
+            UPDATE beliefs
+            SET content = %s, last_updated = NOW(),
+                content_embedding = COALESCE(%s::vector, content_embedding)
+            WHERE belief_id = %s AND domain = %s AND belief_status = 'ACTIVE'
+            RETURNING belief_id
+            """,
+            (content, self._embedding_of(content) or None, belief_id, FACT_DOMAIN),
+            fetch=True,
+        )
+        return bool(moved)
 
     def find_facts(self, key: str) -> list[Belief]:
         """Return the active facts under exactly ``key``, newest first."""
@@ -303,6 +323,33 @@ class BeliefStore:
             except Exception:
                 logger.debug("belief_store: neo4j mirror failed", exc_info=True)
         return len(rows)
+
+    def take_back_fact(self, belief_id: str) -> bool:
+        """Withdraw a fact, and make those that it replaced count again. False
+        when it no longer counts itself, as another one has replaced it."""
+        from app.control_plane.db import execute_required
+
+        rows = execute_required(
+            """
+            UPDATE beliefs
+            SET belief_status = CASE WHEN belief_id = %s THEN 'RETRACTED' ELSE 'ACTIVE' END,
+                superseded_by = NULL, last_updated = NOW()
+            WHERE domain = %s AND (belief_id = %s OR superseded_by = %s)
+              AND EXISTS (SELECT 1 FROM beliefs
+                          WHERE belief_id = %s AND belief_status = 'ACTIVE')
+            RETURNING belief_id, belief_status
+            """,
+            (belief_id, FACT_DOMAIN, belief_id, belief_id, belief_id),
+            fetch=True,
+        )
+        for row in rows:
+            try:
+                from app.subia.belief import neo4j_mirror
+                neo4j_mirror.mirror_belief(
+                    str(row["belief_id"]), belief_status=row["belief_status"])
+            except Exception:
+                logger.debug("belief_store: neo4j mirror failed", exc_info=True)
+        return bool(rows)
 
     def query_relevant(self, query: str, domain: str = None, n: int = 5,
                        min_confidence: float = 0.0) -> list[Belief]:
@@ -483,17 +530,22 @@ class BeliefStore:
 
     def retract_belief(self, belief_id: str, reason: str,
                        replacement_id: str = None) -> MetacognitiveUpdate | None:
-        """Retract a belief (strong contradicting evidence)."""
+        """Retract a belief (strong contradicting evidence). Another one can
+        replace it only while it is active; otherwise None is returned."""
         try:
             from app.control_plane.db import execute
-            execute(
-                """
+            only = "AND belief_status = 'ACTIVE'" if replacement_id else ""
+            rows = execute(
+                f"""
                 UPDATE beliefs
                 SET belief_status = 'RETRACTED', superseded_by = %s, last_updated = NOW()
-                WHERE belief_id = %s
+                WHERE belief_id = %s {only}
+                RETURNING belief_id
                 """,
-                (replacement_id, belief_id),
+                (replacement_id, belief_id), fetch=True,
             )
+            if replacement_id and rows == []:    # None: no answer from the database
+                return None
 
             # Mirror retraction + supersession edge to Neo4j (best-effort).
             try:
