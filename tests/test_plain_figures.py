@@ -186,7 +186,7 @@ def test_an_amount_of_another_size_or_sign_is_not_saved_after_a_refusal(pipeline
 
 
 @pytest.mark.parametrize("name", [
-    "Acme, Inc.", "Bank of New York Mellon Corp.", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer Plc"])
+    "Acme, Inc.", "Shell plc", "Bank of New York Mellon Corp.", "Bank of the Philippine Islands", "Banco de Chile", "Marks & Spencer Plc"])
 def test_a_correction_after_a_refusal_works_for_any_name(pipeline, name):
     said = f"The share price of {name} was €70 on {DAY}."
     question = f"What was the share price of {name} on {DAY}?"
@@ -356,6 +356,7 @@ def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
 
 @pytest.mark.parametrize("draft", [
     "It is €0.65. Nordea share price is €0.595.", "It is €0.65, not €0.595.",
+    "The Tallink (TAL1T) share price is €0.65.", "Tallink (TAL1T)'s share price is €0.65.", "Tallink (TAL1T) share price is €0.65. It was €0.595.",
     "Tallink, Inc. share price is €0.65. I paid €0.595 for a ticket.",
     "It is €0.65. The Tallink net profit was €0.595 in Q3 2024."])
 def test_the_known_amount_as_another_figure_does_not_excuse_a_wrong_one(pipeline, draft):

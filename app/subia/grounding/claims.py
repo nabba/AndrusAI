@@ -190,7 +190,7 @@ _NO_NAME = (r"(?:The|An?|It|Its|This|That|These|Those|Our|Your|My|His|Her|Their|
 _WORD = rf"\b(?!(?:{_KIND}|{_WHAT}|[QH]\d)\b)[^\W\d_a-z][\w&.’']{{0,30}}(?:-[^\W\d_a-z][\w&.’']{{0,30}})*"
 # "Bank of America" and "Acme, Inc."
 _AND_MORE = r"(?:\ (?:of\ (?:the\ )?|de\ |&\ )?|,\ (?=(?i:Inc|LLC|Ltd|Corp|Co|LP|PLC)\b))"
-_NAME = rf"(?!{_NO_NAME}\b){_WORD}(?:{_AND_MORE}{_WORD}){{0,4}}"
+_NAME = rf"(?!{_NO_NAME}\b){_WORD}(?:{_AND_MORE}{_WORD}|\ (?:plc|ltd|inc|llc|gmbh)(?:['’]s)?\b){{0,4}}"
 # Anybody types a question in small letters. "AS" is a company form.
 _WORD_ASKED = rf"\b(?!(?:{_KIND}|{_WHAT}|(?!AS\b)(?i:{_NO_NAME}))(?![\w&]))[^\W\d_][\w&.’'-]{{0,30}}"
 _NAME_ASKED = rf"{_WORD_ASKED}(?:{_AND_MORE}{_WORD_ASKED}){{0,4}}"
@@ -204,8 +204,8 @@ SOURCE = rf"(?:(?i:{_KNOWN_SOURCES})(?:['’]s)?(?i:\ (?:data|homepage|website))
 SAID_BY = rf"(?:(?i:according\ to|via|per|from|source:)\ {SOURCE}|\((?i:source|via|per):?\ {SOURCE}\))"
 
 
-def _figure_shape(name: str) -> str:
-    return (rf"(?P<the>(?i:the)\ )?(?:~(?:['’]s)?\ )?(?P<kind>(?:{_KIND}\ ){{0,4}})(?:(?P<name>{name})\ )?"
+def _figure_shape(name: str, aside: str = "") -> str:
+    return (rf"(?P<the>(?i:the)\ )?(?:~(?:['’]s)?\ )?(?P<kind>(?:{_KIND}\ ){{0,4}})(?:(?P<name>{name})\ {aside})?"
             rf"(?:~\ )?(?P<kind_after>(?:{_KIND}\ ){{0,4}})(?P<what>{_WHAT})(?P<each>(?i:\ per\ share))?"
             rf"(?:\ (?i:of|for)\ (?i:the\ )?(?P<whose>{name}))?")
 
@@ -226,8 +226,9 @@ _QUESTION = re.compile(
     rf"(?i:what|how\ much)(?:(?P<now>['’]s|\ (?i:is|are))|\ (?i:was|were))\ "
     rf"{_figure_shape(_NAME_ASKED)}(?:,?\ {_DAY})?\ ?\??", re.VERBOSE)
 _NAMED_FIGURE = re.compile(rf"{FIGURE}(?:,?\ {_DAY})?", re.VERBOSE)
-# For a sentence that is not plain.
-_FIGURE_INSIDE = re.compile(rf"(?<!\w){FIGURE}(?!\w)", re.VERBOSE)
+# For a sentence that is not plain: "Tallink (TAL1T) share price".
+_FIGURE_INSIDE = re.compile(
+    rf"(?<!\w){_figure_shape(_NAME, r'(?:\([^()#~]{1,40}\)(?:[\'’]s)?\ )?')}(?!\w)", re.VERBOSE)
 # "It fell by #", "it is not #", "the # I gave was wrong": not what it is.
 _NOT_ITS_VALUE = re.compile(
     r"(?:\b(?:by|from|up|down|will be)|(?:\b(?:not|never|no longer)|n['’]t)(?: \w+)?) $")
