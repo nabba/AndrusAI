@@ -96,6 +96,15 @@ def is_available() -> bool:
     return _get_driver() is not None
 
 
+# What a belief that was replaced or withdrawn stays, whatever is written later.
+# It is copied here after its transaction, so what was true before can come last.
+STAYS: dict[str, tuple[str, ...]] = {
+    "ACTIVE": ("SUPERSEDED", "RETRACTED"),
+    "SUSPENDED": ("SUPERSEDED", "RETRACTED"),
+    "SUPERSEDED": ("RETRACTED",),
+}
+
+
 def mirror_belief(
     belief_id: str,
     *,
@@ -109,7 +118,8 @@ def mirror_belief(
     Only fields explicitly passed are written. `belief_id` is the MERGE
     key; everything else is optional. This lets callers issue partial
     updates (e.g., status-only after retract) without overwriting fields
-    they don't have loaded.
+    they don't have loaded. A belief that was replaced or withdrawn does not
+    become active again, see ``STAYS``.
 
     Returns True on success, False if Neo4j is unavailable or the write
     failed. Callers should not branch on the return value — it's for
@@ -130,9 +140,16 @@ def mirror_belief(
     if confidence is not None:
         set_clauses.append("b.confidence = $confidence")
         params["confidence"] = float(confidence)
+    status_clause = ""
     if belief_status is not None:
-        set_clauses.append("b.belief_status = $belief_status")
+        # After the other fields: writing those locks the node, so nobody can
+        # change its status between the comparison and the write.
+        status_clause = "SET b.belief_status = $belief_status"
         params["belief_status"] = belief_status
+        if stays := STAYS.get(belief_status):
+            status_clause = (
+                "WITH b WHERE NOT coalesce(b.belief_status, '') IN $stays\n    " + status_clause)
+            params["stays"] = list(stays)
 
     on_create_clause = ""
     if formed_at is not None:
@@ -146,6 +163,7 @@ def mirror_belief(
     MERGE (b:Belief {{belief_id: $belief_id}})
     {on_create_clause}
     SET {", ".join(set_clauses)}
+    {status_clause}
     """
     try:
         with driver.session() as session:

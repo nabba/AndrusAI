@@ -1244,7 +1244,7 @@ idle-scheduler jobs:
 
 | Job | Direction | Mechanism |
 |---|---|---|
-| `belief-outbox-neo4j` | Postgres → Neo4j | Read every `belief_id` from `beliefs`; query Neo4j for existing `:Belief` nodes; backfill the missing ones via `neo4j_mirror.mirror_belief()`. Idempotent; eventually consistent within the next idle pass. |
+| `belief-outbox-neo4j` | Postgres → Neo4j | Read every `belief_id` from `beliefs`; query Neo4j for existing `:Belief` nodes and their status; write those that are missing or have another status via `neo4j_mirror.mirror_belief()`. A replaced or withdrawn belief never becomes active again there. Idempotent; eventually consistent within the next idle pass. |
 | `belief-outbox-chroma` | Postgres → ChromaDB | Watermark-based incremental: read beliefs whose `last_updated > watermark`; index each into ChromaDB's `beliefs` collection; advance the watermark only on success (crash-safe). |
 
 Subsystem boundary: `app/subia/belief/store.py` is Tier-3 protected

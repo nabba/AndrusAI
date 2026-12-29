@@ -13,9 +13,10 @@ graph as more sparse than it really is.
 This module ships a periodic reconciler that:
 
   1. Fetches every belief_id from Postgres.
-  2. Asks Neo4j which ``:Belief`` nodes exist.
-  3. For the missing ones, calls ``neo4j_mirror.mirror_belief(...)``
-     with the canonical fields read from Postgres.
+  2. Asks Neo4j which ``:Belief`` nodes exist, and with which status.
+  3. For those that are missing or have another status, calls
+     ``neo4j_mirror.mirror_belief(...)`` with the canonical fields read
+     from Postgres.
   4. Logs counts (``synced``, ``already_mirrored``, ``failed``).
 
 It is read-only against Postgres and additive against Neo4j (MERGE-only;
@@ -111,8 +112,10 @@ def _is_neo4j_auth_error(exc: BaseException) -> bool:
     return any(frag in s for frag in _NEO4J_AUTH_ERROR_FRAGMENTS)
 
 
-def _fetch_existing_neo4j_belief_ids() -> set[str] | None:
-    """Return every ``:Belief`` node's ``belief_id`` from Neo4j.
+def _fetch_existing_neo4j_belief_ids() -> dict[str, set[str | None]] | None:
+    """Return the ``belief_id`` of every ``:Belief`` node in Neo4j, with the
+    status it has there. None for a node that only stands for an edge so far;
+    more than one when two writers created the node at the same moment.
 
     Returns None when Neo4j is unavailable (caller should skip the run).
 
@@ -150,8 +153,13 @@ def _fetch_existing_neo4j_belief_ids() -> set[str] | None:
 
     try:
         with driver.session() as session:
-            result = session.run("MATCH (b:Belief) RETURN b.belief_id AS id")
-            return {record["id"] for record in result if record["id"]}
+            result = session.run(
+                "MATCH (b:Belief) RETURN b.belief_id AS id, b.belief_status AS status")
+            found: dict[str, set[str | None]] = {}
+            for record in result:
+                if record["id"]:
+                    found.setdefault(record["id"], set()).add(record["status"])
+            return found
     except Exception as exc:
         if _is_neo4j_auth_error(exc):
             # Trip the operator-action breaker once.  Future calls in
@@ -199,26 +207,28 @@ def reconcile_belief_outbox() -> dict[str, int]:
     if not pg_rows:
         return counts
 
-    neo4j_ids = _fetch_existing_neo4j_belief_ids()
-    if neo4j_ids is None:
+    in_neo4j = _fetch_existing_neo4j_belief_ids()
+    if in_neo4j is None:
         # Neo4j down — skip rather than error. Next idle pass will retry.
         counts["skipped"] = len(pg_rows)
         logger.info("belief_outbox: neo4j unavailable; deferred %d beliefs", len(pg_rows))
         return counts
 
-    counts["neo4j_existing"] = len(neo4j_ids)
+    counts["neo4j_existing"] = len(in_neo4j)
 
     from app.subia.belief import neo4j_mirror
 
     for row in pg_rows:
-        bid = row["belief_id"]
-        if bid in neo4j_ids:
+        bid, status = row["belief_id"], row.get("belief_status")
+        # One that was replaced since Postgres was read is right as it is there.
+        is_right = (status, *neo4j_mirror.STAYS.get(status, ()))
+        if bid in in_neo4j and all(there in is_right for there in in_neo4j[bid]):
             continue
         ok = neo4j_mirror.mirror_belief(
             bid,
             domain=row.get("domain"),
             confidence=row.get("confidence"),
-            belief_status=row.get("belief_status"),
+            belief_status=status,
             formed_at=row.get("formed_at"),
         )
         if ok:
