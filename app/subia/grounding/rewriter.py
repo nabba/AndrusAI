@@ -170,14 +170,17 @@ def _render_escalate(check: EvidenceCheck) -> str:
             f"answer about {topic_phrase}. Do you want me to look it up from an "
             f"authoritative source instead?{which}"
         )
+    # Not "I don't have it": there may be a verified figure, and it was not found.
+    known = (f"I don't have a verified figure for {topic_phrase} yet" if is_clear
+             else f"I can't match my draft to a verified figure for {topic_phrase}")
     if v.suggested_source:
         return (
-            f"I don't have a verified figure for {topic_phrase} yet. I can "
+            f"{known}. I can "
             f"fetch it from {v.suggested_source} before answering — would "
             f"you like me to do that?{which}"
         )
     return (
-        f"I don't have a verified figure for {topic_phrase} yet. I'd rather "
+        f"{known}. I'd rather "
         "look it up from an authoritative source than guess. Do you want me "
         "to fetch it, or do you have a source you'd like me to use?" + which
     )

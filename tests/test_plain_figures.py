@@ -748,3 +748,14 @@ def test_a_company_of_another_form_is_held_against_its_own_price(pipeline, one, 
     for company, right, wrong in (one, "€85", "€65"), (other, "€65", "€85"):
         assert pipeline.check_egress(draft.format(company, right), user_message=question).skipped, company
         assert pipeline.check_egress(draft.format(company, wrong), user_message=question).decision == ASK, company
+
+
+def test_an_unclear_figure_is_not_said_to_be_unknown(pipeline):
+    pipeline.observe_user_message("Actually, the share price of Tallink on April 14, 2022 was €0.60.")
+    unclear = pipeline.check_egress(
+        "Tallink was worth €450 million on April 14, 2022.",
+        user_message="What was the Tallink share price on April 14, 2022?")
+    assert unclear.decision == ASK and "€450" not in unclear.text
+    assert "I can't match my draft to a verified figure for share price" in unclear.text
+    unknown = pipeline.check_egress("The share price of Tallink on April 15, 2022 was €0.61.")
+    assert unknown.decision == ASK and "I don't have a verified figure for Tallink's share price" in unknown.text
