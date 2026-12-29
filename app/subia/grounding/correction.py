@@ -28,7 +28,7 @@ from .notation import (
     CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written, far_apart,
     is_negative, is_same_number, split_days, today, whole_amount)
 from .notation import AMOUNT as _ANY_NUMBER
-from .rewriter import asks_for_all, figure_in, without_notices
+from .rewriter import NOT_SAVED, asks_for_all, figure_in, without_notices
 from .source_registry import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -238,6 +238,7 @@ class DetectedCorrection:
     matched_pattern: str = ""
     suggested_source_phrase: str = ""    # e.g. "Tallinn Stock Exchange"
     suggested_source_url: str = ""       # e.g. "https://nasdaqbaltic.com/"
+    is_repeated: bool = False            # True after a reply that says "Not saved"
     not_saved: str = ""                  # why the value was not saved, for the user
 
 
@@ -292,6 +293,7 @@ class CorrectionCapture:
                     matched_pattern=pattern.pattern[:60],
                     suggested_source_phrase=source,
                     suggested_source_url=url,
+                    is_repeated=reply.startswith(NOT_SAVED),
                 )
         # Source-only hint without value (e.g. "use Tallinn Stock Exchange")
         if url:
@@ -370,14 +372,15 @@ class CorrectionCapture:
         # Belief upsert if a value was captured and it is clear what it is the
         # value of. Stored otherwise, it would never be found, or be held
         # against another figure.
+        in_one_sentence = (
+            "in one sentence with the company, the exact figure and the day or period, such as "
+            f"“Actually, the share price of <company> on <day> was {correction.normalized_value}.”")
         refused, tell = "the belief store refused it", (
-            "storing it failed. Please tell me again later.")
+            f"storing it failed. Please tell me again later, {in_one_sentence}")
         if correction.normalized_value and not correction.subject:
             refused = ("it is not clear which figure, whose or of which day, "
                        "or whether it is certain")
-            tell = ("I can't tell for certain which figure it is. Please write it in one "
-                    "sentence with the company, the exact figure and the day or period, such as "
-                    f"“Actually, the share price of <company> on <day> was {correction.normalized_value}.”")
+            tell = f"I can't tell for certain which figure it is. Please write it {in_one_sentence}"
         elif correction.normalized_value:
             fake_claim = FactualClaim(
                 text=correction.normalized_value,
@@ -407,7 +410,8 @@ class CorrectionCapture:
 
         saved = report["belief_upserted"] or not correction.normalized_value
         # Without a topic it is no figure that is kept here: "No, it was €80".
-        correction.not_saved = "" if saved or not correction.topic_hint else tell
+        is_kept_here = correction.topic_hint or correction.is_repeated
+        correction.not_saved = tell if is_kept_here and not saved else ""
 
         # Narrative audit — immutable record of the correction event.
         # Wrap defensively; audit-log I/O failures (e.g. read-only fs in

@@ -46,7 +46,7 @@ class FactualClaim:
     form: str = ""               # of the company, as written: "group"
     called: str = ""             # the company as written: "Tallink Grupp"
     is_sure: bool = True         # False when it may be another figure
-    is_asked: bool = False       # True when only the question suggests the figure
+    is_asked: bool = False       # True when it can well be another amount in an answer
     is_aside: bool = False       # True when its sentence may be of something else
 
     def is_high_stakes(self) -> bool:
@@ -233,7 +233,7 @@ _FIGURE_INSIDE = re.compile(rf"(?<!\w){_figure_shape(_NAME, _ASIDE)}(?!\w|\ targ
 # "It is #", "trades at #", "a price of #": what it is said to be. Not in
 # "it is below #", "it rose #", "it is no longer #" and "the # I gave was wrong".
 _GIVEN_AS_IT = re.compile(
-    rf"""(?:^|[,;:=(→–—-]\ ?|(?:\b(?:is|are|was|were|at|of|to|(?:shares?|stock)\ costs?|found|sees?|gets?|you\ (?:\w+\ )?pay|says|shows|{_WHAT})|['’]s|~)\ )
+    rf"""(?:^|[,;:=(→–—-]\ ?|(?:\b(?:is|are|was|were|worth|at|of|to|(?:shares?|stock)\ costs?|found|sees?|gets?|you\ (?:\w+\ )?pay|says|shows|{_WHAT})|['’]s|~)\ )
     (?:(?:exactly|only|just|still|~)\ ){{0,2}}$""", re.IGNORECASE | re.VERBOSE)
 # "It remains #", "the share price equals #": nearly all that can stand between.
 _SAID_OF_IT = re.compile(
@@ -245,9 +245,16 @@ _SAID_OF_IT = re.compile(
                  |top|beat|pass|cross|approach|need|depend|averag|var|differ)\w*)\b)
        [\w.’'~]+){1,4}\ """, re.IGNORECASE | re.VERBOSE)
 _IT = re.compile(_NOT_NAMED)
-# "Right now it is #", "#.", "shares are at #". Not "a ticket costs #".
-_ABOUT_IT = re.compile(rf"^(?:~,?\ )?(?:{_NOT_NAMED}\b|\#)|\b(?i:it|its)\b", re.VERBOSE)
-_ABOUT_SHARES = re.compile(r"\b(?:shares?|stocks?|trad(?:es?|ed|ing))\b", re.IGNORECASE)
+# "Tallink shares now trade at #": of the share price, as there is no other word.
+_OF_A_SHARE = frozenset("share shares stock".split())
+_BESIDE_IT = frozenset(
+    "it its that this price quote value figure number amount the a an one per of is are now right"
+    " s today currently current latest market correct verified actual trade trades trading stands at"
+    " costs cost worth exactly still only just actually i found see get you pay my data says shows".split())
+_FOR_ANOTHER = re.compile(r"\#\ (?:for|per|an?|of|to)\ (?!shares?\b)", re.IGNORECASE)
+# "It closed at #" can well be of the share price. "A ticket is #" is not.
+_ABOUT_IT = re.compile(
+    r"\b(?:it|shares?|stock|quote|says|shows|traded|clos(?:es|ed|ing))\b", re.IGNORECASE)
 _DENIED = re.compile(
     r"(?:\b(?:not|never|no longer)|n['’]t)(?: ~)?"
     r"(?: (?:yet|trading|standing|quoted|priced|valued))?(?: \w+)? $", re.IGNORECASE)
@@ -486,6 +493,27 @@ def _figures_inside(sentence: Sentence) -> list[tuple[re.Match, Figure]]:
     return [(match, said.figure) for match, said in found if said and said.figure.subject]
 
 
+def _as_another_amount(guess: Figure, sentence: Sentence, place: int, is_first: bool) -> Figure:
+    """The figure asked for, as what an amount is perhaps the value of. With whether
+    it can well be another amount, and whether it may be of something else."""
+    plain = _STATEMENT.fullmatch(sentence.outline)
+    said = figure_said(plain, []) if plain else None
+    if said and not said.figure.can_be(guess):
+        said = None
+    words = set(_key(sentence.outline[:place]).split("_")) - {""}
+    its_own = _OF_A_SHARE | set(guess.subject.split("_"))
+    is_for_another = bool(_FOR_ANOTHER.match(sentence.outline, place))
+    is_all_of_it = bool(words) and not is_for_another and words <= (
+        its_own | _BESIDE_IT | _COMPANY_WORDS | set(_key(" ".join(SOURCE_URLS)).split("_")))
+    is_present_value = (
+        is_first and bool(said and said.is_now or is_all_of_it)
+        # "Nordea rose, too. Its shares trade at #", after the first amount.
+        or is_all_of_it and bool(words & its_own) and "its" not in words)
+    return replace(guess, is_asked=not is_present_value, is_aside=is_for_another or not (
+        said or is_all_of_it or _topic_hint_for(sentence.outline) == guess.topic
+        or _ABOUT_IT.search(sentence.outline)))
+
+
 def _glimpses(
     text: str, asked: Optional[Figure], question: str,
 ) -> list[tuple[re.Match, Optional[Figure]]]:
@@ -497,13 +525,7 @@ def _glimpses(
         now = ""
     day_asked = asked.day if asked else ""
     for sentence in sentences_of(text):
-        plain = asked and not found and _STATEMENT.fullmatch(sentence.outline)
-        said = figure_said(plain, []) if plain else None
-        is_answer = bool(said and said.is_now and said.figure.can_be(asked))
-        guessed = asked and replace(asked, day=day_asked or now, is_sure=False, is_asked=not is_answer, is_aside=not (
-            f"_{asked.subject}_" in f"_{_key(sentence.outline)}_" or _ABOUT_IT.search(sentence.outline)
-            or _topic_hint_for(sentence.outline) == asked.topic
-            or asked.topic == "share_price" and _ABOUT_SHARES.search(sentence.outline)))
+        guess = asked and replace(asked, day=day_asked or now, is_sure=False)
         places = [place.start() for place in re.finditer("#", sentence.outline)]
         names = [*_IT.finditer(sentence.outline, 0, 40), *_FIGURE_INSIDE.finditer(sentence.outline)]
         values = [place for place in places if not _NOT_SAID.match(sentence.outline)
@@ -525,8 +547,11 @@ def _glimpses(
                 days = sentence.days[before:after][:1] or sentence.days[:before][-1:]
                 seen[beside[0]] = replace(figure, day="".join(days) or day_asked or now, is_sure=False)
             start = match.end()
-        found += [(amount, seen.get(place) or (guessed if place in values else None))
-                  for amount, place in zip(sentence.amounts, places)]
+        for amount, place in zip(sentence.amounts, places):
+            figure = seen.get(place)
+            if guess and not figure and place in values:
+                figure = _as_another_amount(guess, sentence, place, is_first=not found)
+            found.append((amount, figure))
     return found
 
 

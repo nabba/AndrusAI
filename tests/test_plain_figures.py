@@ -360,7 +360,13 @@ def test_an_answer_in_other_words_is_about_what_was_asked_for(pipeline, draft):
     "It is €0.65. Nordea share price is €0.595.", "It is €0.65, not €0.595.",
     "It is €0.65. I paid €0.595 for a ticket.", "The price per share is €0.65. A ticket costs €0.595.",
     "The price per share is €0.65. A ticket is €0.595.", "The market price is €0.65.",
-    "I found €0.65.", "Closing price: €0.65.", "Today: €0.65.", "My data says it is €0.65.", "A ticket costs €0.595. Tallink ticker trades at €0.65.",
+    "Tallink shares trade at €0.65. Tallink ticket is €0.595.",
+    "Tallink shares trade at €0.65. Tallink's stock photo costs €0.595.",
+    "Tallink shares trade at €0.65. Nordea trades at €0.595.",
+    "Tallink shares trade at €0.65. It costs €0.595 to park.",
+    "Tallink shares trade at €0.65. €0.595 is what a ticket costs.",
+    "I found €0.65.", "Closing price: €0.65.", "Today: €0.65.", "My data says it is €0.65.",
+    "A ticket costs €0.595. Tallink ticker trades at €0.65.",
     "A ticket costs €0.595. Tallink Grupp shares are trading at €0.65.",
     "The Tallink (TAL1T) share price is €0.65.", "Tallink (TAL1T)'s share price is €0.65.", "Tallink (TAL1T) share price is €0.65. It was €0.595.",
     "Tallink, Inc. share price is €0.65. I paid €0.595 for a ticket.",
@@ -390,6 +396,9 @@ def test_a_name_that_the_answer_gives_to_two_companies_is_unclear(pipeline, said
     "The Tallink share price is €0.595. It also pays a dividend of €0.06.",
     "The Tallink share price is €0.595, after €0.65 last year.",
     "Shares are at €0.595 now. It opened at €0.58.",
+    "Tallink shares currently trade at €0.595. It opened at €0.58.",
+    "€0.595 is the Tallink share price. It opened at €0.58.",
+    "Tallink is trading at €0.595 on Nasdaq Baltic, up 1%. It opened at €0.58.",
     "One share costs €0.595. A ticket costs €45.", "I can't look it up. A ticket costs €45.", "A ticket costs €45. One share costs €0.595.",
     "It opened at €0.58 and now trades at €0.595.", "Nordea trades at €9.10. Tallink trades at €0.595.",
     "Unlike Tallink, Nordea trades at €9.10. The price of Tallink shares is €0.595.",
@@ -469,9 +478,25 @@ def test_the_reply_says_that_storing_a_correction_failed(pipeline, monkeypatch):
         patch.setattr(pipeline.beliefs, "replace", fails)
         reply = _reply("actually it was €0.595", SAID, draft=SAID.replace("Tallink", "The Tallink"))
 
-    assert "because storing it failed. Please tell me again later." in reply
+    assert "because storing it failed. Please tell me again later, in one sentence with" in reply
     # The answer after the notice says which figure it is.
     assert _reply("actually it was €0.595", reply) == "All right."
+    assert list(_verified(pipeline).values()) == ["€0.595"]
+
+
+def test_a_correction_repeated_after_a_notice_is_never_dropped_in_silence(pipeline, monkeypatch):
+    def fails(*_what: object, **_more: object) -> None:
+        raise OSError("no database")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline.beliefs, "replace", fails)
+        reply = _reply("actually it was €0.595", SAID)
+    for _ in range(2):
+        reply = _reply("actually it was €0.595", reply)
+        assert reply.startswith("Not saved: ") and "Please write it in one sentence" in reply
+    assert not _verified(pipeline)
+
+    assert _reply(f"Actually, the share price of Tallink on {DAY} was €0.595.", reply) == "All right."
     assert list(_verified(pipeline).values()) == ["€0.595"]
 
 
@@ -570,3 +595,31 @@ def test_when_switched_off_nothing_is_said(pipeline, monkeypatch):
     monkeypatch.setattr(pipeline_module, "extract_claims", _fails)
 
     assert _reply("actually it was €0.595", SAID, draft=SAID) == SAID
+
+
+SAID_OF_THE_SHARE = [
+    "Tallink is at {}.", "Tallink trades at {}.", "Tallink shares closed at {} today.",
+    "Tallink's shares are now worth {}.", "The stock is at {}.", "I looked it up and it is {}.",
+    "Yahoo Finance says {}.", "The price per share is {}.", "The latest quote is {}.",
+    "Closing price: {}.", "The market price is {}.", "Right now you pay {} a share.",
+    "Tallink (TAL1T) is trading at {}.", "The company's shares are at {}.", "It's at {}.",
+    "The verified price is {}.", "Today's price is {}.", "Currently at {}.", "{}. That is not much."]
+
+
+@pytest.mark.parametrize("said", SAID_OF_THE_SHARE)
+def test_only_the_share_price_itself_excuses_another_amount(pipeline, said):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+
+    question = "What is the Tallink share price today?"
+
+    def check(*sentences: str) -> list[GroundingDecision]:
+        return [pipeline.check_egress(" ".join(order), user_message=question).decision
+                for order in (sentences, sentences[::-1])]
+
+    for another in "It opened at €0.58.", "The day's high was €0.61.", "It was €0.58 before.":
+        assert check(said.format("€0.595"), another) == [GroundingDecision.ALLOW] * 2, another
+    for another in (
+            "A ticket costs €0.595.", "Tallink ticket is €0.595.", "It costs €0.595 to park.",
+            "Its stock photo costs €0.595.", "Nordea trades at €0.595.", "Nordea's share price is €0.595.",
+            "The ticket price is €0.595.", "€0.595 is what a ticket costs."):
+        assert check(said.format("€0.65"), another) == [ASK] * 2, another

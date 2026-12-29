@@ -193,9 +193,12 @@ def not_checked_notice() -> str:
             "I have verified.\n\n")
 
 
+NOT_SAVED = "Not saved: "
+
+
 def not_saved_notice(value: str, reason: str) -> str:
     """For the reply to a correction that was not saved."""
-    return f"Not saved: I haven't saved your correction ({value}), because {reason}\n\n"
+    return f"{NOT_SAVED}I haven't saved your correction ({value}), because {reason}\n\n"
 
 
 _NOTICES = re.compile(r"(?:Not (?:saved|checked): [^\n]+\n\n)+")
