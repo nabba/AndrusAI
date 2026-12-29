@@ -659,3 +659,59 @@ def test_a_fuller_form_is_of_the_company_when_a_shorter_one_is_unclear(pipeline)
     assert sorted(_verified(pipeline).values()) == ["€10 million", "€12 million", "€71"]
     assert pipeline.observe_user_message(
         "Actually, the net profit of Acme in 2023 was €13 million.").not_saved
+
+
+@pytest.mark.parametrize("said", [
+    "It is priced at", "It is currently priced at", "It is now quoted at", "It is changing hands at", "It's going for",
+    "The stock sits at", "The stock comes in at", "A Tallink share sells for", "A Tallink share fetches",
+    "Tallink goes for", "Tallink shares change hands at", "Tallink shares are selling for", "Shares hover at",
+    "Yahoo Finance has it at", "You can buy it for", "Buyers pay", "The quote reads"])
+def test_a_second_present_price_is_asked_about_whatever_its_verb(pipeline, said):
+    question = "What is the Tallink share price today?"
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+    for draft in f"{said} €0.65. Tallink shares trade at €0.595.", f"It is €0.595. {said} €0.65.":
+        assert pipeline.check_egress(draft, user_message=question).decision == ASK, draft
+    assert pipeline.check_egress(
+        f"{said} €0.595. Tallink shares trade at €0.595.", user_message=question).skipped
+
+
+@pytest.mark.parametrize("other", [
+    "It opens at €0.58.", "It peaks at €0.61.", "It was priced at €0.58 before.", "It is projected at €0.80.",
+    "It is aiming for €0.80.", "It has a low of €0.57.", "It pays €0.06 a year.", "It asks for €5 million.",
+    "Its bonds trade at €98.", "Tallink is known for €45 cruises.", "Support sits at €0.57.",
+    "Viking Line is priced at €19.", "A cabin goes for €45."])
+def test_another_amount_beside_the_right_price_is_left_alone(pipeline, other):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+    for draft in f"It is €0.595. {other}", f"{other} Tallink shares trade at €0.595.":
+        assert pipeline.check_egress(
+            draft, user_message="What is the Tallink share price today?").skipped, draft
+
+
+@pytest.mark.parametrize("question", ["What is the Tallink share price today?", "What is the Tallink share price?"])
+@pytest.mark.parametrize("draft", [
+    "Tallink share price is {}, up 3% since yesterday.", "It is {}, up from yesterday.",
+    "The share price is {} (up 3% since yesterday).", "Tallink shares are {}, 3% more than yesterday.",
+    "The share price is {}, down 2% compared with yesterday.", "Up 3% since yesterday, it is {}.",
+    "Tallink share price is and remains {}.", "The share price rose and now costs {}."])
+def test_a_day_that_is_only_compared_with_is_not_the_day_of_the_amount(pipeline, draft, question):
+    pipeline.observe_user_message("Actually, the share price of Tallink was €0.65 yesterday.")
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+    assert pipeline.check_egress(draft.format("€0.65"), user_message=question).decision == ASK
+    assert pipeline.check_egress(draft.format("€0.595"), user_message=question).skipped
+
+
+@pytest.mark.parametrize("day", ["yesterday", "on Monday", "last week", "in 2018"])
+def test_an_undated_question_is_not_held_against_the_price_of_another_day(pipeline, day):
+    pipeline.observe_user_message("Actually, the share price of Tallink is €0.595.")
+    assert pipeline.check_egress(
+        f"It closed at €0.65 {day}, up 3%.", user_message="What is the Tallink share price?").skipped
+
+
+def test_was_gives_the_value_of_a_past_year(pipeline):
+    question = "What was Tallink's net profit in 2023?"
+    pipeline.observe_user_message("Actually, the net profit of Tallink in 2023 was €13 million.")
+    for draft in "It was €15 million. Net profit was €13 million.", "It came to €13 million. It was €15 million.":
+        assert pipeline.check_egress(draft, user_message=question).decision == ASK, draft
+    for other in "It was €10 million in 2022.", "It was €10 million the year before.", "Revenue was €800 million.":
+        decision = pipeline.check_egress(f"It was €13 million. {other}", user_message=question).decision
+        assert decision == ALLOW, other

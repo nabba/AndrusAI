@@ -237,23 +237,38 @@ _GIVEN_AS_IT = re.compile(
     (?:(?:exactly|only|just|still|~)\ ){{0,2}}$""", re.IGNORECASE | re.VERBOSE)
 # "It remains #", "the share price equals #": nearly all that can stand between.
 _SAID_OF_IT = re.compile(
-    r"""(?:\ (?!(?:below|above|under|over|beneath|than|least|most|between|by|from|up|down|about|around
-              |approximately|roughly|nearly|almost|not|never|no|cannot|\w+n['’]t|can|could|may|might|will
+    r"""(?:\ [^\#]*\band(?=\ (?:now|still|remains?|stays?|equals?|costs?)\b))?
+        (?:\ (?!(?:below|above|under|over|beneath|than|least|most|between|by|from|up|down|about|around
+              |approximately|roughly|nearly|almost|not|never|no|cannot|\w+n['’]t|can(?!\ be\ (?:bought|had)\ for)|could|may|might|will
               |shall|expected|likely|forecast|estimated|used|once|previously|earlier|formerly|if|when
               |before|after|until|while|and|or|but|that|which|must(?!\ be)|nears|neared
               |(?:ris|rose|f[ae]ll|gain|los|drop|climb|jump|sli|surg|add|shed|mov|chang|recover|exceed
                  |top|beat|pass|cross|approach|need|depend|averag|var|differ)\w*)\b)
        [\w.’'~]+){1,4}\ """, re.IGNORECASE | re.VERBOSE)
-_IT = re.compile(_NOT_NAMED)
+_IT = re.compile(rf"{_NOT_NAMED}(?:(?<=[Ii]t)['’]s)?")
 # "Tallink shares now trade at #": of the share price, as there is no other word.
 _OF_A_SHARE = frozenset("share shares stock".split())
 _BESIDE_IT = frozenset(
     "it its that this price quote value figure number amount the a an one per of is are now right"
-    " s today currently current latest market correct verified actual trade trades trading stands at"
-    " costs cost worth remains stays equals exactly still only just actually i found see get"
-    " you pay my data says shows".split()) | _COMPANY_WORDS | frozenset(" ".join(SOURCE_URLS).split())
-# "Up 3% since yesterday": not of that day.
-_NOT_ON = frozenset("since from than after until before to with unlike versus vs".split())
+    " s today currently presently current latest market correct verified actual going rate trade trades"
+    " trading at costs cost worth fetch fetches remains stays equals exactly still only just actually"
+    " i found see get you buyers pay my data says shows reads ticker".split()) | _COMPANY_WORDS | frozenset(" ".join(SOURCE_URLS).split())
+# "It is priced at #", "shares now change hands at #": the present price, whatever
+# the verb. Not "it opens at #", "it was at #" or "it is known for # cruises".
+_AT_PRESENT = re.compile(r"""
+    (?:\b(?:is|are)|['’](?:s|re))\ (?:(?:\w+ly|now|still|~)\ )*(?!OTHER)\w+(?:ed|ing)(?:\ (?:hands|in|steady))?\ at\ $
+    |\b(?:has|have|puts?|lists?|quotes?)\ (?:it|them)\ at\ $
+    |\b(?!OTHER|\w+ed\b|(?:was|were|stood|sat|held|sold|went|ran|came)\b)\w+(?:\ (?:hands|in|steady))?\ at\ $
+    |\b(?:trad|sell|go|chang)(?:es?|s|ing)?(?:\ hands)?\ for\ $
+    |\b(?:priced|listed|offered|quoted|yours|available|can\ be\ (?:bought|had)|can\ (?:buy|get)\ (?:it|one|an?(?:\ \w+)?\ share))\ for\ $
+    """.replace("OTHER", r"(?:open|peak|top|bottom|start|begin|target|aim|project|predict|expect|forecast"
+                         r"|estimat|cap|valu|see|borrow|lend|clos|end|finish|support|resist)"),
+    re.IGNORECASE | re.VERBOSE)
+# "Up 3% since yesterday", "down from 2022": the amount is not of that day.
+_COMPARED_WITH = re.compile(
+    r"(?:\b(?:since|than|after|until|before|unlike|versus|vs\.?|(?:compared|relative) (?:with|to))"
+    r"|\b(?:up|down|more|less|higher|lower|rose|fell|ris\w+|fall\w*|chang\w+)\b[^#~]* from)"
+    r" (?:the |that of )?$", re.IGNORECASE)
 _FOR_ANOTHER = re.compile(r"\#\ (?:for|per|an?|of|to)\ (?!shares?\b)", re.IGNORECASE)
 # "It closed at #" can well be of the share price. "A ticket is #" is not.
 _ABOUT_IT = re.compile(
@@ -510,18 +525,22 @@ def _names_another(sentence: Sentence, known: set[str]) -> bool:
         for word in re.findall(r"[^\W_]+(?!\w|,)", sentence.outline))
 
 
+def _days_of(sentence: Sentence) -> list[tuple[int, str]]:
+    """The days in a sentence and their places, without those that something is
+    only compared with."""
+    return [(mark.start(), day) for mark, day in zip(re.finditer("~", sentence.outline), sentence.days)
+            if not _COMPARED_WITH.search(sentence.outline, 0, mark.start())]
+
+
 def _day_beside(sentence: Sentence, place: int) -> str:
-    """The day of an amount: "it closed at # yesterday", "yesterday it closed at #".
-    Not "at #, up 3% since yesterday"."""
-    outline = sentence.outline
-    before = re.search(r"(?:^|(\w+)\ )~(?:['’]s\b|,)?[^~\#,;()]*$", outline[:place], re.VERBOSE)
-    if re.compile(r"\#\ (?:\(|on\ )?~", re.VERBOSE).match(outline, place):
-        day = sentence.days[outline.count("~", 0, place)]
-    elif before and (before[1] or "").lower() not in _NOT_ON:
-        day = sentence.days[outline.count("~", 0, place) - 1]
-    else:
-        return ""
-    return "" if day == VAGUE else day
+    """The day of an amount: "it closed at # yesterday", "yesterday it closed at #"."""
+    after, before = "", ""
+    for at, day in _days_of(sentence):
+        if at > place and re.fullmatch(r"# (?:\(|on |in )?", sentence.outline[place:at]):
+            after = day
+        elif at < place and re.fullmatch(r"~(?:['’]s\b|,)?[^~#,;()]*", sentence.outline[at:place]):
+            before = day
+    return (after or before).replace(VAGUE, "")
 
 
 def _as_another_amount(guess: Figure, sentence: Sentence, place: int, is_it: bool) -> Figure:
@@ -532,16 +551,20 @@ def _as_another_amount(guess: Figure, sentence: Sentence, place: int, is_it: boo
     said = figure_said(plain, []) if plain else None
     if said and not said.figure.can_be(guess):
         said = None
-    words = set(_key(sentence.outline[:place]).split("_")) - {""}
+    before = sentence.outline[:place]
+    words = set(_key(before).split("_")) - {""}
     its_own = _OF_A_SHARE | set(guess.subject.split("_"))
     known = its_own | _BESIDE_IT
     is_for_another = bool(_FOR_ANOTHER.match(sentence.outline, place)) or _names_another(sentence, known)
-    is_all_of_it = bool(words) and not is_for_another and words <= known
-    is_present_value = (
-        is_it and bool(said and said.is_now or is_all_of_it)
+    is_all_of_it = bool(words) and not is_for_another and (
+        set(_key(_AT_PRESENT.sub("", before)).split("_")) <= known | {""})
+    is_past = guess.day not in ("", today().isoformat())
+    is_the_value = (
+        # "It was #" is the profit of last year, but not the price of today.
+        is_it and bool(said and (said.is_now or is_past) or is_all_of_it)
         # "Nordea rose, too. Its shares trade at #."
         or is_all_of_it and bool(words & its_own) and "its" not in words)
-    return replace(guess, is_asked=not is_present_value, is_aside=is_for_another or not (
+    return replace(guess, is_asked=not is_the_value, is_aside=is_for_another or not (
         said or is_all_of_it or _topic_hint_for(sentence.outline) == guess.topic
         or _ABOUT_IT.search(sentence.outline)))
 
@@ -553,11 +576,12 @@ def _glimpses(
     the figure that the sentence names beside it, or of the one that was asked for."""
     found: list[tuple[re.Match, Optional[Figure]]] = []
     now = today().isoformat()
-    if (days_in(text) | days_in(question)) - {now}:
+    if ({day for sentence in sentences_of(text) for _, day in _days_of(sentence)}
+            | days_in(question)) - {now}:
         now = ""
     day_asked = asked.day if asked else ""
     # "The stock goes for #", "Novo Nordisk hit #".
-    its_own = asked and re.compile(rf"\b(?:shares?|stock|{_as_written(asked.subject)})\b", re.IGNORECASE)
+    its_own = asked and re.compile(rf"\b(?:shares?|stock|quote|buyers|{_as_written(asked.subject)})\b", re.IGNORECASE)
     is_it = True
     for sentence in sentences_of(text):
         guess = asked and replace(asked, day=day_asked or now, is_sure=False)
@@ -577,10 +601,10 @@ def _glimpses(
                       or [place for place in values if start <= place < match.start()][::-1])
             if beside:
                 # "€5 million in 2023, after €4 million the year before": of 2023.
-                before, after = (sentence.outline.count("~", 0, end) for end in (
-                    max([0, *(place for place in places if place < beside[0])]),
-                    min([len(sentence.outline), *(place for place in places if place > beside[0])])))
-                days = sentence.days[before:after][:1] or sentence.days[:before][-1:]
+                last = max([0, *(place for place in places if place < beside[0])])
+                following = min([len(sentence.outline), *(place for place in places if place > beside[0])])
+                days = ([day for at, day in _days_of(sentence) if last <= at < following][:1]
+                        or [day for at, day in _days_of(sentence) if at < last][-1:])
                 seen[beside[0]] = replace(figure, day="".join(days) or day_asked or now, is_sure=False)
             start = match.end()
         for amount, place in zip(sentence.amounts, places):
