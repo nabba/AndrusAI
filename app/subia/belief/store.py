@@ -44,6 +44,16 @@ _FACT_SEPARATOR = " = "
 _LONGEST_WAIT = "2s"
 
 
+def _lock_number(what: str) -> int:
+    """The number that PostgreSQL knows a lock by."""
+    return int.from_bytes(hashlib.sha256(what.encode()).digest()[:8], "big", signed=True)
+
+
+# Shared by all that save beliefs in a transaction, from before one gets its time
+# until others can see it. Who gets it alone sees every belief up to that time.
+SAVING_BELIEFS = _lock_number("beliefs are being saved")
+
+
 def _is_user_correction(evidence: list | None) -> bool:
     """A correction from the user holds until the user gives a newer one."""
     return any(
@@ -204,15 +214,14 @@ class BeliefStore:
         is stored, nobody else can do this for ``whose``, on any server."""
         from app.control_plane.db import execute_required, transaction
 
-        lock = int.from_bytes(
-            hashlib.sha256(f"{FACT_DOMAIN}:{whose}".encode()).digest()[:8],
-            "big", signed=True)
         # NOW() would be when the transaction began, before the wait. What reads
         # the beliefs that changed since its last run could miss this one.
         with transaction():
             execute_required("SELECT set_config('lock_timeout', %s, true)", (_LONGEST_WAIT,))
-            execute_required("SELECT pg_advisory_xact_lock(%s)", (lock,))
+            execute_required("SELECT pg_advisory_xact_lock(%s)",
+                             (_lock_number(f"{FACT_DOMAIN}:{whose}"),))
             key, old_ids = choose(self.find_facts_of(whose))
+            execute_required("SELECT pg_advisory_xact_lock_shared(%s)", (SAVING_BELIEFS,))
             belief = self._insert_fact(key, value, evidence, confidence)
             replaced = [old_id for old_id in old_ids if execute_required(
                 """

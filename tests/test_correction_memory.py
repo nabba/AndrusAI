@@ -51,6 +51,7 @@ def beliefs(monkeypatch) -> _Table:
     con.row_factory = sqlite3.Row
     con.create_function("set_config", 3, lambda *_what: "")
     con.create_function("pg_advisory_xact_lock", 1, con.locks.append)
+    con.create_function("pg_advisory_xact_lock_shared", 1, lambda _lock: None)
     con.create_function("clock_timestamp", 0, lambda: "now")
     con.create_function("NOW", 0, lambda: "at the beginning" if con.in_transaction else "now")
     one_at_a_time = threading.RLock()
@@ -320,7 +321,8 @@ def test_no_answer_makes_the_check_fail(beliefs, pipeline):
     """A check that fails lets the answer through."""
     words = ("Tallink's Nordea Nordea's the it is are not adjusted split-adjusted average net opening"
              " estimated price prices figures data profit according to from of by and which if"
-             " ( ) , ; . – 5% Co. AS").split() + ["share price", "based on", "on average"]
+             " ( ) , ; . – 5% Co. AS | __Tallink__ _adjusted_ **price** Acme__Foods").split() + [
+                 "share price", "based on", "on average"]
     chosen = random.Random(5)
     pipeline().observe_user_message(CORRECTION, prior_response=SAID)
     checks = pipeline()
@@ -328,6 +330,59 @@ def test_no_answer_makes_the_check_fail(beliefs, pipeline):
         said = " ".join([SAID.rstrip("."), *chosen.choices(words, k=chosen.randint(1, 8))])
         result = checks.check_egress(said)
         assert result.decision in (GroundingDecision.BLOCK, GroundingDecision.ESCALATE), said
+
+
+@pytest.mark.parametrize("mark", ["**{}**", "__{}__", "_{}_", "`{}`", "<b>{}</b>", "[{}](https://a.b/c_d)"])
+def test_marks_change_nothing(beliefs, pipeline, mark):
+    _teach(pipeline, SAID, "actually it's €0.60")
+    for form in "{} {} was {} on {}.", "| {} | {} | {} | {} |", "- {} {}: {} ({})":
+        for price, decision in ("€0.65", GroundingDecision.BLOCK), ("€0.60", GroundingDecision.ALLOW):
+            words = ["Tallink", "share price", price, "April 14, 2022"]
+            for marked in [*([word] for word in words), words]:
+                said = form.format(*(mark.format(word) if word in marked else word for word in words))
+                assert pipeline().check_egress(said).decision == decision, said
+
+
+@pytest.mark.parametrize("mark", ["**{}**", "_{}_", '"{}"', "'{}'", "“{}”", "({})", "[{}](https://a.b)"])
+def test_a_marked_kind_of_price_is_still_one(beliefs, pipeline, mark):
+    _teach(pipeline, SAID, "actually it's €0.60")
+    kind = mark.format("adjusted")
+    for said in f"Tallink {kind} share price was €0.65 on April 14, 2022.", f"{SAID} The price is {kind}.":
+        assert pipeline().check_egress(said).decision == GroundingDecision.ESCALATE, said
+        assert "NOT SAVED" in _teach(pipeline, said, "actually it was €0.62")[0] or (
+            "adjusted@tallink" in list(beliefs.execute("SELECT content FROM beliefs"))[-1]["content"])
+
+
+@pytest.mark.parametrize("said, clear", [
+    ("Tallink share price, adjusted for splits, was", False), ("On average, Tallink share price was", False),
+    ("The share price of Tallink (split-adjusted) was", False), ("Tallink (adjusted) share price was", False),
+    ("Tallink's average/closing share price was", False), ("Tallink share price (median) was", False),
+    ("Tallink (adjusted for splits) share price was", False),
+    ("While volume was adjusted, Tallink share price was", True),
+    ("Tallink share price (not adjusted) was", True), ("Net debt fell, and Tallink share price was", True),
+])
+def test_words_before_a_price_can_say_what_kind_it_is(beliefs, pipeline, said, clear):
+    said += " €0.65 on April 14, 2022."
+    _teach(pipeline, SAID, "actually it's €0.60")
+    assert pipeline().check_egress(said).decision == (
+        GroundingDecision.BLOCK if clear else GroundingDecision.ESCALATE)
+
+    _teach(pipeline, said, "actually it's €0.62")
+    assert ("€0.60" in _values(beliefs)) != clear
+
+
+def test_a_note_about_the_first_of_two_prices_is_not_about_the_second(beliefs, pipeline):
+    said = ("Porsche SE share price was €60, adjusted for the split, on April 14, 2022; "
+            "Tallink share price was €0.65 on April 14, 2022.")
+    _teach(pipeline, said, "No, the Tallink share price was €0.60 on April 14, 2022.")
+    assert _values(beliefs) == ["€0.60"]
+
+
+@pytest.mark.parametrize("text", ["€5* 100 shares", "2**3", "share_price", "€0.65*1.2"])
+def test_marks_between_numbers_and_in_words_stay(text):
+    from app.subia.grounding.claims import without_marks
+
+    assert without_marks(text) == text
 
 
 @pytest.mark.parametrize("note", [
@@ -421,6 +476,39 @@ def test_a_belief_that_is_seen_late_is_still_indexed(monkeypatch, tmp_path):
     outbox.sync_new_beliefs_to_chromadb()
 
     assert stored == ["older", "newer"]
+
+
+@pytest.mark.parametrize("is_free", [True, False])
+def test_the_index_reads_no_beliefs_while_some_are_saved(monkeypatch, is_free):
+    from app.memory import belief_outbox as outbox
+    from app.subia.belief.store import SAVING_BELIEFS
+
+    class Reader:
+        asked: list[tuple] = []
+
+        def __enter__(self) -> Reader:
+            return self
+
+        def __exit__(self, *_error: Any) -> None:
+            pass
+
+        def execute(self, query: str, params: tuple) -> None:
+            self.asked.append((query, params))
+
+        def fetchone(self) -> tuple:
+            return (is_free,)
+
+        def fetchall(self) -> list[tuple]:
+            return [("id", "a belief", "", 0.9, "ACTIVE", 7.0)]
+
+    reader = Reader()
+    monkeypatch.setattr("psycopg2.connect", lambda _url: SimpleNamespace(
+        cursor=lambda: reader, close=lambda: None))
+    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(mem0_postgres_url="here"))
+
+    assert [row["belief_id"] for row in outbox._fetch_unsynced_beliefs(0.0)] == ["id"] * is_free
+    assert reader.asked[0] == ("SELECT pg_try_advisory_xact_lock(%s)", (SAVING_BELIEFS,))
+    assert len(reader.asked) == 1 + is_free
 
 
 @pytest.mark.parametrize("one, other, same", [
@@ -873,7 +961,7 @@ def test_a_correction_first_waits_for_those_of_the_same_company(beliefs, pipelin
         _teach(pipeline, PRICE.format(company, "€80"), "actually it's €85")
         in_one = beliefs.asked[beliefs.asked.index("BEGIN"):beliefs.asked.index("COMMIT")]
         assert ["lock" in query for query in in_one[1:]][:3] == [True, True, False]
-        assert "INSERT" in in_one[-1]
+        assert "INSERT" in in_one[-1] and "lock_shared" in in_one[-2]
 
     porsche, porsche_too, tallink = beliefs.locks
     assert porsche == porsche_too != tallink

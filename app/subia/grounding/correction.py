@@ -22,7 +22,7 @@ from typing import Optional
 from .belief_adapter import BeliefAdapter, GroundedBelief
 from .claims import (
     ClaimKind, FactualClaim, Figure, full_form, names_someone, plain_words, same_company,
-    without_dots_in_names, without_topics)
+    without_dots_in_names, without_marks, without_topics)
 from .notation import (
     ABOUT, CODES, MINUS, SCALE, amount_at, amounts_in, currency_of, days_in, days_written,
     equal_amounts, far_apart, same_amount, whole_amount)
@@ -363,7 +363,7 @@ def _figure_said(
     """Which figure it is: what the user says, and for the rest what the answer
     said. None unless it is clear."""
     from .claims import (
-        _sentence_at, figure_meant, figures_of, is_another_later, may_be_a_loss,
+        _sentence_at, figure_meant, figures_of, is_perhaps_another, may_be_a_loss,
         says_which_kind, subjects_in, topics_in)
     if _names_another(message, value, prior_response):
         return None
@@ -382,7 +382,7 @@ def _figure_said(
         return None
     # After "€0.30 adjusted for the split", "it was €0.40" is adjusted as well.
     if not says_which_kind(message, prior_response) and _can_be_of(figure, prior_response) and any(
-            is_another_later(figure, prior_response, amount)
+            is_perhaps_another(figure, prior_response, amount)
             for amount in _amounts_said_of(figure, prior_response)):
         return None
     if may_be_a_loss(figure, amount_at(message, value.span(1)), texts[:2]):
@@ -501,10 +501,11 @@ class CorrectionCapture:
         if not user_message:
             return None
         source, url = self._extract_source_hint(user_message)
+        user_message, prior_response = without_marks(user_message), without_marks(prior_response or "")
         topic = self._infer_topic(user_message, prior_response)
         date = self._infer_date(user_message) or self._infer_date(prior_response)
         user_message = without_dots_in_names(user_message)
-        prior_response = without_dots_in_names(prior_response or "")
+        prior_response = without_dots_in_names(prior_response)
         for pattern in _CORRECTION_PATTERNS:
             match = pattern.search(user_message)
             if match and _states_the_value(user_message, match, prior_response):

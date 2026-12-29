@@ -256,8 +256,9 @@ from pathlib import Path
 _WATERMARK_PATH = Path("/app/workspace/memory/belief_chroma_watermark.json")
 _BELIEF_COLLECTION = "beliefs"
 # A belief gets its ``last_updated`` before others can see it. A newer one may be
-# seen first, and the watermark must not pass the older. So the newest are left
-# for the next run, for longer than it takes to save one.
+# seen first, and the watermark must not pass the older. So nothing is read while
+# a transaction saves some. For a single statement, and for clocks that differ
+# a little, the newest are left for the next run.
 _SECONDS_TO_SETTLE = 60.0
 
 
@@ -289,6 +290,7 @@ def _fetch_unsynced_beliefs(since_ts: float) -> list[dict[str, Any]]:
     try:
         import psycopg2  # type: ignore
         from app.config import get_settings
+        from app.subia.belief.store import SAVING_BELIEFS
     except Exception:
         return []
 
@@ -304,6 +306,10 @@ def _fetch_unsynced_beliefs(since_ts: float) -> list[dict[str, Any]]:
 
     try:
         with conn.cursor() as cur:
+            # Kept until the connection is closed, below.
+            cur.execute("SELECT pg_try_advisory_xact_lock(%s)", (SAVING_BELIEFS,))
+            if not cur.fetchone()[0]:
+                return []       # some are being saved: the next run reads them
             # ``EXTRACT(EPOCH FROM last_updated)`` gives a float we can
             # compare against the watermark and store back as float.
             cur.execute(

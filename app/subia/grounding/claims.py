@@ -32,7 +32,7 @@ class ClaimKind(str, Enum):
 class FactualClaim:
     text: str                    # the matched fragment (≤120 chars)
     kind: ClaimKind
-    span: tuple                  # (start, end) byte offsets in the draft
+    span: tuple                  # (start, end) in the draft, see without_marks
     normalized_value: str = ""   # e.g. "0.595" or "EUR 0.595"
     attributed_source: str = ""  # e.g. "Nasdaq Baltic" if mentioned
     attributed_date: str = ""    # e.g. "April 14, 2022" if mentioned
@@ -126,6 +126,7 @@ _QUALIFIER = (r"(?:[^\W\d_]+-)*"
               r"|record|opening|target|estimated|expected|forecast|consensus"
               r"|quarterly|annual|yearly|monthly)")
 _IS_QUALIFIER = re.compile(_QUALIFIER, re.IGNORECASE)
+_KIND_IN_BRACKETS = re.compile(rf"\(\s*({_QUALIFIER})\s*\)", re.IGNORECASE)
 # Between a qualifier and its figure these change nothing: "adjusted closing price".
 _PASSED_OVER = frozenset("closing current latest last historical real actual correct"
                          " right old new consolidated total reported final recorded"
@@ -253,6 +254,22 @@ _DOTTED_NAME = re.compile(r"""\b(?:
 _COMMA_BEFORE_SUFFIX = re.compile(r",(?=\s(?:Inc|Corp|Ltd|Co|LLC|PLC)\b)")
 
 
+# "**Tallink**", "_0.65 EUR_", "`adjusted`", "<b>adjusted</b>", "[adjusted](url)".
+# Not the star of "€5* 100 shares": it keeps the numbers apart.
+_MARKS = re.compile(
+    r"(?<![\w*`])[*_`]+|(?<=[^\W_])[*_`]+(?![\w*`])(?!\s\d{3}\b)"
+    r"|</?(?:b|i|u|em|strong|code|mark|span)\b[^<>\n]{0,80}>"
+    r"|\[(?=[^\[\]\n]{1,80}\]\()|(?<=[^\s\[])\]\([^()\s]{1,300}\)", re.IGNORECASE)
+_QUOTED = re.compile(
+    r"""(?<!\w)["'“‘]([^\W\d_][^"'“”‘’\n]{0,40})["'”’](?=\W|$|s\b)""")
+
+
+def without_marks(text: str) -> str:
+    """The text without Markdown, and without quotes around a few words. A word
+    in them is read as any other: "Tallink **adjusted** share price"."""
+    return _QUOTED.sub(r"\1", _MARKS.sub("", text))
+
+
 def without_dots_in_names(text: str) -> str:
     """The text with "Apple Inc." as "Apple Inc", so that such a dot does not
     end a sentence. Every other letter stays where it is."""
@@ -301,7 +318,7 @@ def _just_after(text: str, position: int) -> str:
 def _mentions(text: str) -> Iterator[tuple[str, str, str, str]]:
     """Topic and measure of every topic word, and the text around it. Twice, with
     another measure, where a qualifier can stand further back than is read."""
-    text = re.sub(r"\([^()]*\)", " ", text or "")
+    text = re.sub(r"\([^()]*\)", " ", _KIND_IN_BRACKETS.sub(r" \1 ", text or ""))
     for pattern, topic in _TOPIC_HINTS:
         for match in pattern.finditer(text):
             before = _just_before(text, match.start())
@@ -323,7 +340,8 @@ def _qualifiers_before(before: str) -> tuple[list[str], bool]:
     found: list[str] = []
     typed_small = 0     # a company can be, but not two words: "annual report shows"
     *earlier, clause = re.split(r"[.,;:!?()]\s|\n", before)
-    for word in reversed(clause.split()):
+    for word in reversed(re.findall(r"[^\s/]+", clause)):
+        word = re.sub(r"^\W+(?=\w)|(?<=\w)\W+$", "", word)      # "(adjusted)"
         plain = re.sub(r"['’]s?$", "", word).lower()
         if _IS_QUALIFIER.fullmatch(plain):
             found.insert(0, plain)
@@ -395,7 +413,8 @@ def _leading_name(words: list[str], loose: bool, backwards: bool = False) -> str
     if backwards:
         name.reverse()
     return "_".join(
-        word.lower() for word in name if word.lower() not in _COMPANY_WORDS)
+        part for word in name for part in word.lower().split("_")
+        if part and part not in _COMPANY_WORDS)
 
 
 def named(claim: FactualClaim) -> str:
@@ -757,7 +776,8 @@ _THE_FIGURE = re.compile(
     r"|clos(?:e|ing)|levels?|results?|series|shares?|stock|splits?|dividends?|basis"
     r"|adjustments?)\b", re.IGNORECASE)
 _BEGINS_WITH_NO_NOUN = re.compile(
-    r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|\w+ed|\d\S*)\b", re.IGNORECASE)
+    r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|\w+ed|\d\S*"
+    r"|medians?|intraday|pre-market|after-hours)\b", re.IGNORECASE)
 _CHANGED_IT = re.compile(
     r"\badjusted\s+(?:it|this|that|these|those|them|(?:\w+\s+){0,2}(?:price|figure|value)s?)\b",
     re.IGNORECASE)
@@ -944,6 +964,8 @@ def _said_of_the_figure(figure: Figure, text: str, *, after_amount: bool) -> str
             continue
         verb = _ITS_VERB.match(told)
         about = verb[1] if verb else told
+        if not verb and set(about.lower().split()) - _COMPANY_WORDS == set(figure.subject.split("_")):
+            continue            # "Tallink (adjusted for splits) share price"
         names_it = _names_the_figure(figure, figure.form, about)
         if names_it and begins_with and _is_of_another_kind(figure, about) and amounts_in(told):
             names_it = False        # "and the adjusted share price was €0.60"
@@ -1011,14 +1033,20 @@ def says_which_kind(message: str, answer: str) -> bool:
     return not in_message <= in_answer
 
 
-def is_another_later(figure: Figure, text: str, amount: re.Match) -> bool:
-    """Whether the words after an amount make it another figure than ``figure``,
-    or another sentence says so of all: "The prices are adjusted for splits."."""
+def is_perhaps_another(figure: Figure, text: str, amount: re.Match) -> bool:
+    """Whether the words before or after an amount make it another figure than
+    ``figure``, "Tallink share price, adjusted for splits, was €0.65", or another
+    sentence says so of all: "The prices are adjusted for splits."."""
+    before = _SENTENCE_END.split(text[max(0, amount.start() - _AROUND):amount.start()])[-1]
+    if amounts_in(before):      # what follows an earlier one can be about that
+        before = before[max((named.end() for pattern, topic in _TOPIC_HINTS if topic == figure.topic
+                             for named in pattern.finditer(before)), default=len(before)):]
     end = _SENTENCE_END.search(text, amount.end())
     end = end.start() if end else len(text)
     now = today()
     return _is_of_another_kind(figure, _said_of_the_figure(
-        figure, text[amount.end():end], after_amount=True)) or any(
+        figure, before, after_amount=False)) or _is_of_another_kind(figure, _said_of_the_figure(
+            figure, text[amount.end():end], after_amount=True)) or any(
             _is_said_of_another_kind(
                 figure if names_one else replace(
                     figure, subject="", day=figure.day if names_a_day else "", form=""),
@@ -1114,7 +1142,7 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
         figure = figure_meant([sentence, text], question) if clear else None
         if figure and _is_of_another(figure.subject, sentence, text):
             figure = None
-        if figure and is_another_later(figure, text, amount):
+        if figure and is_perhaps_another(figure, text, amount):
             figure = replace(figure, is_sure=False)
         if figure and is_per_share(text, amount.span()):
             figure = for_one_share(figure)
@@ -1142,12 +1170,13 @@ def extract_claims(draft: str, question: str = "") -> list:
     """
     if not draft:
         return []
+    draft = without_marks(draft)
     out: list[FactualClaim] = []
     days = days_written(draft)
 
     # Currency / numeric matches anchor the claim
     for m, figure in figures_of(
-            without_dots_in_names(draft), without_dots_in_names(question or "")):
+            without_dots_in_names(draft), without_dots_in_names(without_marks(question or ""))):
         window = _nearby_window(draft, m.span(), radius=120)
         src_match = _SOURCE_PHRASE.search(window)
         attributed_source = ""
