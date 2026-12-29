@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -222,25 +223,33 @@ class BeliefStore:
         self._mirror(belief)
         return belief
 
-    def find_facts(self, key: str, *, any_date: bool = False) -> list[Belief]:
-        """Return the active facts under ``key``, newest first.
+    def find_facts(self, key: str) -> list[Belief]:
+        """Return the active facts under exactly ``key``, newest first."""
+        start = f"{key}{_FACT_SEPARATOR}"
+        return self._active_facts("substr(content, 1, length(%s)) = %s", start, start)
 
-        ``any_date`` also returns the facts stored under ``key`` with a date
-        (``key::date``).
-        """
+    def find_facts_of(self, whose: str) -> list[Belief]:
+        """Return the active facts under every key that names ``whose``, newest
+        first: ``share_price@tallink`` and ``share_price@tallink::2022-04-14``."""
+        name = re.sub(r"([!%_])", r"!\1", whose)
+        found = self._active_facts("content LIKE %s ESCAPE '!'", f"%@{name}%")
+        return [fact for fact in found if whose == (
+            fact.content.partition(_FACT_SEPARATOR)[0].partition("::")[0].partition("@")[2])]
+
+    @staticmethod
+    def _active_facts(condition: str, *values: str) -> list[Belief]:
         from app.control_plane.db import execute_required
 
-        starts = [f"{key}{_FACT_SEPARATOR}"] + ([f"{key}::"] if any_date else [])
         rows = execute_required(
             f"""
             SELECT belief_id, content, domain, confidence, evidence_sources,
                    formed_at, belief_status
             FROM beliefs
             WHERE belief_status = 'ACTIVE' AND domain = %s
-              AND ({" OR ".join(["substr(content, 1, length(%s)) = %s"] * len(starts))})
+              AND {condition}
             ORDER BY formed_at DESC, belief_id DESC
             """,
-            (FACT_DOMAIN, *(part for start in starts for part in (start, start))),
+            (FACT_DOMAIN, *values),
             fetch=True,
         )
         return [

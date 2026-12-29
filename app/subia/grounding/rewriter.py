@@ -113,6 +113,13 @@ def _render_escalate(check: EvidenceCheck) -> str:
         )
     topic_phrase = (named(v.claim) or v.claim.topic_hint.replace("_", " ")
                     or "this fact")
+    if v.may_contradict:
+        return (
+            f"I started to say {v.claim.normalized_value}, which is not the verified "
+            f"figure I have for {topic_phrase}. It may be another one, such as an "
+            "adjusted or average figure. I'd rather check than guess: do you want me "
+            "to look it up?"
+        )
     if v.suggested_source:
         return (
             f"I don't have a verified figure for {topic_phrase} yet. I can "

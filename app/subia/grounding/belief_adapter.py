@@ -28,6 +28,11 @@ class GroundedBelief:
     formed_at: str = ""
 
     @property
+    def about(self) -> str:
+        """Which figure, and whose: "share_price@porsche"."""
+        return self.topic_key.partition("::")[0]
+
+    @property
     def day(self) -> str:
         """Of which day it is, or ""."""
         return [*self.topic_key.split("::"), ""][1]
@@ -47,8 +52,9 @@ class GroundedBelief:
 
 class BeliefAdapter(Protocol):
     def find(self, topic_key: str) -> Optional[GroundedBelief]: ...
-    def find_all_days(self, about: str) -> list[GroundedBelief]:
-        """The active beliefs about a figure, of any day, newest first."""
+    def find_all_of(self, subject: str) -> list[GroundedBelief]:
+        """The active beliefs about every figure of a company, of any day,
+        newest first."""
         ...
 
     def upsert(
@@ -84,10 +90,10 @@ class InMemoryBeliefAdapter:
                 return b
         return None
 
-    def find_all_days(self, about: str) -> list[GroundedBelief]:
+    def find_all_of(self, subject: str) -> list[GroundedBelief]:
         return sorted(
             (b for b in self._by_id.values() if b.status == "ACTIVE"
-             and b.topic_key.partition("::")[0] == about),
+             and b.about.partition("@")[2] == subject),
             key=self._age, reverse=True,
         )
 
@@ -169,11 +175,11 @@ class Phase2BeliefAdapter:
             formed_at=str(b.formed_at),
         )
 
-    def _all(self, topic_key: str, *, any_date: bool) -> list[GroundedBelief]:
-        if self._store is None or not topic_key:
+    def _found(self, search: str, what: str) -> list[GroundedBelief]:
+        if self._store is None or not what:
             return []
         try:
-            found = self._store.find_facts(topic_key, any_date=any_date)
+            found = getattr(self._store, search)(what)
         except Exception:
             logger.warning("grounding: belief lookup failed", exc_info=True)
             return []
@@ -181,11 +187,12 @@ class Phase2BeliefAdapter:
 
     def find(self, topic_key: str) -> Optional[GroundedBelief]:
         """The newest active belief under exactly this key."""
-        return next(iter(self._all(topic_key, any_date=False)), None)
+        return next(iter(self._found("find_facts", topic_key)), None)
 
-    def find_all_days(self, about: str) -> list[GroundedBelief]:
-        """The active beliefs about a figure, of any day, newest first."""
-        return self._all(about, any_date=True)
+    def find_all_of(self, subject: str) -> list[GroundedBelief]:
+        """The active beliefs about every figure of a company, of any day,
+        newest first."""
+        return self._found("find_facts_of", subject)
 
     def upsert(
         self,

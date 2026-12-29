@@ -362,7 +362,7 @@ def test_two_servers_can_correct_one_company_at_once(
     monkeypatch.setattr(one.beliefs, "upsert", upsert)
     one.observe_user_message("actually it's €86", prior_response=PRICE.format("Porsche", "€81"))
 
-    left = either_pipeline().beliefs.find_all_days("share_price@porsche")
+    left = either_pipeline().beliefs.find_all_of("porsche")
     assert [belief.form for belief in left] == ["ag"]
     _teach(either_pipeline, PRICE.format("Porsche SE", "€60"), "actually it's €65")
     assert either_pipeline().check_egress(
@@ -386,7 +386,7 @@ def test_the_newest_of_two_corrections_stays(either_pipeline, monkeypatch, compa
     one.observe_user_message("actually it's €86", prior_response=PRICE.format(first, "€81"))
 
     assert [(belief.form, belief.value) for belief in
-            either_pipeline().beliefs.find_all_days("share_price@porsche")] == [("ag", "€85")]
+            either_pipeline().beliefs.find_all_of("porsche")] == [("ag", "€85")]
 
 
 def test_a_second_company_of_the_name_can_turn_up_while_saving(either_pipeline, monkeypatch):
@@ -402,8 +402,8 @@ def test_a_second_company_of_the_name_can_turn_up_while_saving(either_pipeline, 
     monkeypatch.setattr(one.beliefs, "upsert", upsert)
     one.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
 
-    assert {(belief.form, belief.value) for belief in either_pipeline().beliefs.find_all_days(
-        "share_price@porsche")} == {("ag", "€85"), ("se", "€65")}
+    assert {(belief.form, belief.value) for belief in either_pipeline().beliefs.find_all_of(
+        "porsche")} == {("ag", "€85"), ("se", "€65")}
 
 
 @pytest.mark.parametrize("known, value, decision", [
@@ -474,7 +474,7 @@ def test_what_the_answer_says_of_another_company_does_not_count(beliefs, pipelin
     "while volume was adjusted for seasonality", "with volume adjusted for the season",
     "but the volume was adjusted", "volume was adjusted for seasonality",
     "after volume was adjusted for seasonality", "once ticket sales were adjusted",
-    "while volume rose and was adjusted for the season",
+    "while volume rose and was adjusted for the season", "while interest rates were adjusted",
 ])
 def test_an_undated_price_is_checked_whatever_is_said_after_it(either_pipeline, what_else):
     said = "Tallink share price was {}."
@@ -482,6 +482,45 @@ def test_an_undated_price_is_checked_whatever_is_said_after_it(either_pipeline, 
 
     assert either_pipeline().check_egress(
         said.format(f"€0.65, {what_else}")).decision == GroundingDecision.BLOCK
+
+
+@pytest.mark.parametrize("what_else", [
+    "adjusted for the split", "while shares in Nordea were adjusted", "on average",
+])
+def test_an_undated_price_that_may_be_another_figure_is_asked_about(either_pipeline, what_else):
+    said = "Tallink share price was {}."
+    _teach(either_pipeline, said.format("€0.65"), "actually it's €0.595")
+
+    asked = either_pipeline().check_egress(said.format(f"€0.65, {what_else}"))
+    assert asked.decision == GroundingDecision.ESCALATE
+    assert "not the verified figure I have for Tallink share price" in asked.text
+    assert not either_pipeline().check_egress(
+        said.format(f"€0.595, {what_else}")).transformed
+
+
+@pytest.mark.parametrize("known", [("AG",), ("SE",), ("AG", "SE")])
+def test_a_company_can_be_known_from_another_figure(either_pipeline, known):
+    _teach(either_pipeline, PRICE.format("Porsche AG", "€80"), "actually it's €85")
+    for form in known:
+        _teach(either_pipeline, f"Porsche {form} net profit was €10 million in Q3 2024.",
+               "actually it was €12 million")
+
+    saved = "NOT SAVED" not in _teach(
+        either_pipeline, PRICE.format("Porsche", "€85"), "actually it's €90")[0]
+
+    assert saved == (known == ("AG",))
+    assert either_pipeline().check_egress(PRICE.format("Porsche AG", "€85")).decision == (
+        GroundingDecision.BLOCK if saved else GroundingDecision.ALLOW)
+
+
+def test_only_what_is_known_of_the_company_itself_counts(either_pipeline):
+    """In a search, "_" and "%" stand for any letters."""
+    beliefs = either_pipeline().beliefs
+    for whose in "a_b", "axb", "a%b", "b", "a!b", "A_B", "x@a_b":
+        beliefs.upsert(f"share_price@{whose}::2022-04-14", "€85", [], confidence=0.9)
+
+    for whose in "a_b", "a%b", "a!b":
+        assert [belief.about for belief in beliefs.find_all_of(whose)] == [f"share_price@{whose}"]
 
 
 def test_a_company_form_in_small_letters_is_one_too(either_pipeline):
@@ -564,16 +603,16 @@ def test_corrections_at_the_same_time_leave_each_other_alone(either_pipeline, mo
     """While one of "Porsche" is being stored, those of "Porsche AG" and
     "Porsche SE" are."""
     first = either_pipeline()
-    look_up, others = first.beliefs.find_all_days, [("Porsche AG", "€85"), ("Porsche SE", "€65")]
+    look_up, others = first.beliefs.find_all_of, [("Porsche AG", "€85"), ("Porsche SE", "€65")]
 
-    def find_all_days(about: str) -> list:
-        found = look_up(about)
+    def find_all_of(subject: str) -> list:
+        found = look_up(subject)
         while others:
             company, value = others.pop(0)
             _teach(either_pipeline, PRICE.format(company, "€80"), f"actually it's {value}")
         return found
 
-    monkeypatch.setattr(first.beliefs, "find_all_days", find_all_days)
+    monkeypatch.setattr(first.beliefs, "find_all_of", find_all_of)
     first.observe_user_message("actually it's €71", prior_response=PRICE.format("Porsche", "€70"))
     assert not others
 

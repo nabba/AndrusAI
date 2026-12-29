@@ -34,6 +34,7 @@ class GroundingVerdict:
     backing_belief: Optional[GroundedBelief] = None
     suggested_source: str = ""           # URL from registry, if any
     contradicted_belief: Optional[GroundedBelief] = None
+    may_contradict: bool = False         # the backing belief, if it is that figure
 
 
 def topic_key_for(claim: FactualClaim) -> str:
@@ -73,17 +74,20 @@ def beliefs_about(
     """The beliefs about this figure of this company, of any day, newest first.
 
     Most companies are called with and without "Group" or "AG". But once there
-    are beliefs about "Porsche AG" and "Porsche SE", "Porsche" can be either:
-    None for a claim about it, and what is stored about it is left out for both.
+    are beliefs about "Porsche AG" and "Porsche SE", whichever figures they are
+    about, "Porsche" can be either: None for a claim about it, and what is
+    stored about it is left out for both.
     Also when another sentence speaks of "Porsche SE", and what is known is not
     about that one.
     """
-    known = belief_adapter.find_all_days(_about(claim))
-    others = [belief.form for belief in known if not same_company(claim.form, belief.form)]
-    found = [belief for belief in known if same_company(claim.form, belief.form)
-             and not any(same_company(belief.form, other) for other in others)]
-    forms = [claim.form_elsewhere, *(belief.form for belief in found)]
-    return found if is_one_company(forms) else None
+    known = belief_adapter.find_all_of(claim.subject)
+    forms = {belief.form for belief in known}
+    others = [form for form in forms if not same_company(claim.form, form)]
+    if not is_one_company([claim.form_elsewhere, *forms.difference(others)]):
+        return None
+    return [belief for belief in known
+            if belief.about == _about(claim) and same_company(claim.form, belief.form)
+            and not any(same_company(belief.form, other) for other in others)]
 
 
 def _belief_for(
@@ -122,8 +126,20 @@ def decide_for_claim(
     """Single-claim decision. Pure-ish (reads adapters, no writes)."""
     belief = _belief_for(claim, belief_adapter)
 
-    # Case 1: verified belief AGREES with the claim → ALLOW
     same = same_amount(claim.normalized_value, belief.value) if belief else None
+    # "€0.65 adjusted", "€0.65 on average": it may be the figure of the belief,
+    # or another one → ESCALATE
+    if belief and not claim.is_sure:
+        return GroundingVerdict(
+            claim=claim,
+            decision=GroundingDecision.ESCALATE,
+            reason="it is not clear that the belief is about this figure",
+            backing_belief=belief,
+            suggested_source=_suggest_source(claim, source_registry),
+            may_contradict=belief.is_verified() and same is False,
+        )
+
+    # Case 1: verified belief AGREES with the claim → ALLOW
     if belief and belief.is_verified() and same is not None:
         if same:
             return GroundingVerdict(

@@ -116,7 +116,8 @@ class GroundingPipeline:
                 )
                 # A figure "in 2022", or one that is just given, needs no
                 # backing. It must not go against what the user has said it is.
-                if needs_backing or verdict.decision == GroundingDecision.BLOCK:
+                if (needs_backing or verdict.may_contradict
+                        or verdict.decision == GroundingDecision.BLOCK):
                     verdicts.append(verdict)
             if not verdicts:
                 return GroundingResult(text=draft, skipped=True,

@@ -40,6 +40,7 @@ class FactualClaim:
     day: str = ""                # of which day, e.g. "2022-04-14"
     form: str = ""               # of the company, as written: "group"
     form_elsewhere: str = ""     # what is said of that name in another sentence
+    is_sure: bool = True         # False when it may be another figure: an average
 
     def is_high_stakes(self) -> bool:
         """High-stakes = numeric + (date OR source) → must be backed."""
@@ -112,6 +113,7 @@ class Figure:
     day: str          # "2022-04-14"; see notation.split_days
     form: str = field(default="", compare=False)    # see `same_company`
     form_elsewhere: str = field(default="", compare=False)
+    is_sure: bool = True    # False for "€0.65 adjusted": it may be another figure
 
 
 _QUALIFIER = (r"(?:net|gross|operating|adjusted|unadjusted|pre-tax|average|highest|lowest"
@@ -682,7 +684,7 @@ _FIRST_WORDS = re.compile(
 _THE_FIGURE = re.compile(
     r"\b(?:it|this|these|those|they|i|we|you|he|she|one|ones|everything|here|there|average"
     r"|prices?|figures?|values?|amounts?|(?:the|all)\s+numbers(?!\s+of\b)|data|quot(?:es?|ations?)"
-    r"|clos(?:e|ing)|levels?|rates?|results?|series|shares?|stock|splits?|dividends?|basis"
+    r"|clos(?:e|ing)|levels?|results?|series|shares?|stock|splits?|dividends?|basis"
     r"|adjustments?)\b", re.IGNORECASE)
 _BEGINS_WITH_NO_NOUN = re.compile(
     r"(?:in|at|for|by|from|per|on|of|to|net|gross|pre-tax|before|after|\w+ed|\d\S*)\b", re.IGNORECASE)
@@ -779,7 +781,7 @@ def figures_of(text: str, question: str = "") -> list[tuple[re.Match, Optional[F
         if figure and _is_of_another(figure.subject, sentence, text):
             figure = None
         if figure and is_another_later(figure, text, amount):
-            figure = None
+            figure = replace(figure, is_sure=False)
         if figure and is_per_share(text, amount.span()):
             figure = for_one_share(figure)
         if figure and may_be_a_loss(figure, amount[0], [sentence]):
@@ -834,6 +836,7 @@ def extract_claims(draft: str, question: str = "") -> list:
             day=figure.day if figure else "",
             form=figure.form if figure else "",
             form_elsewhere=figure.form_elsewhere if figure else "",
+            is_sure=not figure or figure.is_sure,
         ))
 
     return out
